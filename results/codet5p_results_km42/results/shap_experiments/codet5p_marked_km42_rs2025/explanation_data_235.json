@@ -1,0 +1,1139 @@
+{
+  "sample_index": 235,
+  "sample_metadata": {
+    "original_text": "package fr.insarennes.fafdti.hadoop.fast;\n\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.HashMap;\nimport java.util.List;\n\nimport org.apache.hadoop.io.NullWritable;\nimport org.apache.hadoop.io.Text;\nimport org.apache.hadoop.mapred.JobConf;\nimport org.apache.hadoop.mapred.MapReduceBase;\nimport org.apache.hadoop.mapred.Mapper;\nimport org.apache.hadoop.mapred.OutputCollector;\nimport org.apache.hadoop.mapred.Reporter;\nimport org.apache.log4j.Logger;\n\nimport fr.insarennes.fafdti.FAFException;\nimport fr.insarennes.fafdti.bagging.BaggingInterrogator;\nimport fr.insarennes.fafdti.bagging.BaggingTrees;\nimport fr.insarennes.fafdti.builder.namesinfo.DotNamesInfo;\nimport fr.insarennes.fafdti.builder.nodebuilder.FastNodeBuilderFactory;\nimport fr.insarennes.fafdti.builder.scheduler.DumbScheduler;\nimport fr.insarennes.fafdti.builder.scheduler.IScheduler;\nimport fr.insarennes.fafdti.builder.stopcriterion.DepthMax;\nimport fr.insarennes.fafdti.builder.stopcriterion.ExampleMin;\nimport fr.insarennes.fafdti.builder.stopcriterion.GainMin;\nimport fr.insarennes.fafdti.builder.stopcriterion.ParentInfos;\nimport fr.insarennes.fafdti.builder.stopcriterion.StoppingCriterion;\nimport fr.insarennes.fafdti.builder.treebuilder.DumbTreeBuilderFactory;\nimport fr.insarennes.fafdti.builder.Criterion;\nimport fr.insarennes.fafdti.builder.EntropyCriterion;\nimport fr.insarennes.fafdti.builder.StatBuilder;\nimport fr.insarennes.fafdti.tree.DecisionNodeSetter;\nimport fr.insarennes.fafdti.tree.DecisionTreeHolder;\nimport fr.insarennes.fafdti.visitors.XmlExporter;\n\n[CLASS] public class MapperTreeBuilder extends MapReduceBase implements\n\t\tMapper<Object, Text, NullWritable, Text> {\n\n[VAR] \tprivate DotNamesInfo namesInfo;\n[VAR] \tprivate List<StoppingCriterion> stopCriteria;\n[VAR] \tprivate ParentInfos parentInfos;\n[VAR] \tprivate Criterion criterion;\n[INVOKE] [VAR] \tprivate static Logger log = Logger.getLogger(MapperTreeBuilder.class);\n\t\n\t@Override\n[METH] \tpublic void configure(JobConf jobConf) {\n\t\ttry {\n[INVOKE] \t\t\tnamesInfo = DotNamesInfo.fromConf(jobConf);\n[INVOKE] \t\t\tparentInfos = ParentInfos.fromConf(jobConf);\n\t\t\t\n[INVOKE] [VAR] \t\t\tDepthMax dmax = DepthMax.fromConf(jobConf);\n[INVOKE] [VAR] \t\t\tExampleMin exmin = ExampleMin.fromConf(jobConf);\n[INVOKE] [VAR] \t\t\tGainMin gmin = GainMin.fromConf(jobConf);\n\t\t\tstopCriteria = new ArrayList<StoppingCriterion>();\n[INVOKE] \t\t\tstopCriteria.add(dmax);\n[INVOKE] \t\t\tstopCriteria.add(exmin);\n[INVOKE] \t\t\tstopCriteria.add(gmin);\n[INVOKE] \t\t\tcriterion = Criterion.fromConf(jobConf);\n\t\t} catch (IOException e) {\n[INVOKE] \t\t\te.printStackTrace();\n\t\t} catch (ClassNotFoundException e) {\n[INVOKE] \t\t\te.printStackTrace();\n\t\t}\n\t}\n\n\t@Override\n[METH] \tpublic void map(Object key, Text value,\n\t\t\tOutputCollector<NullWritable, Text> output, Reporter reporter)\n\t\t\tthrows IOException {\n[INVOKE] \t\tlog.info(\"Full tree builder mapper started\");\n[VAR] \t\tStatBuilder stats = new StatBuilder(1);\n[VAR] \t\tDecisionTreeHolder treeHolder = new DecisionTreeHolder();\n[VAR] \t\tCriterion criterion = new EntropyCriterion();\n[VAR] \t\tFastNodeBuilderFactory nodeBuilderFactory = new FastNodeBuilderFactory(\n\t\t\t\tnew EntropyCriterion(), namesInfo);\n[INVOKE] [VAR] \t\tString[][] database = parseDatabase(value.toString());\n[VAR] \t\tDumbTreeBuilderFactory treeBuilderMaker = new DumbTreeBuilderFactory();\n[VAR] \t\tIScheduler scheduler = new DumbScheduler();\n[INVOKE] [VAR] \t\tDecisionNodeSetter nodeSetter = treeHolder.getNodeSetter();\n[INVOKE] [VAR] \t\tRunnable treeBuilder = treeBuilderMaker.makeTreeBuilder(namesInfo, \"/\",\n\t\t\t\tcriterion, nodeSetter, stopCriteria, stats, nodeBuilderFactory,\n\t\t\t\tdatabase, parentInfos, null, treeBuilderMaker, scheduler);\n[INVOKE] \t\ttreeBuilder.run();\n[VAR] \t\tBaggingTrees treeBag = new BaggingTrees(1);\n\t\ttry {\n[INVOKE] \t\t\ttreeBag.setTree(0, treeHolder.getRoot());\n[VAR] \t\t\tXmlExporter xmlExporter = new XmlExporter(treeBag,\n\t\t\t\t\tnew HashMap<String, String>(), namesInfo);\n[INVOKE] [VAR] \t\t\tString xmlTree = xmlExporter.exportToString();\n[INVOKE] \t\t\toutput.collect(NullWritable.get(), new Text(xmlTree));\n[INVOKE] \t\t\tlog.info(\"Full tree builder mapper : XML export done\");\n\t\t} catch (FAFException e) {\n[INVOKE] \t\t\te.printStackTrace();\n\t\t}\n\t}\n\n[METH] \tpublic String[][] parseDatabase(String databaseContents) throws IOException {\n[VAR] \t\tArrayList<String[]> databaseList = new ArrayList<String[]>();\n[INVOKE] \t\tfor (String line : databaseContents.split(\"\\n\")) {\n[INVOKE] \t\t\tdatabaseList.add(parseExample(line));\n\t\t}\n[INVOKE] [VAR] \t\tString[][] database = new String[databaseList.size()][];\n[INVOKE] \t\tfor (int i = 0; i < databaseList.size(); ++i) {\n[INVOKE] \t\t\tdatabase[i] = databaseList.get(i);\n\t\t}\n\t\treturn database;\n\t}\n\n[METH] \tprivate String[] parseExample(String example) {\n[INVOKE] \t\texample = example.substring(0, example.lastIndexOf('.'));\n[INVOKE] [VAR] \t\tString[] tokens = example.split(\",\");\n\t\tfor (int i = 0; i < tokens.length; ++i) {\n[INVOKE] \t\t\ttokens[i] = tokens[i].trim();\n\t\t}\n\t\treturn tokens;\n\t}\n\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-21T17:30:36.901412"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.8129149675369263,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.006879081018269062,
+      "Adapter": 0.00423562852665782,
+      "Builder": 0.8129149675369263,
+      "Decorator": 0.00036187225487083197,
+      "Facade": 0.04430375620722771,
+      "FactoryMethod": 0.021606570109725,
+      "Memento": 0.0023303667549043894,
+      "None": 0.04865605756640434,
+      "Observer": 0.0007690786151215434,
+      "Prototype": 0.01274917647242546,
+      "Proxy": 0.002630801871418953,
+      "Singleton": 0.00494238268584013,
+      "Visitor": 0.037620238959789276
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "h",
+      "adoop",
+      "fast",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "HashMap",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "io",
+      "Null",
+      "Writable",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "io",
+      "Text",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "map",
+      "red",
+      "Job",
+      "Conf",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "map",
+      "red",
+      "Map",
+      "Reduce",
+      "Base",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "map",
+      "red",
+      "Mapper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "map",
+      "red",
+      "Output",
+      "Collector",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "adoop",
+      "map",
+      "red",
+      "Reporter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "log",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "FA",
+      "F",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "bag",
+      "ging",
+      "Bag",
+      "ging",
+      "Inter",
+      "ro",
+      "g",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "bag",
+      "ging",
+      "Bag",
+      "ging",
+      "Trees",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "names",
+      "info",
+      "Dot",
+      "Names",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "node",
+      "builder",
+      "Fast",
+      "Node",
+      "BuilderFactory",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "scheduler",
+      "D",
+      "umb",
+      "Scheduler",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "scheduler",
+      "IS",
+      "cheduler",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "stop",
+      "c",
+      "riterion",
+      "Depth",
+      "Max",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "stop",
+      "c",
+      "riterion",
+      "Example",
+      "Min",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "stop",
+      "c",
+      "riterion",
+      "G",
+      "ain",
+      "Min",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "stop",
+      "c",
+      "riterion",
+      "Parent",
+      "Infos",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "stop",
+      "c",
+      "riterion",
+      "Stopping",
+      "Criterion",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "tree",
+      "builder",
+      "D",
+      "umb",
+      "Tree",
+      "BuilderFactory",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "Criterion",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "Entropy",
+      "Criterion",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "builder",
+      "Stat",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġfr",
+      "ins",
+      "aren",
+      "nes",
+      "fa",
+      "f",
+      "dt",
+      "i",
+      "tree"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "frinsarennesfafdtihadoopfast",
+        "type": "identifier",
+        "shap_value": 0.8260169219005226
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": -0.022498977348170593
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgapachehadoopioNullWritable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapachehadoopioText",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapachehadoopmapredJobConf",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapachehadoopmapredMapReduceBase",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachehadoopmapredMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachehadoopmapredOutputCollector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachehadoopmapredReporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachelog4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "frinsarennesfafdtiFAFException",
+        "type": "identifier",
+        "shap_value": -0.13407454694910548
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "frinsarennesfafdtibaggingBaggingInterrogator",
+        "type": "identifier",
+        "shap_value": -0.022498977348170565
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "frinsarennesfafdtibaggingBaggingTrees",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "frinsarennesfafdtibuildernamesinfoDotNamesInfo",
+        "type": "identifier",
+        "shap_value": -0.022498977348170565
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "frinsarennesfafdtibuildernodebuilderFastNodeBuilderFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "frinsarennesfafdtibuilderschedulerDumbScheduler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "frinsarennesfafdtibuilderschedulerIScheduler",
+        "type": "identifier",
+        "shap_value": -0.022498977348170565
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "frinsarennesfafdtibuilderstopcriterionDepthMax",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "frinsarennesfafdtibuilderstopcriterionExampleMin",
+        "type": "identifier",
+        "shap_value": -0.3175293802659489
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "frinsarennesfafdtibuilderstopcriterionGainMin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.022498977348170565
+      },
+      {
+        "index": 47,
+        "token": "frinsarennesfafdtibuilderstopcriterionParentInfos",
+        "type": "identifier",
+        "shap_value": 0.26549325949137204
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "frinsarennesfafdtibuilderstopcriterionStoppingCriterion",
+        "type": "identifier",
+        "shap_value": -0.04499795469634113
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "frinsarennesfafdtibuildertreebuilderDumbTreeBuilderFactory",
+        "type": "identifier",
+        "shap_value": -0.022498977348170565
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "frinsarennesfafdtibuilderCriterion",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "frinsarennesfafdtibuilderEntropyCriterion",
+        "type": "identifier",
+        "shap_value": -0.022498977348170565
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "frinsarennesfafdtibuilderStatBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.2596068434126656
+      },
+      {
+        "index": 59,
+        "token": "frinsarennesfafdtitree",
+        "type": "identifier",
+        "shap_value": -0.5830226397573209
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtihadoopfast",
+        "identifier",
+        0.8260169219005226
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        -0.022498977348170593
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopioNullWritable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopioText",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopmapredJobConf",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopmapredMapReduceBase",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopmapredMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopmapredOutputCollector",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopmapredReporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachelog4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtiFAFException",
+        "identifier",
+        -0.13407454694910548
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibaggingBaggingInterrogator",
+        "identifier",
+        -0.022498977348170565
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibaggingBaggingTrees",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuildernamesinfoDotNamesInfo",
+        "identifier",
+        -0.022498977348170565
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuildernodebuilderFastNodeBuilderFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderschedulerDumbScheduler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderschedulerIScheduler",
+        "identifier",
+        -0.022498977348170565
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderstopcriterionDepthMax",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderstopcriterionExampleMin",
+        "identifier",
+        -0.3175293802659489
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderstopcriterionGainMin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.022498977348170565
+      ],
+      [
+        "frinsarennesfafdtibuilderstopcriterionParentInfos",
+        "identifier",
+        0.26549325949137204
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderstopcriterionStoppingCriterion",
+        "identifier",
+        -0.04499795469634113
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuildertreebuilderDumbTreeBuilderFactory",
+        "identifier",
+        -0.022498977348170565
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderCriterion",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderEntropyCriterion",
+        "identifier",
+        -0.022498977348170565
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "frinsarennesfafdtibuilderStatBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.2596068434126656
+      ],
+      [
+        "frinsarennesfafdtitree",
+        "identifier",
+        -0.5830226397573209
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.10060922701767472,
+    "syntax_shap_sum": -0.30460479810900676,
+    "identifier_count": 26,
+    "syntax_count": 34,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.8129149675369263
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

@@ -1,0 +1,2862 @@
+{
+  "sample_index": 896,
+  "sample_metadata": {
+    "original_text": "/*\n *  Licensed to the Apache Software Foundation (ASF) under one or more\n *  contributor license agreements.  See the NOTICE file distributed with\n *  this work for additional information regarding copyright ownership.\n *  The ASF licenses this file to You under the Apache License, Version 2.0\n *  (the \"License\"); you may not use this file except in compliance with\n *  the License.  You may obtain a copy of the License at\n *\n *     http://www.apache.org/licenses/LICENSE-2.0\n *\n *  Unless required by applicable law or agreed to in writing, software\n *  distributed under the License is distributed on an \"AS IS\" BASIS,\n *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n *  See the License for the specific language governing permissions and\n *  limitations under the License.\n */\n\npackage java.lang.reflect;\n\nimport java.io.Serializable;\nimport java.lang.ref.WeakReference;\nimport java.util.HashMap;\nimport java.util.Map;\nimport java.util.WeakHashMap;\n\nimport org.apache.harmony.luni.internal.reflect.ProxyClassFile;\n\nimport org.apache.harmony.luni.internal.nls.Messages;\n\n/**\n * {@code Proxy} defines methods for creating dynamic proxy classes and instances.\n * A proxy class implements a declared set of interfaces and delegates method\n * invocations to an {@code InvocationHandler}.\n *\n * @see InvocationHandler\n * @since 1.3\n */\npublic class Proxy implements Serializable {\n\n    private static final long serialVersionUID = -2222568056686623797L;\n\n    // maps class loaders to created classes by interface names\n    private static final Map<ClassLoader, Map<String, WeakReference<Class<?>>>> loaderCache = new WeakHashMap<ClassLoader, Map<String, WeakReference<Class<?>>>>();\n\n    // to find previously created types\n    private static final Map<Class<?>, String> proxyCache = new WeakHashMap<Class<?>, String>();\n\n    private static int NextClassNameIndex = 0;\n\n    /**\n     * The invocation handler on which the method calls are dispatched.\n     */\n    protected InvocationHandler h;\n\n    private Proxy() {\n    }\n\n    /**\n     * Constructs a new {@code Proxy} instance with the specified invocation\n     * handler.\n     *\n     * @param h\n     *            the invocation handler for the newly created proxy\n     */\n    protected Proxy(InvocationHandler h) {\n        this.h = h;\n    }\n\n    /**\n     * Returns the dynamically built {@code Class} for the specified interfaces.\n     * Creates a new {@code Class} when necessary. The order of the interfaces\n     * is relevant. Invocations of this method with the same interfaces but\n     * different order result in different generated classes. The interfaces\n     * must be visible from the supplied class loader; no duplicates are\n     * permitted. All non-public interfaces must be defined in the same package.\n     * \n     * @param loader\n     *            the class loader that will define the proxy class\n     * @param interfaces\n     *            an array of {@code Class} objects, each one identifying an\n     *            interface that will be implemented by the returned proxy\n     *            class\n     * @return a proxy class that implements all of the interfaces referred to\n     *         in the contents of {@code interfaces}\n     * @throws IllegalArgumentException\n     *                if any of the interface restrictions are violated\n     * @throws NullPointerException\n     *                if either {@code interfaces} or any of its elements are\n     *                {@code null}\n     */\n    public static Class<?> getProxyClass(ClassLoader loader,\n            Class<?>[] interfaces) throws IllegalArgumentException {\n        // check that interfaces are a valid array of visible interfaces\n        if (interfaces == null) {\n            throw new NullPointerException();\n        }\n        String commonPackageName = null;\n        for (int i = 0, length = interfaces.length; i < length; i++) {\n            Class<?> next = interfaces[i];\n            if (next == null) {\n                throw new NullPointerException();\n            }\n            String name = next.getName();\n            if (!next.isInterface()) {\n                throw new IllegalArgumentException(Messages.getString(\"luni.50\", name)); //$NON-NLS-1$\n            }\n            if (loader != next.getClassLoader()) {\n                try {\n                    if (next != Class.forName(name, false, loader)) {\n                        throw new IllegalArgumentException(Messages.getString(\n                                \"luni.51\", name)); //$NON-NLS-1$\n                    }\n                } catch (ClassNotFoundException ex) {\n                    throw new IllegalArgumentException(Messages.getString(\"luni.51\", //$NON-NLS-1$\n                            name));\n                }\n            }\n            for (int j = i + 1; j < length; j++) {\n                if (next == interfaces[j]) {\n                    throw new IllegalArgumentException(Messages.getString(\"luni.52\", //$NON-NLS-1$\n                            name));\n                }\n            }\n            if (!Modifier.isPublic(next.getModifiers())) {\n                int last = name.lastIndexOf('.');\n                String p = last == -1 ? \"\" : name.substring(0, last); //$NON-NLS-1$\n                if (commonPackageName == null) {\n                    commonPackageName = p;\n                } else if (!commonPackageName.equals(p)) {\n                    throw new IllegalArgumentException(Messages.getString(\"luni.53\")); //$NON-NLS-1$\n                }\n            }\n        }\n\n        // search cache for matching proxy class using the class loader\n        synchronized (loaderCache) {\n            Map<String, WeakReference<Class<?>>> interfaceCache = loaderCache\n                    .get(loader);\n            if (interfaceCache == null) {\n                loaderCache\n                        .put(\n                                loader,\n                                (interfaceCache = new HashMap<String, WeakReference<Class<?>>>()));\n            }\n\n            String interfaceKey = \"\"; //$NON-NLS-1$\n            if (interfaces.length == 1) {\n                interfaceKey = interfaces[0].getName();\n            } else {\n                StringBuilder names = new StringBuilder();\n                for (int i = 0, length = interfaces.length; i < length; i++) {\n                    names.append(interfaces[i].getName());\n                    names.append(' ');\n                }\n                interfaceKey = names.toString();\n            }\n\n            Class<?> newClass;\n            WeakReference<Class<?>> ref = interfaceCache.get(interfaceKey);\n            if (ref == null) {\n                String nextClassName = \"$Proxy\" + NextClassNameIndex++; //$NON-NLS-1$\n                if (commonPackageName != null && commonPackageName.length() > 0) {\n                    nextClassName = commonPackageName + \".\" + nextClassName; //$NON-NLS-1$\n                }\n                byte[] classFileBytes = ProxyClassFile.generateBytes(\n                        nextClassName, interfaces);\n                newClass = defineClassImpl(loader, nextClassName.replace('.',\n                        '/'), classFileBytes);\n                // Need a weak reference to the class so it can\n                // be unloaded if the class loader is discarded\n                interfaceCache.put(interfaceKey, new WeakReference<Class<?>>(\n                        newClass));\n                synchronized (proxyCache) {\n                    // the value is unused\n                    proxyCache.put(newClass, \"\"); //$NON-NLS-1$\n                }\n            } else {\n                newClass = ref.get();\n                assert newClass != null : \"\\ninterfaceKey=\\\"\" + interfaceKey + \"\\\"\"\n                                        + \"\\nloaderCache=\\\"\" + loaderCache + \"\\\"\"\n                                        + \"\\nintfCache=\\\"\" + interfaceCache + \"\\\"\"\n                                        + \"\\nproxyCache=\\\"\" + proxyCache + \"\\\"\";\n            }\n            return newClass;\n        }\n    }\n\n    /**\n     * Returns an instance of the dynamically built class for the specified\n     * interfaces. Method invocations on the returned instance are forwarded to\n     * the specified invocation handler. The interfaces must be visible from the\n     * supplied class loader; no duplicates are permitted. All non-public\n     * interfaces must be defined in the same package.\n     *\n     * @param loader\n     *            the class loader that will define the proxy class\n     * @param interfaces\n     *            an array of {@code Class} objects, each one identifying an\n     *            interface that will be implemented by the returned proxy\n     *            object\n     * @param h\n     *            the invocation handler that handles the dispatched method\n     *            invocations\n     * @return a new proxy object that delegates to the handler {@code h}\n     * @throws IllegalArgumentException\n     *                if any of the interface restrictions are violated\n     * @throws NullPointerException\n     *                if the interfaces or any of its elements are null\n     */\n    public static Object newProxyInstance(ClassLoader loader,\n            Class<?>[] interfaces, InvocationHandler h)\n            throws IllegalArgumentException {\n        if (h == null) {\n            throw new NullPointerException();\n        }\n        try {\n            return getProxyClass(loader, interfaces).getConstructor(\n                    new Class<?>[] { InvocationHandler.class }).newInstance(\n                    new Object[] { h });\n        } catch (NoSuchMethodException ex) {\n            throw (InternalError) (new InternalError(ex.toString())\n                    .initCause(ex));\n        } catch (IllegalAccessException ex) {\n            throw (InternalError) (new InternalError(ex.toString())\n                    .initCause(ex));\n        } catch (InstantiationException ex) {\n            throw (InternalError) (new InternalError(ex.toString())\n                    .initCause(ex));\n        } catch (InvocationTargetException ex) {\n            Throwable target = ex.getTargetException();\n            throw (InternalError) (new InternalError(target.toString())\n                    .initCause(target));\n        }\n    }\n\n    /**\n     * Indicates whether or not the specified class is a dynamically generated\n     * proxy class.\n     * \n     * @param cl\n     *            the class\n     * @return {@code true} if the class is a proxy class, {@code false}\n     *         otherwise\n     * @throws NullPointerException\n     *                if the class is {@code null}\n     */\n    public static boolean isProxyClass(Class<?> cl) {\n        if (cl == null) {\n            throw new NullPointerException();\n        }\n        synchronized (proxyCache) {\n            return proxyCache.containsKey(cl);\n        }\n    }\n\n    /**\n     * Returns the invocation handler of the specified proxy instance.\n     * \n     * @param proxy\n     *            the proxy instance\n     * @return the invocation handler of the specified proxy instance\n     * @throws IllegalArgumentException\n     *                if the supplied {@code proxy} is not a proxy object\n     */\n    public static InvocationHandler getInvocationHandler(Object proxy)\n            throws IllegalArgumentException {\n\n        if (isProxyClass(proxy.getClass())) {\n            return ((Proxy) proxy).h;\n        }\n\n        throw new IllegalArgumentException(Messages.getString(\"luni.54\")); //$NON-NLS-1$\n    }\n\n    private static native Class<?> defineClassImpl(ClassLoader classLoader,\n            String className, byte[] classFileBytes);\n\n}\n",
+    "variant": "raw",
+    "timestamp": "2025-12-23T18:03:09.850190"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.9928532242774963,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0003934498818125576,
+      "Adapter": 0.0004574456252157688,
+      "Builder": 0.0003484260232653469,
+      "Decorator": 0.0007692065555602312,
+      "Facade": 0.0003612496657297015,
+      "FactoryMethod": 0.0007260374841280282,
+      "Memento": 0.0006984738865867257,
+      "None": 0.0006003543385304511,
+      "Observer": 0.0005472091143019497,
+      "Prototype": 0.0013589109294116497,
+      "Proxy": 0.9928532242774963,
+      "Singleton": 0.0006155315786600113,
+      "Visitor": 0.00027045278693549335
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ġor",
+      "Ġmore",
+      "Ċ",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ġdistributed",
+      "Ġwith",
+      "Ċ",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "Ċ",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ġto",
+      "ĠYou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "Ċ",
+      "the",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ċ",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "Ċ",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Serial",
+      "izable",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "ref",
+      "Weak",
+      "Reference",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Weak",
+      "Hash",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "harm",
+      "ony",
+      "l",
+      "uni",
+      "internal",
+      "reflect",
+      "Proxy",
+      "Class",
+      "File",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "harm",
+      "ony",
+      "l",
+      "uni",
+      "internal",
+      "n",
+      "ls",
+      "Mess",
+      "ages",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "code",
+      "ĠProxy",
+      "Ġdefines",
+      "Ġmethods",
+      "Ġfor",
+      "Ġcreating",
+      "Ġdynamic",
+      "Ġproxy",
+      "Ġclasses",
+      "Ġand",
+      "Ġinstances",
+      "Ċ",
+      "ĠA",
+      "Ġproxy",
+      "Ġclass",
+      "Ġimplements",
+      "Ġa",
+      "Ġdeclared",
+      "Ġset",
+      "Ġof",
+      "Ġinterfaces",
+      "Ġand",
+      "Ġdelegates",
+      "Ġmethod",
+      "Ċ",
+      "Ġinv",
+      "ocations",
+      "Ġto",
+      "Ġan",
+      "code",
+      "ĠInv",
+      "ocation",
+      "Handler",
+      "Ċ",
+      "Ċ",
+      "see",
+      "ĠInv",
+      "ocation",
+      "Handler",
+      "Ċ",
+      "since",
+      "Ġ1",
+      "3",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠProxy",
+      "Ġimplements",
+      "ĠSerial",
+      "izable",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġlong",
+      "Ġserial",
+      "Version",
+      "UID",
+      "222",
+      "256",
+      "805",
+      "668",
+      "66",
+      "23",
+      "797",
+      "L",
+      "ĊĊ",
+      "Ġmaps",
+      "Ġclass",
+      "Ġload",
+      "ers",
+      "Ġto",
+      "Ġcreated",
+      "Ġclasses",
+      "Ġby",
+      "Ġinterface",
+      "Ġnames",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠMap",
+      "Class",
+      "Loader",
+      "ĠMap",
+      "String",
+      "ĠWeak",
+      "Reference",
+      "Class",
+      "Ġloader",
+      "Cache",
+      "Ġnew",
+      "ĠWeak",
+      "Hash",
+      "Map",
+      "Class",
+      "Loader",
+      "ĠMap",
+      "String",
+      "ĠWeak",
+      "Reference",
+      "Class",
+      "ĊĊ",
+      "Ġto",
+      "Ġfind",
+      "Ġpreviously",
+      "Ġcreated",
+      "Ġtypes",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠMap",
+      "Class",
+      "ĠString",
+      "Ġproxy",
+      "Cache",
+      "Ġnew",
+      "ĠWeak",
+      "Hash",
+      "Map",
+      "Class",
+      "ĠString",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġint",
+      "ĠNext",
+      "Class",
+      "Name",
+      "Index",
+      "Ġ0",
+      "ĊĊ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": -2.6520651730160756
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 40,
+        "token": "theLicense",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 87,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "javalangreflect",
+        "type": "syntax",
+        "shap_value": 0.1425205314247009
+      },
+      {
+        "index": 111,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "javaioSerializable",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "javalangrefWeakReference",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "javautilWeakHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "orgapacheharmonyluniinternalreflectProxyClassFile",
+        "type": "identifier",
+        "shap_value": -1.5619207110970672
+      },
+      {
+        "index": 123,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "orgapacheharmonyluniinternalnlsMessages",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "code",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "Proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "defines",
+        "type": "identifier",
+        "shap_value": 1.9267285953275097
+      },
+      {
+        "index": 128,
+        "token": "methods",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "creating",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "dynamic",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "classes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "instances",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "A",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "declared",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "set",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "interfaces",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "delegates",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "invocations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "ancode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "InvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "see",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "InvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "since",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "13",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 156,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": -0.7253365776885681
+      },
+      {
+        "index": 157,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "Proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "Serializable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "serialVersionUID2222568056686623797L",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 166,
+        "token": "maps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "loaders",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 169,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": -0.7253365776885667
+      },
+      {
+        "index": 170,
+        "token": "created",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "classes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.11648751383361262
+      },
+      {
+        "index": 173,
+        "token": "interface",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "names",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 176,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 177,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 178,
+        "token": "MapClassLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 179,
+        "token": "MapString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 180,
+        "token": "WeakReferenceClass",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 181,
+        "token": "loaderCache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 182,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 183,
+        "token": "WeakHashMapClassLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 184,
+        "token": "MapString",
+        "type": "identifier",
+        "shap_value": 0.4360841267188287
+      },
+      {
+        "index": 185,
+        "token": "WeakReferenceClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 186,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 187,
+        "token": "find",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 188,
+        "token": "previously",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 189,
+        "token": "created",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 190,
+        "token": "types",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 191,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 192,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 193,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 194,
+        "token": "MapClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 195,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 196,
+        "token": "proxyCache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 197,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 198,
+        "token": "WeakHashMapClass",
+        "type": "identifier",
+        "shap_value": 0.2137175480191455
+      },
+      {
+        "index": 199,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 200,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 201,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 202,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 203,
+        "token": "NextClassNameIndex",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 204,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        -2.6520651730160756
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "theLicense",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflect",
+        "syntax",
+        0.1425205314247009
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioSerializable",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangrefWeakReference",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilWeakHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheharmonyluniinternalreflectProxyClassFile",
+        "identifier",
+        -1.5619207110970672
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheharmonyluniinternalnlsMessages",
+        "identifier",
+        0.0
+      ],
+      [
+        "code",
+        "identifier",
+        0.0
+      ],
+      [
+        "Proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "defines",
+        "identifier",
+        1.9267285953275097
+      ],
+      [
+        "methods",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "creating",
+        "identifier",
+        0.0
+      ],
+      [
+        "dynamic",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "classes",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "instances",
+        "identifier",
+        0.0
+      ],
+      [
+        "A",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "declared",
+        "identifier",
+        0.0
+      ],
+      [
+        "set",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "interfaces",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "delegates",
+        "identifier",
+        0.0
+      ],
+      [
+        "method",
+        "identifier",
+        0.0
+      ],
+      [
+        "invocations",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "ancode",
+        "identifier",
+        0.0
+      ],
+      [
+        "InvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "see",
+        "identifier",
+        0.0
+      ],
+      [
+        "InvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "since",
+        "identifier",
+        0.0
+      ],
+      [
+        "13",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "public",
+        "syntax",
+        -0.7253365776885681
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "Serializable",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "serialVersionUID2222568056686623797L",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "maps",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "loaders",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        -0.7253365776885667
+      ],
+      [
+        "created",
+        "identifier",
+        0.0
+      ],
+      [
+        "classes",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.11648751383361262
+      ],
+      [
+        "interface",
+        "syntax",
+        0.0
+      ],
+      [
+        "names",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapClassLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "MapString",
+        "identifier",
+        0.0
+      ],
+      [
+        "WeakReferenceClass",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "loaderCache",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "WeakHashMapClassLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "MapString",
+        "identifier",
+        0.4360841267188287
+      ],
+      [
+        "WeakReferenceClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "find",
+        "identifier",
+        0.0
+      ],
+      [
+        "previously",
+        "identifier",
+        0.0
+      ],
+      [
+        "created",
+        "identifier",
+        0.0
+      ],
+      [
+        "types",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "proxyCache",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "WeakHashMapClass",
+        "identifier",
+        0.2137175480191455
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "NextClassNameIndex",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.2423683358480162,
+    "syntax_shap_sum": -0.5828160462638672,
+    "identifier_count": 164,
+    "syntax_count": 41,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      122,
+      124,
+      125,
+      126,
+      127,
+      128,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      158,
+      160,
+      165,
+      166,
+      168,
+      169,
+      170,
+      171,
+      172,
+      174,
+      178,
+      179,
+      180,
+      181,
+      183,
+      184,
+      185,
+      186,
+      187,
+      188,
+      189,
+      190,
+      194,
+      196,
+      198,
+      203,
+      204
+    ],
+    "syntax_indices": [
+      21,
+      98,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      123,
+      129,
+      138,
+      139,
+      156,
+      157,
+      159,
+      161,
+      162,
+      163,
+      164,
+      167,
+      173,
+      175,
+      176,
+      177,
+      182,
+      191,
+      192,
+      193,
+      195,
+      197,
+      199,
+      200,
+      201,
+      202
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.9928532242774963
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

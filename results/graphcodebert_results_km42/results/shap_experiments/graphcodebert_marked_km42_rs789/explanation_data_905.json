@@ -1,0 +1,1594 @@
+{
+  "sample_index": 905,
+  "sample_metadata": {
+    "original_text": "package com.alvazan.orm.impl.meta.data.collections;\n\nimport java.util.ArrayList;\nimport java.util.Iterator;\nimport java.util.List;\n\nimport com.alvazan.orm.api.base.CursorToMany;\nimport com.alvazan.orm.api.z5api.NoSqlSession;\nimport com.alvazan.orm.api.z8spi.KeyValue;\nimport com.alvazan.orm.api.z8spi.Row;\nimport com.alvazan.orm.api.z8spi.action.IndexColumn;\nimport com.alvazan.orm.api.z8spi.iter.AbstractCursor;\nimport com.alvazan.orm.api.z8spi.iter.IterToVirtual;\nimport com.alvazan.orm.api.z8spi.iter.AbstractCursor.Holder;\nimport com.alvazan.orm.api.z8spi.meta.DboTableMeta;\nimport com.alvazan.orm.impl.meta.data.MetaAbstractClass;\nimport com.alvazan.orm.impl.meta.data.Tuple;\n\n[CLASS] public class CursorProxy<T> implements CursorToMany<T> {\n\n[VAR] \tprivate AbstractCursor<IndexColumn> cursor;\n[VAR] \tprivate NoSqlSession session;\n[VAR] \tprivate MetaAbstractClass<T> proxyMeta;\n[VAR] \tprivate int batchSize;\n[VAR] \tprivate Iterator<T> cachedProxies;\n[VAR] \tprivate T currentProxy;\n[VAR] \tprivate List<T> proxyList;\n[VAR] \tprivate List<byte[]> keyList;\n[VAR] \tprivate Object owner;\n[VAR] \tprivate List<T> elementsToAdd = new ArrayList<T>();\n[VAR] \tprivate List<T> elementsToRemove = new ArrayList<T>();\n[VAR] \tprivate boolean currentCacheLoaded = false;\n\t\t\t\n[METH] \tpublic CursorProxy(Object owner, NoSqlSession session,\n\t\t\tAbstractCursor<IndexColumn> indexCursor,\n\t\t\tMetaAbstractClass<T> proxyMeta, int batchSize) {\n\t\tthis.owner = owner;\n\t\tthis.session = session;\n\t\tthis.cursor = indexCursor;\n\t\tthis.proxyMeta = proxyMeta;\n\t\tthis.batchSize = batchSize;\n\t}\n\n\t@Override\n[METH] \tpublic void beforeFirst() {\n[INVOKE] \t\tcursor.beforeFirst();\n\t}\n\n\t@Override\n[METH] \tpublic boolean next() {\n[INVOKE] \t\tloadSomeKeys();\n[INVOKE] \t\tif(cachedProxies.hasNext()) {\n[INVOKE] \t\t\tcurrentProxy = cachedProxies.next();\n\t\t\treturn true;\n\t\t}\n\t\tcurrentProxy = null;\n\t\treturn false;\n\t}\n\n[METH] \tprivate void loadSomeKeys() {\n[INVOKE] \t\tif(cachedProxies != null && cachedProxies.hasNext())\n\t\t\treturn;\n\t\t\n\t\tproxyList = new ArrayList<T>();\n\t\tkeyList = new ArrayList<byte[]>();\n\t\twhile(true) {\n[INVOKE] [VAR] \t\t\tHolder<IndexColumn> holder = cursor.nextImpl();\n\t\t\tif(holder == null)\n\t\t\t\tbreak;\n[INVOKE] [VAR] \t\t\tIndexColumn val = holder.getValue();\n\t\t\t\n\t\t\t\n[INVOKE] [VAR] \t\t\tbyte[] indexedValue = val.getIndexedValue();\n[INVOKE] \t\t\tkeyList.add(indexedValue);\n[INVOKE] [VAR] \t\t\tT proxy = convertIdToProxy(indexedValue, session);\n[INVOKE] \t\t\tproxyList.add(proxy);\n[INVOKE] \t\t\tif(proxyList.size() > batchSize)\n\t\t\t\tbreak;\n\t\t}\n\n[INVOKE] \t\tcachedProxies = proxyList.iterator();\n\t\t\n\t\tcurrentCacheLoaded = false;\n\t}\n\n\t@Override\n[METH] \tpublic T getCurrent() {\n\t\tif(currentProxy == null)\n\t\t\tthrow new IllegalArgumentException(\"There is no element located at this position...check the boolean returned from next before calling getCurrent\");\n\t\t\n\t\treturn currentProxy;\n\t}\n\t\n[METH] \tpublic T convertIdToProxy(byte[] id, NoSqlSession session) {\n[INVOKE] [VAR] \t\tTuple<T> tuple = proxyMeta.convertIdToProxy(null, null, id, new LoadCacheCallback());\n[INVOKE] \t\treturn tuple.getProxy();\n\t}\n\n[METH] \tprivate void loadCache() {\n\t\tif(this.currentCacheLoaded)\n\t\t\treturn;\n\t\t\n\t\tcurrentCacheLoaded = true;\n\t\t\n[INVOKE] [VAR] \t\tDboTableMeta metaDbo = proxyMeta.getMetaDbo();\n[VAR] \t\tIterable<byte[]> virtKeys = new IterToVirtual(metaDbo, keyList);\n[INVOKE] [VAR] \t\tAbstractCursor<KeyValue<Row>> rows = session.find(metaDbo, virtKeys, true, batchSize);\n\t\t\n[VAR] \t\tint counter = 0;\n\t\twhile(true) {\n[INVOKE] [VAR] \t\t\tcom.alvazan.orm.api.z8spi.iter.AbstractCursor.Holder<KeyValue<Row>> holder = rows.nextImpl();\n\t\t\tif(holder == null)\n\t\t\t\tbreak;\n[INVOKE] [VAR] \t\t\tKeyValue<Row> kv = holder.getValue();\n[INVOKE] [VAR] \t\t\tbyte[] key = (byte[]) kv.getKey();\n[INVOKE] [VAR] \t\t\tRow row = kv.getValue();\n[INVOKE] [VAR] \t\t\tTuple<T> tuple = proxyMeta.convertIdToProxy(row, session, key, null);\n\t\t\tif(row == null) {\n\t\t\t\tthrow new IllegalStateException(\"This entity is corrupt(your entity='\"+owner+\"') and contains a\" +\n\t\t\t\t\t\t\" reference/FK to a row that does not exist in another table.  \" +\n[INVOKE] \t\t\t\t\t\t\"It refers to another entity with pk=\"+tuple.getEntityId()+\" which does not exist\");\n\t\t\t}\n[INVOKE] [VAR] \t\t\tT value = proxyList.get(counter);\n[INVOKE] \t\t\tproxyMeta.fillInInstance(row, session, value);\n\t\t\tcounter++;\n\t\t}\n\t}\n\t\n[CLASS] \tprivate class LoadCacheCallback implements CacheLoadCallback {\n\t\t@Override\n[METH] \t\tpublic void loadCacheIfNeeded() {\n[INVOKE] \t\t\tloadCache();\n\t\t}\n\t}\n\t\n\t@Override\n[METH] \tpublic void removeCurrent() {\n[INVOKE] \t\telementsToRemove.add(getCurrent());\n\t}\n\n\t@Override\n[METH] \tpublic void addElement(T element) {\n[INVOKE] \t\telementsToAdd.add(element);\n\t}\n\n[METH] \tpublic List<T> getElementsToAdd() {\n\t\treturn elementsToAdd;\n\t}\n\n[METH] \tpublic List<T> getElementsToRemove() {\n\t\treturn elementsToRemove;\n\t}\n\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-30T06:03:00.392243"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.9930346012115479,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0005037536611780524,
+      "Adapter": 0.00041789893293753266,
+      "Builder": 0.00034249250893481076,
+      "Decorator": 0.0003811321803368628,
+      "Facade": 0.0016029133694246411,
+      "FactoryMethod": 0.00036684435326606035,
+      "Memento": 0.0004298980056773871,
+      "None": 0.0005561000434681773,
+      "Observer": 0.0004706704057753086,
+      "Prototype": 0.0010713849915191531,
+      "Proxy": 0.9930346012115479,
+      "Singleton": 0.0006035043625161052,
+      "Visitor": 0.0002187691570725292
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "impl",
+      "meta",
+      "data",
+      "col",
+      "lections",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "base",
+      "C",
+      "ursor",
+      "To",
+      "Many",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "5",
+      "api",
+      "No",
+      "S",
+      "ql",
+      "Session",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "Key",
+      "Value",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "Row",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "action",
+      "Index",
+      "Column",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "iter",
+      "Abstract",
+      "C",
+      "ursor",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "iter",
+      "Iter",
+      "To",
+      "Virtual",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "iter",
+      "Abstract",
+      "C",
+      "ursor",
+      "H",
+      "older",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "meta",
+      "D",
+      "bo",
+      "Table",
+      "Meta",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "impl",
+      "meta",
+      "data",
+      "Meta",
+      "Abstract",
+      "Class",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "impl",
+      "meta",
+      "data",
+      "T",
+      "uple",
+      "ĊĊ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠC",
+      "ursor",
+      "Proxy",
+      "T",
+      "Ġimplements",
+      "ĠC",
+      "ursor",
+      "To",
+      "Many",
+      "T",
+      "ĊĊ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠAbstract",
+      "C",
+      "ursor",
+      "Index",
+      "Column",
+      "Ġcursor",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠNo",
+      "S",
+      "ql",
+      "Session",
+      "Ġsession",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠMeta",
+      "Abstract",
+      "Class",
+      "T",
+      "Ġproxy",
+      "Meta",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "Ġint",
+      "Ġbatch",
+      "Size",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠIter",
+      "ator",
+      "T",
+      "Ġcached",
+      "Pro",
+      "x",
+      "ies",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠT",
+      "Ġcurrent",
+      "Proxy",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠList",
+      "T",
+      "Ġproxy",
+      "List",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠList",
+      "byte",
+      "Ġkey",
+      "List",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠObject",
+      "Ġowner",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠList",
+      "T",
+      "Ġelements",
+      "To",
+      "Add",
+      "Ġnew",
+      "ĠArray",
+      "List",
+      "T",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠList",
+      "T",
+      "Ġelements",
+      "To",
+      "Remove",
+      "Ġnew",
+      "ĠArray",
+      "List",
+      "T",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "Ġboolean",
+      "Ġcurrent",
+      "Cache",
+      "Load",
+      "ed",
+      "Ġfalse",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "[METH]",
+      "ĉ",
+      "public",
+      "ĠC",
+      "ursor",
+      "Proxy",
+      "Object",
+      "Ġowner",
+      "ĠNo",
+      "S",
+      "ql",
+      "Session",
+      "Ġsession",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Abstract",
+      "C",
+      "ursor",
+      "Index",
+      "Column",
+      "Ġindex",
+      "C",
+      "ursor",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Meta"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "comalvazanormimplmetadatacollections",
+        "type": "identifier",
+        "shap_value": 3.456185691663737
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "comalvazanormapibaseCursorToMany",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "comalvazanormapiz5apiNoSqlSession",
+        "type": "identifier",
+        "shap_value": 0.8033685682377363
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "comalvazanormapiz8spiKeyValue",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "comalvazanormapiz8spiRow",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "comalvazanormapiz8spiactionIndexColumn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "comalvazanormapiz8spiiterAbstractCursor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "comalvazanormapiz8spiiterIterToVirtual",
+        "type": "identifier",
+        "shap_value": 0.40168428411886814
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "comalvazanormapiz8spiiterAbstractCursorHolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "comalvazanormapiz8spimetaDboTableMeta",
+        "type": "identifier",
+        "shap_value": 0.40168428411886814
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "comalvazanormimplmetadataMetaAbstractClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "comalvazanormimplmetadataTuple",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "CursorProxyT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "CursorToManyT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "AbstractCursorIndexColumn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "cursor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "NoSqlSession",
+        "type": "identifier",
+        "shap_value": 3.3488182036355996
+      },
+      {
+        "index": 43,
+        "token": "session",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "MetaAbstractClassT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "proxyMeta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "batchSize",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "IteratorT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "cachedProxies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "T",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "currentProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "ListT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "proxyList",
+        "type": "identifier",
+        "shap_value": 0.40168428411886814
+      },
+      {
+        "index": 64,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "Listbyte",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "keyList",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "owner",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "ListT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "elementsToAdd",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "ArrayListT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "ListT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "elementsToRemove",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "ArrayListT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "currentCacheLoaded",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "CursorProxyObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "owner",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "NoSqlSession",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "session",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "AbstractCursorIndexColumn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "indexCursor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "Meta",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormimplmetadatacollections",
+        "identifier",
+        3.456185691663737
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapibaseCursorToMany",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz5apiNoSqlSession",
+        "identifier",
+        0.8033685682377363
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiKeyValue",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiRow",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiactionIndexColumn",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiiterAbstractCursor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiiterIterToVirtual",
+        "identifier",
+        0.40168428411886814
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiiterAbstractCursorHolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spimetaDboTableMeta",
+        "identifier",
+        0.40168428411886814
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormimplmetadataMetaAbstractClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormimplmetadataTuple",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "CursorProxyT",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "CursorToManyT",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "AbstractCursorIndexColumn",
+        "identifier",
+        0.0
+      ],
+      [
+        "cursor",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "NoSqlSession",
+        "identifier",
+        3.3488182036355996
+      ],
+      [
+        "session",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MetaAbstractClassT",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxyMeta",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "batchSize",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "IteratorT",
+        "identifier",
+        0.0
+      ],
+      [
+        "cachedProxies",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "T",
+        "identifier",
+        0.0
+      ],
+      [
+        "currentProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListT",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxyList",
+        "identifier",
+        0.40168428411886814
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Listbyte",
+        "identifier",
+        0.0
+      ],
+      [
+        "keyList",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "owner",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListT",
+        "identifier",
+        0.0
+      ],
+      [
+        "elementsToAdd",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListT",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListT",
+        "identifier",
+        0.0
+      ],
+      [
+        "elementsToRemove",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListT",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "currentCacheLoaded",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "CursorProxyObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "owner",
+        "identifier",
+        0.0
+      ],
+      [
+        "NoSqlSession",
+        "identifier",
+        0.0
+      ],
+      [
+        "session",
+        "identifier",
+        0.0
+      ],
+      [
+        "AbstractCursorIndexColumn",
+        "identifier",
+        0.0
+      ],
+      [
+        "indexCursor",
+        "identifier",
+        0.0
+      ],
+      [
+        "Meta",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 8.813425315893678,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 46,
+    "syntax_count": 52,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      33,
+      35,
+      38,
+      39,
+      42,
+      43,
+      46,
+      47,
+      51,
+      54,
+      55,
+      58,
+      59,
+      62,
+      63,
+      66,
+      67,
+      70,
+      71,
+      74,
+      75,
+      77,
+      80,
+      81,
+      83,
+      87,
+      88,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      31,
+      32,
+      34,
+      36,
+      37,
+      40,
+      41,
+      44,
+      45,
+      48,
+      49,
+      50,
+      52,
+      53,
+      56,
+      57,
+      60,
+      61,
+      64,
+      65,
+      68,
+      69,
+      72,
+      73,
+      76,
+      78,
+      79,
+      82,
+      84,
+      85,
+      86,
+      89,
+      90
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.9930346012115479
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

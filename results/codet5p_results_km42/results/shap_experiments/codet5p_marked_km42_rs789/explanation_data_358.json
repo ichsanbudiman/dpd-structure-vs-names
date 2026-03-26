@@ -1,0 +1,1841 @@
+{
+  "sample_index": 358,
+  "sample_metadata": {
+    "original_text": "package com.cloudera.flume.handlers.debug;\n\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map;\n\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\n\nimport com.cloudera.flume.conf.Context;\nimport com.cloudera.flume.conf.FlumeConfiguration;\nimport com.cloudera.flume.conf.SinkFactory.SinkDecoBuilder;\nimport com.cloudera.flume.core.Event;\nimport com.cloudera.flume.core.EventSink;\nimport com.cloudera.flume.core.EventSinkDecorator;\nimport com.cloudera.flume.reporter.ReportEvent;\nimport com.cloudera.flume.reporter.Reportable;\nimport com.cloudera.util.BackoffPolicy;\nimport com.cloudera.util.CappedExponentialBackoff;\nimport com.cloudera.util.CumulativeCappedExponentialBackoff;\nimport com.cloudera.util.MultipleIOException;\nimport com.google.common.base.Preconditions;\n\n\n[CLASS] public class InsistentAppendDecorator<S extends EventSink> extends\n    EventSinkDecorator<S> implements Reportable {\n[INVOKE] [VAR]   static final Logger LOG = LoggerFactory\n      .getLogger(InsistentAppendDecorator.class);\n[VAR]   final BackoffPolicy backoff;\n\n  \n[VAR]   final public static String A_INITIALSLEEP = \"intialSleep\";\n[VAR]   final public static String A_MAXSLEEP = \"maxSleep\";\n[VAR]   final public static String A_ATTEMPTS = \"appendAttempts\";\n[VAR]   final public static String A_REQUESTS = \"appendRequests\";\n[VAR]   final public static String A_SUCCESSES = \"appendSuccessses\";\n[VAR]   final public static String A_RETRIES = \"appendRetries\";\n[VAR]   final public static String A_GIVEUPS = \"appendGiveups\";\n\n[VAR]   long appendRequests = 0; \n[VAR]   long appendAttempts = 0; \n[VAR]   long appendSuccesses = 0; \n[VAR]   long appendRetries = 0; \n[VAR]   long appendGiveups = 0; \n\n[METH]   public InsistentAppendDecorator(S s, BackoffPolicy bop) {\n    super(s);\n    this.backoff = bop;\n  }\n\n  \n[METH]   public InsistentAppendDecorator(S s, long initial, long sleepCap,\n      long cumulativeCap) {\n    super(s);\n    this.backoff = new CumulativeCappedExponentialBackoff(initial, sleepCap,\n        cumulativeCap);\n  }\n\n  \n[METH]   public InsistentAppendDecorator(S s, long initial, long sleepCap) {\n    super(s);\n    this.backoff = new CappedExponentialBackoff(initial, sleepCap);\n  }\n\n  \n  @Override\n[METH]   public void append(Event evt) throws IOException, InterruptedException {\n[VAR]     List<IOException> exns = new ArrayList<IOException>();\n[VAR]     int attemptRetries = 0;\n    appendRequests++;\n[INVOKE]     while (!backoff.isFailed() && isOpen.get()\n[INVOKE]         && !Thread.currentThread().isInterrupted()) {\n      try {\n        appendAttempts++;\n        super.append(evt);\n        appendSuccesses++;\n[INVOKE]         backoff.reset(); \n        return;\n      } catch (InterruptedException ie) {\n        throw ie;\n      } catch (IOException e) {\n        \n[INVOKE] [VAR]         long waitTime = backoff.sleepIncrement();\n[INVOKE]         LOG.info(\"append attempt \" + attemptRetries + \" failed, backoff (\"\n[INVOKE]             + waitTime + \"ms): \" + e.getMessage());\n[INVOKE]         LOG.debug(e.getMessage(), e);\n[INVOKE]         exns.add((e instanceof IOException) ? (IOException) e\n            : new IOException(e));\n[INVOKE]         backoff.backoff();\n        try {\n[INVOKE]           backoff.waitUntilRetryOk();\n        } catch (InterruptedException e1) {\n          \n          throw e1;\n        } finally {\n          attemptRetries++;\n          appendRetries++;\n        }\n      } catch (RuntimeException e) {\n        \n[INVOKE]         LOG.info(\"Failed due to unexpected runtime exception \"\n            + \"during append attempt\", e);\n        appendGiveups++;\n        throw e;\n      }\n    }\n    appendGiveups++;\n    \n[INVOKE] [VAR]     IOException ioe = MultipleIOException.createIOException(exns);\n    if (ioe == null) {\n      return;\n    }\n    throw ioe;\n  }\n\n[METH]   public static SinkDecoBuilder builder() {\n    return new SinkDecoBuilder() {\n      @Override\n[METH]       public EventSinkDecorator<EventSink> build(Context context,\n          String... argv) {\n[INVOKE] [VAR]         long initMs = FlumeConfiguration.get().getInsistentOpenInitBackoff();\n[INVOKE] [VAR]         long cumulativeMaxMs = FlumeConfiguration.get()\n[INVOKE]             .getFailoverMaxCumulativeBackoff();\n[INVOKE] [VAR]         long maxSingleMs = FlumeConfiguration.get()\n[INVOKE]             .getFailoverMaxSingleBackoff();\n\n[INVOKE]         Preconditions.checkArgument(argv.length <= 3,\n            \"usage: insistentAppend([maxSingle=\" + maxSingleMs + \"[,init=\"\n                + initMs + \"[,cumulativeMax=maxint]]])\");\n\n        if (argv.length >= 1) {\n[INVOKE]           maxSingleMs = Long.parseLong(argv[0]);\n        }\n        if (argv.length >= 2) {\n[INVOKE]           initMs = Long.parseLong(argv[1]);\n        }\n        if (argv.length == 3) {\n[INVOKE]           cumulativeMaxMs = Long.parseLong(argv[2]);\n          \n          return new InsistentAppendDecorator<EventSink>(null, initMs,\n              maxSingleMs, cumulativeMaxMs);\n        }\n\n        \n        return new InsistentAppendDecorator<EventSink>(null, initMs,\n            maxSingleMs);\n\n      }\n\n    };\n  }\n\n  @Override\n[METH]   public String getName() {\n    return \"InsistentAppend\";\n  }\n\n  @Override\n[METH]   public ReportEvent getMetrics() {\n[VAR]     ReportEvent rpt = super.getMetrics();\n\n    \n[INVOKE]     rpt.setLongMetric(A_REQUESTS, appendRequests);\n[INVOKE]     rpt.setLongMetric(A_ATTEMPTS, appendAttempts);\n[INVOKE]     rpt.setLongMetric(A_SUCCESSES, appendSuccesses);\n[INVOKE]     rpt.setLongMetric(A_RETRIES, appendRetries);\n[INVOKE]     rpt.setLongMetric(A_GIVEUPS, appendGiveups);\n\n    return rpt;\n  }\n\n  @Override\n[METH]   public Map<String, Reportable> getSubMetrics() {\n[VAR]     Map<String, Reportable> map = super.getSubMetrics();\n[INVOKE]     map.put(\"backoffPolicy.\" + backoff.getName(), backoff);\n    return map;\n  }\n\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-21T17:49:50.588437"
+  },
+  "prediction": {
+    "predicted_pattern": "Decorator",
+    "confidence": 0.9761360883712769,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.00017453644250053912,
+      "Adapter": 0.0008859760710038245,
+      "Builder": 0.010998064652085304,
+      "Decorator": 0.9761360883712769,
+      "Facade": 0.0018754943739622831,
+      "FactoryMethod": 0.0021306206472218037,
+      "Memento": 0.0007491646101698279,
+      "None": 0.001967741409316659,
+      "Observer": 0.00021437944087665528,
+      "Prototype": 0.00120110297575593,
+      "Proxy": 0.0011298204772174358,
+      "Singleton": 0.00025961172650568187,
+      "Visitor": 0.0022773980163037777
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "handlers",
+      "debug",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "sl",
+      "f",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "sl",
+      "f",
+      "4",
+      "j",
+      "Logger",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "conf",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "conf",
+      "Fl",
+      "ume",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "conf",
+      "Sink",
+      "Factory",
+      "Sink",
+      "Dec",
+      "o",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "Sink",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "Sink",
+      "Decorator",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "re",
+      "porter",
+      "Report",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "re",
+      "porter",
+      "Report",
+      "able",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "util",
+      "Backoff",
+      "Policy",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "util",
+      "Cap",
+      "ped",
+      "Exponent",
+      "ial",
+      "Backoff",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "util",
+      "C",
+      "umulative",
+      "Cap",
+      "ped",
+      "Exponent",
+      "ial",
+      "Backoff",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "clo",
+      "u",
+      "der",
+      "a",
+      "util",
+      "Multiple",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "base",
+      "Pre",
+      "conditions",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠIns",
+      "ist",
+      "ent",
+      "Append",
+      "Decorator",
+      "S",
+      "Ġextends",
+      "ĠEvent",
+      "Sink",
+      "Ġextends",
+      "Ċ",
+      "ĠEvent",
+      "Sink",
+      "Decorator",
+      "S",
+      "Ġimplements",
+      "ĠReport",
+      "able",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLogger",
+      "ĠLOG",
+      "ĠLogger",
+      "Factory",
+      "Ċ",
+      "get",
+      "Logger",
+      "Ins",
+      "ist",
+      "ent",
+      "Append",
+      "Decorator",
+      "class",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "ĠBack",
+      "off",
+      "Policy",
+      "Ġbackoff",
+      "Ċ",
+      "Ċ",
+      "ĠĠĊ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "INITIAL",
+      "S",
+      "LE",
+      "EP",
+      "int",
+      "ial",
+      "Sleep",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "MAX",
+      "S",
+      "LE",
+      "EP",
+      "max",
+      "Sleep",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "AT",
+      "TEM",
+      "PT",
+      "S",
+      "append",
+      "Attempts",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "REQUEST",
+      "S",
+      "append",
+      "Requests",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "SU",
+      "C",
+      "CE",
+      "SSES",
+      "append",
+      "Success",
+      "ses",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "RE",
+      "TRI",
+      "ES",
+      "append",
+      "Retries",
+      "Ċ",
+      "[VAR]",
+      "Ġfinal",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠString",
+      "ĠA",
+      "G",
+      "IVE",
+      "UP",
+      "S",
+      "append",
+      "G",
+      "ive",
+      "ups",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "Ġlong",
+      "Ġappend",
+      "Requests",
+      "Ġ0",
+      "ĠĊ",
+      "[VAR]",
+      "Ġlong",
+      "Ġappend",
+      "Attempts",
+      "Ġ0",
+      "ĠĊ",
+      "[VAR]",
+      "Ġlong",
+      "Ġappend",
+      "Success"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "comclouderaflumehandlersdebug",
+        "type": "identifier",
+        "shap_value": 1.887536396230112
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgslf4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgslf4jLoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "comclouderaflumeconfContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "comclouderaflumeconfFlumeConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "comclouderaflumeconfSinkFactorySinkDecoBuilder",
+        "type": "identifier",
+        "shap_value": 0.2567414918796028
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "comclouderaflumecoreEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "comclouderaflumecoreEventSink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "comclouderaflumecoreEventSinkDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "comclouderaflumereporterReportEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "comclouderaflumereporterReportable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "comclouderautilBackoffPolicy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "comclouderautilCappedExponentialBackoff",
+        "type": "identifier",
+        "shap_value": 0.46361870413798995
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "comclouderautilCumulativeCappedExponentialBackoff",
+        "type": "identifier",
+        "shap_value": 0.2567414918796034
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "comclouderautilMultipleIOException",
+        "type": "identifier",
+        "shap_value": 0.15277763216686102
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "comgooglecommonbasePreconditions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "InsistentAppendDecoratorS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "EventSink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "EventSinkDecoratorS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "Reportable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "LoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "getLoggerInsistentAppendDecoratorclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "BackoffPolicy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "backoff",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "AINITIALSLEEPintialSleep",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "AMAXSLEEPmaxSleep",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "AATTEMPTSappendAttempts",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.15277763216686102
+      },
+      {
+        "index": 82,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "AREQUESTSappendRequests",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "ASUCCESSESappendSuccessses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "ARETRIESappendRetries",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.4908445828942748
+      },
+      {
+        "index": 103,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "AGIVEUPSappendGiveups",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "appendRequests",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "appendAttempts",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "appendSuccess",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumehandlersdebug",
+        "identifier",
+        1.887536396230112
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLoggerFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumeconfContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumeconfFlumeConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumeconfSinkFactorySinkDecoBuilder",
+        "identifier",
+        0.2567414918796028
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEventSink",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEventSinkDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumereporterReportEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumereporterReportable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderautilBackoffPolicy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderautilCappedExponentialBackoff",
+        "identifier",
+        0.46361870413798995
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderautilCumulativeCappedExponentialBackoff",
+        "identifier",
+        0.2567414918796034
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderautilMultipleIOException",
+        "identifier",
+        0.15277763216686102
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommonbasePreconditions",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "InsistentAppendDecoratorS",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "EventSink",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "EventSinkDecoratorS",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "Reportable",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggerFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "getLoggerInsistentAppendDecoratorclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "BackoffPolicy",
+        "identifier",
+        0.0
+      ],
+      [
+        "backoff",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "AINITIALSLEEPintialSleep",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "AMAXSLEEPmaxSleep",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "AATTEMPTSappendAttempts",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.15277763216686102
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "AREQUESTSappendRequests",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "ASUCCESSESappendSuccessses",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "ARETRIESappendRetries",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.4908445828942748
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "AGIVEUPSappendGiveups",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "appendRequests",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "appendAttempts",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "appendSuccess",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 3.017415716294169,
+    "syntax_shap_sum": 0.6436222150611358,
+    "identifier_count": 41,
+    "syntax_count": 77,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      43,
+      45,
+      47,
+      49,
+      54,
+      55,
+      56,
+      57,
+      60,
+      61,
+      62,
+      68,
+      74,
+      80,
+      86,
+      92,
+      98,
+      104,
+      107,
+      108,
+      109,
+      112,
+      113,
+      114,
+      117
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      41,
+      42,
+      44,
+      46,
+      48,
+      50,
+      51,
+      52,
+      53,
+      58,
+      59,
+      63,
+      64,
+      65,
+      66,
+      67,
+      69,
+      70,
+      71,
+      72,
+      73,
+      75,
+      76,
+      77,
+      78,
+      79,
+      81,
+      82,
+      83,
+      84,
+      85,
+      87,
+      88,
+      89,
+      90,
+      91,
+      93,
+      94,
+      95,
+      96,
+      97,
+      99,
+      100,
+      101,
+      102,
+      103,
+      105,
+      106,
+      110,
+      111,
+      115,
+      116
+    ],
+    "predicted_pattern": "Decorator",
+    "true_pattern": "Decorator",
+    "correct": true,
+    "confidence": 0.9761360883712769
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": true
+  }
+}

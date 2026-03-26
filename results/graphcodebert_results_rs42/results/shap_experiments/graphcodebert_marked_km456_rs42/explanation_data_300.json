@@ -1,0 +1,1438 @@
+{
+  "sample_index": 300,
+  "sample_metadata": {
+    "original_text": "package org.apache.maven.lifecycle.internal;\n\n\n\nimport org.apache.maven.artifact.Artifact;\nimport org.apache.maven.artifact.ArtifactUtils;\nimport org.apache.maven.execution.BuildSuccess;\nimport org.apache.maven.execution.ExecutionEvent;\nimport org.apache.maven.execution.MavenExecutionRequest;\nimport org.apache.maven.execution.MavenSession;\nimport org.apache.maven.lifecycle.LifecycleExecutionException;\nimport org.apache.maven.lifecycle.MavenExecutionPlan;\nimport org.apache.maven.lifecycle.Schedule;\nimport org.apache.maven.project.MavenProject;\nimport org.codehaus.plexus.component.annotations.Component;\nimport org.codehaus.plexus.component.annotations.Requirement;\nimport org.codehaus.plexus.logging.Logger;\n\nimport java.util.ArrayList;\nimport java.util.Collection;\nimport java.util.HashMap;\nimport java.util.HashSet;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\nimport java.util.Set;\nimport java.util.concurrent.Callable;\nimport java.util.concurrent.CompletionService;\nimport java.util.concurrent.ExecutionException;\nimport java.util.concurrent.ExecutorCompletionService;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.Future;\n\n\n@Component( role = LifecycleWeaveBuilder.class )\n[CLASS] public class LifecycleWeaveBuilder\n{\n\n    @Requirement\n[VAR]     private MojoExecutor mojoExecutor;\n\n    @Requirement\n[VAR]     private BuilderCommon builderCommon;\n\n    @Requirement\n[VAR]     private Logger logger;\n\n    @Requirement\n[VAR]     private ExecutionEventCatapult eventCatapult;\n\n[VAR]     private Map<MavenProject, MavenExecutionPlan> executionPlans = new HashMap<MavenProject, MavenExecutionPlan>();\n\n\n    @SuppressWarnings( { \"UnusedDeclaration\" } )\n[METH]     public LifecycleWeaveBuilder()\n    {\n    }\n\n[METH]     public LifecycleWeaveBuilder( MojoExecutor mojoExecutor, BuilderCommon builderCommon, Logger logger,\n                                  ExecutionEventCatapult eventCatapult )\n    {\n        this.mojoExecutor = mojoExecutor;\n        this.builderCommon = builderCommon;\n        this.logger = logger;\n        this.eventCatapult = eventCatapult;\n    }\n\n[METH]     public void build( ProjectBuildList projectBuilds, ReactorContext buildContext, List<TaskSegment> taskSegments,\n                       MavenSession session, ExecutorService executor, ReactorBuildStatus reactorBuildStatus )\n        throws ExecutionException, InterruptedException\n    {\n[VAR]         ConcurrentBuildLogger concurrentBuildLogger = new ConcurrentBuildLogger();\n[VAR]         CompletionService<ProjectSegment> service = new ExecutorCompletionService<ProjectSegment>( executor );\n\n        try\n        {\n[INVOKE]             for ( MavenProject mavenProject : session.getProjects() )\n            {\n[INVOKE] [VAR]                 Artifact mainArtifact = mavenProject.getArtifact();\n                if ( mainArtifact != null && !( mainArtifact instanceof ThreadLockedArtifact ) )\n                {\n[VAR]                     ThreadLockedArtifact threadLockedArtifact = new ThreadLockedArtifact( mainArtifact );\n[INVOKE]                     mavenProject.setArtifact( threadLockedArtifact );\n                }\n            }\n\n[VAR]             final List<Future<ProjectSegment>> futures = new ArrayList<Future<ProjectSegment>>();\n[VAR]             final Map<ProjectSegment, Future<MavenExecutionPlan>> plans =\n                new HashMap<ProjectSegment, Future<MavenExecutionPlan>>();\n\n            for ( TaskSegment taskSegment : taskSegments )\n            {\n[INVOKE] [VAR]                 ProjectBuildList segmentChunks = projectBuilds.getByTaskSegment( taskSegment );\n[VAR]                 Set<Artifact> projectArtifacts = new HashSet<Artifact>();\n                for ( ProjectSegment segmentChunk : segmentChunks )\n                {\n[INVOKE] [VAR]                     Artifact artifact = segmentChunk.getProject().getArtifact();\n                    if ( artifact != null )\n                    {\n[INVOKE]                         projectArtifacts.add( artifact );\n                    }\n                }\n                for ( ProjectSegment projectBuild : segmentChunks )\n                {\n[INVOKE]                     plans.put( projectBuild, executor.submit( createEPFuture( projectBuild, projectArtifacts ) ) );\n                }\n\n[INVOKE]                 for ( ProjectSegment projectSegment : plans.keySet() )\n                {\n[INVOKE]                     executionPlans.put( projectSegment.getProject(), plans.get( projectSegment ).get() );\n\n                }\n                for ( ProjectSegment projectBuild : segmentChunks )\n                {\n                    try\n                    {\n[INVOKE] [VAR]                         final MavenExecutionPlan executionPlan = plans.get( projectBuild ).get();\n\n[VAR]                         DependencyContext dependencyContext =\n[INVOKE]                             mojoExecutor.newDependencyContext( session, executionPlan.getMojoExecutions() );\n\n[VAR]                         final Callable<ProjectSegment> projectBuilder =\n[INVOKE]                             createCallableForBuildingOneFullModule( buildContext, session, reactorBuildStatus,\n                                                                    executionPlan, projectBuild, dependencyContext,\n                                                                    concurrentBuildLogger );\n\n[INVOKE]                         futures.add( service.submit( projectBuilder ) );\n                    }\n                    catch ( Exception e )\n                    {\n                        throw new ExecutionException( e );\n                    }\n                }\n\n                for ( Future<ProjectSegment> buildFuture : futures )\n                {\n[INVOKE]                     buildFuture.get();  \n                    \n                }\n[INVOKE]                 futures.clear();\n            }\n        }\n        finally\n        {\n[INVOKE]             projectBuilds.closeAll();\n        }\n[INVOKE]         logger.info( concurrentBuildLogger.toString() );\n    }\n\n[METH]     private Callable<MavenExecutionPlan> createEPFuture( final ProjectSegment projectSegment,\n                                                         final Set<Artifact> projectArtifacts )\n    {\n        return new Callable<MavenExecutionPlan>()\n        {\n[METH]             public MavenExecutionPlan call()\n                throws Exception\n            {\n[INVOKE]                 return builderCommon.resolveBuildPlan( projectSegment.getSession(), projectSegment.getProject(),\n[INVOKE]                                                        projectSegment.getTaskSegment(), projectArtifacts );\n            }\n        };\n    }\n\n\n[METH]     private Callable<ProjectSegment> createCallableForBuildingOneFullModule( final ReactorContext reactorContext,\n                                                                             final MavenSession rootSession,\n                                                                             final ReactorBuildStatus reactorBuildStatus,\n                                                                             final MavenExecutionPlan executionPlan,\n                                                                             final ProjectSegment projectBuild,\n                                                                             final DependencyContext dependencyContext,\n                                                                             final ConcurrentBuildLogger concurrentBuildLogger )\n    {\n        return new Callable<ProjectSegment>()\n        {\n[METH]             public ProjectSegment call()\n                throws Exception\n            {\n[INVOKE] [VAR]                 Iterator<ExecutionPlanItem> planItems = executionPlan.iterator();\n[INVOKE] [VAR]                 ExecutionPlanItem current = planItems.hasNext() ? planItems.next() : null;\n[INVOKE] [VAR]                 ThreadLockedArtifact threadLockedArtifact = (ThreadLockedArtifact)projectBuild.getProject().getArtifact();\n                if ( threadLockedArtifact != null )\n                {\n[INVOKE]                     threadLockedArtifact.attachToThread();\n                }\n[INVOKE] [VAR]                 long buildStartTime = System.currentTimeMillis();\n\n                \n\n[INVOKE]                 if ( reactorBuildStatus.isHaltedOrBlacklisted( projectBuild.getProject() ) )\n                {\n[INVOKE]                     eventCatapult.fire( ExecutionEvent.Type.ProjectSkipped, projectBuild.getSession(), null );\n                    return null;\n                }\n\n[INVOKE]                 eventCatapult.fire( ExecutionEvent.Type.ProjectStarted, projectBuild.getSession(), null );\n\n[INVOKE] [VAR]                 Collection<ArtifactLink> dependencyLinks = getUpstreamReactorDependencies( projectBuild );\n\n                try\n                {\n[INVOKE] [VAR]                     PhaseRecorder phaseRecorder = new PhaseRecorder( projectBuild.getProject() );\n[VAR]                     long totalMojoTime = 0;\n[VAR]                     long mojoStart;\n[INVOKE]                     while ( current != null && !reactorBuildStatus.isHaltedOrBlacklisted( projectBuild.getProject() ) )\n                    {\n\n[VAR]                         BuildLogItem builtLogItem =\n[INVOKE]                             concurrentBuildLogger.createBuildLogItem( projectBuild.getProject(), current );\n[INVOKE] [VAR]                         final Schedule schedule = current.getSchedule();\n\n[INVOKE]                         mojoStart = System.currentTimeMillis();\n[INVOKE]                         buildExecutionPlanItem( current, phaseRecorder, schedule, reactorContext, projectBuild,\n                                                dependencyContext );\n[INVOKE]                         totalMojoTime += ( System.currentTimeMillis() - mojoStart );\n\n[INVOKE]                         current.setComplete();\n[INVOKE]                         builtLogItem.setComplete();\n\n[INVOKE] [VAR]                         ExecutionPlanItem nextPlanItem = planItems.hasNext() ? planItems.next() : null;\n[INVOKE]                         if ( nextPlanItem != null && phaseRecorder.isDifferentPhase( nextPlanItem.getMojoExecution() ) )\n                        {\n\n[INVOKE] [VAR]                             final Schedule scheduleOfNext = nextPlanItem.getSchedule();\n[INVOKE]                             if ( scheduleOfNext == null || !scheduleOfNext.isParallel() )\n                            {\n[INVOKE]                                 waitForAppropriateUpstreamExecutionsToFinish( builtLogItem, nextPlanItem, projectBuild,\n                                                                              scheduleOfNext );\n                            }\n\n                            for ( ArtifactLink dependencyLink : dependencyLinks )\n                            {\n[INVOKE]                                 dependencyLink.resolveFromUpstream();\n                            }\n                        }\n                        current = nextPlanItem;\n                    }\n\n[VAR]                     final BuildSuccess summary =\n[INVOKE]                         new BuildSuccess( projectBuild.getProject(), totalMojoTime ); \n[INVOKE]                     reactorContext.getResult().addBuildSummary( summary );\n[INVOKE]                     eventCatapult.fire( ExecutionEvent.Type.ProjectSucceeded, projectBuild.getSession(), null );\n                }\n                catch ( Exception e )\n                {\n[INVOKE]                     builderCommon.handleBuildError( reactorContext, rootSession, projectBuild.getProject(), e,\n                                                    buildStartTime );\n                }\n                finally\n                {\n                    if ( current != null )\n                    {\n[INVOKE]                         executionPlan.forceAllComplete();\n                    }\n                    \n                }\n                return null;\n            }\n\n        };\n    }\n\n[METH]     private void waitForAppropriateUpstreamExecutionsToFinish( BuildLogItem builtLogItem,\n                                                               ExecutionPlanItem nextPlanItem,\n                                                               ProjectSegment projectBuild, Schedule scheduleOfNext )\n        throws InterruptedException\n    {\n[INVOKE]         for ( MavenProject upstreamProject : projectBuild.getImmediateUpstreamProjects() )\n        {\n[INVOKE] [VAR]             final MavenExecutionPlan upstreamPlan = executionPlans.get( upstreamProject );\n[INVOKE] [VAR]             final String nextPhase = scheduleOfNext != null && scheduleOfNext.hasUpstreamPhaseDefined()\n[INVOKE]                 ? scheduleOfNext.getUpstreamPhase()\n[INVOKE]                 : nextPlanItem.getLifecyclePhase();\n[INVOKE] [VAR]             final ExecutionPlanItem upstream = upstreamPlan.findLastInPhase( nextPhase );\n\n            if ( upstream != null )\n            {\n[INVOKE] [VAR]                 long startWait = System.currentTimeMillis();\n[INVOKE]                 upstream.waitUntilDone();\n[INVOKE]                 builtLogItem.addWait( upstreamProject, upstream, startWait );\n            }\n[INVOKE]             else if ( !upstreamPlan.containsPhase( nextPhase ) )\n            {\n                \n                \n                \n[INVOKE]                 builtLogItem.addDependency( upstreamProject, \"No phase tracking possible \" );\n[INVOKE]                 upstreamPlan.waitUntilAllDone();\n            }\n            else\n            {\n[INVOKE]                 builtLogItem.addDependency( upstreamProject, \"No schedule\" );\n            }\n        }\n    }\n\n[METH]     private Collection<ArtifactLink> getUpstreamReactorDependencies( ProjectSegment projectBuild )\n    {\n[VAR]         Collection<ArtifactLink> result = new ArrayList<ArtifactLink>();\n[INVOKE]         for ( MavenProject upstreamProject : projectBuild.getTransitiveUpstreamProjects() )\n        {\n[INVOKE] [VAR]             Artifact upStreamArtifact = upstreamProject.getArtifact();\n            if ( upStreamArtifact != null )\n            {\n[INVOKE] [VAR]                 Artifact dependencyArtifact = findDependency( projectBuild.getProject(), upStreamArtifact );\n                if ( dependencyArtifact != null )\n                {\n[INVOKE]                     result.add( new ArtifactLink( dependencyArtifact, upStreamArtifact ) );\n                }\n            }\n\n[INVOKE] [VAR]             Artifact upStreamTestScopedArtifact = findTestScopedArtifact( upstreamProject );\n            if ( upStreamTestScopedArtifact != null )\n            {\n[INVOKE] [VAR]                 Artifact dependencyArtifact = findDependency( projectBuild.getProject(), upStreamArtifact );\n                if ( dependencyArtifact != null )\n                {\n[INVOKE]                     result.add( new ArtifactLink( dependencyArtifact, upStreamTestScopedArtifact ) );\n                }\n            }\n        }\n        return result;\n    }\n\n\n[METH]     private Artifact findTestScopedArtifact( MavenProject upstreamProject )\n    {\n        if ( upstreamProject == null )\n        {\n            return null;\n        }\n\n[INVOKE] [VAR]         List<Artifact> artifactList = upstreamProject.getAttachedArtifacts();\n        for ( Artifact artifact : artifactList )\n        {\n[INVOKE]             if ( Artifact.SCOPE_TEST.equals( artifact.getScope() ) )\n            {\n                return artifact;\n            }\n        }\n        return null;\n    }\n\n[METH]     private static boolean isThreadLockedAndEmpty(Artifact artifact){\n        return artifact instanceof  ThreadLockedArtifact && !((ThreadLockedArtifact) artifact).hasReal();\n    }\n\n[METH]     private static Artifact findDependency( MavenProject project, Artifact upStreamArtifact )\n    {\n[INVOKE]         if ( upStreamArtifact == null || isThreadLockedAndEmpty(upStreamArtifact))\n        {\n            return null;\n        }\n\n[INVOKE] [VAR]         String key = ArtifactUtils.key( upStreamArtifact.getGroupId(), upStreamArtifact.getArtifactId(),\n[INVOKE]                                         upStreamArtifact.getVersion() );\n[INVOKE] [VAR]         final Set<Artifact> deps = project.getDependencyArtifacts();\n        for ( Artifact dep : deps )\n        {\n[INVOKE] [VAR]             String depKey = ArtifactUtils.key( dep.getGroupId(), dep.getArtifactId(), dep.getVersion() );\n[INVOKE]             if ( key.equals( depKey ) )\n            {\n                return dep;\n            }\n        }\n        return null;\n\n    }\n\n[METH]     private void buildExecutionPlanItem( ExecutionPlanItem current, PhaseRecorder phaseRecorder, Schedule schedule,\n                                         ReactorContext reactorContext, ProjectSegment projectBuild,\n                                         DependencyContext dependencyContext )\n        throws LifecycleExecutionException\n    {\n[INVOKE]         if ( schedule != null && schedule.isMojoSynchronized() )\n        {\n[INVOKE]             synchronized ( current.getPlugin() )\n            {\n[INVOKE]                 buildExecutionPlanItem( reactorContext, current, projectBuild, dependencyContext, phaseRecorder );\n            }\n        }\n        else\n        {\n[INVOKE]             buildExecutionPlanItem( reactorContext, current, projectBuild, dependencyContext, phaseRecorder );\n        }\n    }\n\n\n[METH]     private void buildExecutionPlanItem( ReactorContext reactorContext, ExecutionPlanItem node,\n                                         ProjectSegment projectBuild, DependencyContext dependencyContext,\n                                         PhaseRecorder phaseRecorder )\n        throws LifecycleExecutionException\n    {\n\n[INVOKE] [VAR]         MavenProject currentProject = projectBuild.getProject();\n\n[INVOKE] [VAR]         long buildStartTime = System.currentTimeMillis();\n\n[INVOKE]         CurrentPhaseForThread.setPhase(  node.getLifecyclePhase() );\n\n[INVOKE] [VAR]         MavenSession sessionForThisModule = projectBuild.getSession();\n        try\n        {\n\n[INVOKE]             if ( reactorContext.getReactorBuildStatus().isHaltedOrBlacklisted( currentProject ) )\n            {\n                return;\n            }\n\n[INVOKE]             BuilderCommon.attachToThread( currentProject );\n\n[INVOKE]             mojoExecutor.execute( sessionForThisModule, node.getMojoExecution(), reactorContext.getProjectIndex(),\n                                  dependencyContext, phaseRecorder );\n\n[VAR]             final BuildSuccess summary =\n[INVOKE]                 new BuildSuccess( currentProject, System.currentTimeMillis() - buildStartTime );\n[INVOKE]             reactorContext.getResult().addBuildSummary( summary );\n        }\n        finally\n        {\n[INVOKE]             Thread.currentThread().setContextClassLoader( reactorContext.getOriginalContextClassLoader() );\n        }\n    }\n\n[METH]     public static boolean isWeaveMode( MavenExecutionRequest request )\n    {\n[INVOKE]         return \"true\".equals( request.getUserProperties().getProperty( \"maven3.weaveMode\" ) );\n    }\n\n[METH]     public static void setWeaveMode( Properties properties )\n    {\n[INVOKE]         properties.setProperty( \"maven3.weaveMode\", \"true\" );\n    }\n\n[CLASS]     static class ArtifactLink\n    {\n[VAR]         private final Artifact artifactInThis;\n\n[VAR]         private final Artifact upstream;\n\n[METH]         ArtifactLink( Artifact artifactInThis, Artifact upstream )\n        {\n            this.artifactInThis = artifactInThis;\n            this.upstream = upstream;\n        }\n\n[METH]         public void resolveFromUpstream()\n        {\n[INVOKE]             artifactInThis.setFile( upstream.getFile() );\n[INVOKE]             artifactInThis.setRepository( upstream.getRepository() );\n[INVOKE]             artifactInThis.setResolved( true ); \n\n        }\n    }\n\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-31T14:29:15.322224"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9929910898208618,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0006234449101611972,
+      "Adapter": 0.0005312504945322871,
+      "Builder": 0.9929910898208618,
+      "Decorator": 0.00041600799886509776,
+      "Facade": 0.0010188674787059426,
+      "FactoryMethod": 0.0004840155888814479,
+      "Memento": 0.00045340537326410413,
+      "None": 0.0007544550462625921,
+      "Observer": 0.0002814613690134138,
+      "Prototype": 0.0006655397592112422,
+      "Proxy": 0.0005214333068579435,
+      "Singleton": 0.0004173849883954972,
+      "Visitor": 0.0008416634518653154
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "internal",
+      "ĊĊ",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "art",
+      "ifact",
+      "Art",
+      "ifact",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "art",
+      "ifact",
+      "Art",
+      "ifact",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "Build",
+      "Success",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "Exec",
+      "ution",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "M",
+      "aven",
+      "Exec",
+      "ution",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "M",
+      "aven",
+      "Session",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "L",
+      "if",
+      "ecycle",
+      "Exec",
+      "ution",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "M",
+      "aven",
+      "Exec",
+      "ution",
+      "Plan",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "Sche",
+      "dule",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "project",
+      "M",
+      "aven",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "component",
+      "annot",
+      "ations",
+      "Component",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "component",
+      "annot",
+      "ations",
+      "Requ",
+      "irement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "log",
+      "ging",
+      "Log",
+      "ger",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Pro",
+      "perties",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Call",
+      "able",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Com",
+      "pletion",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Exec",
+      "ution",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Exec",
+      "utor",
+      "Com",
+      "pletion",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Exec",
+      "utor",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Future",
+      "ĊĊ",
+      "Ċ",
+      "Component",
+      "Ġrole",
+      "ĠLif",
+      "ecycle",
+      "We",
+      "ave",
+      "Builder",
+      "class",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠLif",
+      "ecycle",
+      "We",
+      "ave",
+      "Builder",
+      "Ċ",
+      "ĊĊ",
+      "Requ",
+      "irement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠMo",
+      "jo",
+      "Exec",
+      "utor",
+      "Ġmo",
+      "jo",
+      "Exec",
+      "utor",
+      "ĊĊ",
+      "Requ",
+      "irement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠBuilder",
+      "Common",
+      "Ġbuilder",
+      "Common",
+      "ĊĊ",
+      "Requ",
+      "irement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠLog",
+      "ger",
+      "Ġlogger",
+      "ĊĊ",
+      "Requ",
+      "irement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠExecution",
+      "Event",
+      "Cat",
+      "apult",
+      "Ġevent",
+      "Cat",
+      "apult",
+      "ĊĊ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠMap",
+      "M",
+      "aven",
+      "Project",
+      "ĠM",
+      "aven",
+      "Exec",
+      "ution",
+      "Plan",
+      "Ġexecution"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachemavenlifecycleinternal",
+        "type": "identifier",
+        "shap_value": 3.530478314376914
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.815867311143733
+      },
+      {
+        "index": 3,
+        "token": "orgapachemavenartifactArtifact",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgapachemavenartifactArtifactUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.8158673111437316
+      },
+      {
+        "index": 7,
+        "token": "orgapachemavenexecutionBuildSuccess",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgapachemavenexecutionExecutionEvent",
+        "type": "identifier",
+        "shap_value": -0.5265507531391922
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgapachemavenexecutionMavenExecutionRequest",
+        "type": "identifier",
+        "shap_value": 2.163921858483992
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapachemavenexecutionMavenSession",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapachemavenlifecycleLifecycleExecutionException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapachemavenlifecycleMavenExecutionPlan",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachemavenlifecycleSchedule",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachemavenprojectMavenProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgcodehausplexuscomponentannotationsComponent",
+        "type": "identifier",
+        "shap_value": -0.868905966006453
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgcodehausplexuscomponentannotationsRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgcodehausplexusloggingLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "javautilconcurrentCallable",
+        "type": "syntax",
+        "shap_value": -1.2169605133467152
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "javautilconcurrentCompletionService",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "javautilconcurrentExecutionException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "javautilconcurrentExecutorCompletionService",
+        "type": "syntax",
+        "shap_value": -0.8689059660064555
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "javautilconcurrentExecutorService",
+        "type": "syntax",
+        "shap_value": 4.647270006098345
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "javautilconcurrentFuture",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "Component",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "role",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "LifecycleWeaveBuilderclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "LifecycleWeaveBuilder",
+        "type": "identifier",
+        "shap_value": -1.2169605133467145
+      },
+      {
+        "index": 65,
+        "token": "Requirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "MojoExecutor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "mojoExecutorRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "BuilderCommon",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "builderCommonRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "loggerRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "ExecutionEventCatapult",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "eventCatapult",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "MapMavenProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "MavenExecutionPlan",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "execution",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleinternal",
+        "identifier",
+        3.530478314376914
+      ],
+      [
+        "import",
+        "syntax",
+        1.815867311143733
+      ],
+      [
+        "orgapachemavenartifactArtifact",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenartifactArtifactUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        1.8158673111437316
+      ],
+      [
+        "orgapachemavenexecutionBuildSuccess",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionExecutionEvent",
+        "identifier",
+        -0.5265507531391922
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionMavenExecutionRequest",
+        "identifier",
+        2.163921858483992
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionMavenSession",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleLifecycleExecutionException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleMavenExecutionPlan",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleSchedule",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenprojectMavenProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsComponent",
+        "identifier",
+        -0.868905966006453
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusloggingLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentCallable",
+        "syntax",
+        -1.2169605133467152
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentCompletionService",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentExecutionException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentExecutorCompletionService",
+        "syntax",
+        -0.8689059660064555
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentExecutorService",
+        "syntax",
+        4.647270006098345
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentFuture",
+        "syntax",
+        0.0
+      ],
+      [
+        "Component",
+        "identifier",
+        0.0
+      ],
+      [
+        "role",
+        "identifier",
+        0.0
+      ],
+      [
+        "LifecycleWeaveBuilderclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "LifecycleWeaveBuilder",
+        "identifier",
+        -1.2169605133467145
+      ],
+      [
+        "Requirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MojoExecutor",
+        "identifier",
+        0.0
+      ],
+      [
+        "mojoExecutorRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "BuilderCommon",
+        "identifier",
+        0.0
+      ],
+      [
+        "builderCommonRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "loggerRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ExecutionEventCatapult",
+        "identifier",
+        0.0
+      ],
+      [
+        "eventCatapult",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapMavenProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "MavenExecutionPlan",
+        "identifier",
+        0.0
+      ],
+      [
+        "execution",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 3.0819829403685466,
+    "syntax_shap_sum": 6.19313814903264,
+    "identifier_count": 30,
+    "syntax_count": 57,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      58,
+      59,
+      60,
+      64,
+      65,
+      68,
+      69,
+      72,
+      73,
+      76,
+      77,
+      80,
+      81,
+      84,
+      85,
+      86
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      61,
+      62,
+      63,
+      66,
+      67,
+      70,
+      71,
+      74,
+      75,
+      78,
+      79,
+      82,
+      83
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9929910898208618
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

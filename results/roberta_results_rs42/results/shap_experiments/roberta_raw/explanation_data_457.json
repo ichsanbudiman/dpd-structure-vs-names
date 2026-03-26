@@ -1,0 +1,1897 @@
+{
+  "sample_index": 457,
+  "sample_metadata": {
+    "original_text": "/*\n * Copyright 2000-2012 JetBrains s.r.o.\n *\n * Licensed under the Apache License, Version 2.0 (the \"License\");\n * you may not use this file except in compliance with the License.\n * You may obtain a copy of the License at\n *\n * http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n */\n\npackage com.intellij.psi.impl.source.codeStyle;\n\nimport com.intellij.formatting.*;\nimport com.intellij.ide.DataManager;\nimport com.intellij.injected.editor.DocumentWindow;\nimport com.intellij.lang.ASTNode;\nimport com.intellij.lang.LanguageFormatting;\nimport com.intellij.openapi.actionSystem.DataContext;\nimport com.intellij.openapi.actionSystem.IdeActions;\nimport com.intellij.openapi.actionSystem.PlatformDataKeys;\nimport com.intellij.openapi.application.ApplicationManager;\nimport com.intellij.openapi.command.CommandProcessor;\nimport com.intellij.openapi.diagnostic.Logger;\nimport com.intellij.openapi.editor.*;\nimport com.intellij.openapi.editor.actionSystem.EditorActionManager;\nimport com.intellij.openapi.editor.ex.util.EditorUtil;\nimport com.intellij.openapi.extensions.Extensions;\nimport com.intellij.openapi.fileEditor.FileDocumentManager;\nimport com.intellij.openapi.project.Project;\nimport com.intellij.openapi.util.Key;\nimport com.intellij.openapi.util.TextRange;\nimport com.intellij.openapi.util.UserDataHolder;\nimport com.intellij.openapi.vfs.VirtualFile;\nimport com.intellij.psi.PsiDocumentManager;\nimport com.intellij.psi.PsiElement;\nimport com.intellij.psi.PsiFile;\nimport com.intellij.psi.codeStyle.CodeStyleManager;\nimport com.intellij.psi.codeStyle.CodeStyleSettings;\nimport com.intellij.psi.formatter.DocumentBasedFormattingModel;\nimport com.intellij.psi.impl.source.PostprocessReformattingAspect;\nimport com.intellij.psi.impl.source.SourceTreeToPsiMap;\nimport com.intellij.psi.impl.source.tree.injected.InjectedLanguageUtil;\nimport com.intellij.psi.util.PsiTreeUtil;\nimport com.intellij.psi.util.PsiUtilBase;\nimport com.intellij.testFramework.LightVirtualFile;\nimport com.intellij.util.IncorrectOperationException;\nimport org.jetbrains.annotations.NonNls;\nimport org.jetbrains.annotations.NotNull;\nimport org.jetbrains.annotations.Nullable;\n\nimport java.awt.*;\nimport java.util.List;\n\npublic class CodeFormatterFacade {\n  \n  private static final Logger LOG = Logger.getInstance(\"#com.intellij.psi.impl.source.codeStyle.CodeFormatterFacade\");\n  \n  private static final String WRAP_LINE_COMMAND_NAME = \"AutoWrapLongLine\";\n\n  /**\n   * This key is used as a flag that indicates if <code>'wrap long line during formatting'</code> activity is performed now.\n   *\n   * @see CodeStyleSettings#WRAP_LONG_LINES\n   */\n  public static final Key<Boolean> WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY \n    = new Key<Boolean>(\"WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY\");\n\n  private final CodeStyleSettings mySettings;\n\n  public CodeFormatterFacade(CodeStyleSettings settings) {\n    mySettings = settings;\n  }\n\n  public ASTNode processElement(ASTNode element) {\n    TextRange range = element.getTextRange();\n    return processRange(element, range.getStartOffset(), range.getEndOffset());\n  }\n\n  public ASTNode processRange(final ASTNode element, final int startOffset, final int endOffset) {\n    final PsiElement psiElement = SourceTreeToPsiMap.treeElementToPsi(element);\n    final PsiFile file = psiElement.getContainingFile();\n    final Document document = file.getViewProvider().getDocument();\n    final RangeMarker rangeMarker = document != null && endOffset < document.getTextLength()? document.createRangeMarker(startOffset, endOffset):null;\n\n    PsiElement elementToFormat = document instanceof DocumentWindow ? InjectedLanguageUtil.getTopLevelFile(file) : psiElement;\n    final PsiFile fileToFormat = elementToFormat.getContainingFile();\n\n    final FormattingModelBuilder builder = LanguageFormatting.INSTANCE.forContext(fileToFormat);\n    if (builder != null) {\n      TextRange range = preprocess(element, startOffset, endOffset);\n      if (document instanceof DocumentWindow) {\n        DocumentWindow documentWindow = (DocumentWindow)document;\n        range = documentWindow.injectedToHost(range);\n      }\n\n      //final SmartPsiElementPointer pointer = SmartPointerManager.getInstance(psiElement.getProject()).createSmartPsiElementPointer(psiElement);\n      final FormattingModel model = CoreFormatterUtil.buildModel(builder, elementToFormat, mySettings, FormattingMode.REFORMAT);\n      if (file.getTextLength() > 0) {\n        try {\n          FormatterEx.getInstanceEx().format(\n            model, mySettings,mySettings.getIndentOptions(fileToFormat.getFileType()), new FormatTextRanges(range, true)\n          );\n\n          wrapLongLinesIfNecessary(file, document, startOffset, endOffset);\n        }\n        catch (IncorrectOperationException e) {\n          LOG.error(e);\n        }\n      }\n\n      if (!psiElement.isValid()) {\n        if (rangeMarker != null) {\n          final PsiElement at = file.findElementAt(rangeMarker.getStartOffset());\n          final PsiElement result = PsiTreeUtil.getParentOfType(at, psiElement.getClass(), false);\n          assert result != null;\n          return result.getNode();\n        } else {\n          assert false;\n        }\n      }\n\n//      return SourceTreeToPsiMap.psiElementToTree(pointer.getElement());\n\n    }\n\n    return element;\n  }\n\n  public void processText(PsiFile file, final FormatTextRanges ranges, boolean doPostponedFormatting) {\n    final Project project = file.getProject();\n    Document document = PsiDocumentManager.getInstance(project).getDocument(file);\n    final List<FormatTextRanges.FormatTextRange> textRanges = ranges.getRanges();\n    if (document instanceof DocumentWindow) {\n      file = InjectedLanguageUtil.getTopLevelFile(file);\n      final DocumentWindow documentWindow = (DocumentWindow)document;\n      for (FormatTextRanges.FormatTextRange range : textRanges) {\n        range.setTextRange(documentWindow.injectedToHost(range.getTextRange()));\n      }\n      document = documentWindow.getDelegate();\n    }\n\n\n    final FormattingModelBuilder builder = LanguageFormatting.INSTANCE.forContext(file);\n\n    if (builder != null) {\n      if (file.getTextLength() > 0) {\n        try {\n          final PsiElement startElement = file.findElementAt(textRanges.get(0).getTextRange().getStartOffset());\n          final PsiElement endElement = file.findElementAt(textRanges.get(textRanges.size() - 1).getTextRange().getEndOffset() - 1);\n          final PsiElement commonParent = startElement != null && endElement != null ? PsiTreeUtil.findCommonParent(startElement, endElement) : null;\n          ASTNode node = null;\n          if (commonParent != null) {\n            node = commonParent.getNode();\n          }\n          if (node == null) {\n            node = file.getNode();\n          }\n          ranges.preprocess(node);\n          if (doPostponedFormatting) {\n            RangeMarker[] markers = new RangeMarker[textRanges.size()];\n            int i = 0;\n            for (FormatTextRanges.FormatTextRange range : textRanges) {\n              TextRange textRange = range.getTextRange();\n              int start = textRange.getStartOffset();\n              int end = textRange.getEndOffset();\n              if (start >= 0 && end > start && end <= document.getTextLength()) {\n                markers[i] = document.createRangeMarker(textRange);\n                markers[i].setGreedyToLeft(true);\n                markers[i].setGreedyToRight(true);\n                i++;\n              }\n            }\n            final PostprocessReformattingAspect component = file.getProject().getComponent(PostprocessReformattingAspect.class);\n            FormattingProgressTask.FORMATTING_CANCELLED_FLAG.set(false);\n            component.doPostponedFormatting(file.getViewProvider());\n            i = 0;\n            for (FormatTextRanges.FormatTextRange range : textRanges) {\n              RangeMarker marker = markers[i];\n              if (marker != null) {\n                range.setTextRange(TextRange.create(marker));\n                marker.dispose();\n              }\n              i++;\n            }\n          }\n          if (FormattingProgressTask.FORMATTING_CANCELLED_FLAG.get()) {\n            return;\n          }\n\n          final FormattingModel originalModel = CoreFormatterUtil.buildModel(builder, file, mySettings, FormattingMode.REFORMAT);\n          final FormattingModel model = new DocumentBasedFormattingModel(originalModel.getRootBlock(),\n                                                                         document,\n                                                                         project, mySettings, file.getFileType(), file);\n\n          FormatterEx formatter = FormatterEx.getInstanceEx();\n          if (CodeStyleManager.getInstance(project).isSequentialProcessingAllowed()) {\n            formatter.setProgressTask(new FormattingProgressTask(project, file, document));\n          }\n          formatter.format(model, mySettings, mySettings.getIndentOptions(file.getFileType()), ranges);\n          for (FormatTextRanges.FormatTextRange range : textRanges) {\n            TextRange textRange = range.getTextRange();\n            wrapLongLinesIfNecessary(file, document, textRange.getStartOffset(), textRange.getEndOffset());\n          }\n        }\n        catch (IncorrectOperationException e) {\n          LOG.error(e);\n        }\n      }\n    }\n  }\n\n  private static TextRange preprocess(final ASTNode node, final int startOffset, final int endOffset) {\n    TextRange result = new TextRange(startOffset, endOffset);\n    for(PreFormatProcessor processor: Extensions.getExtensions(PreFormatProcessor.EP_NAME)) {\n      result = processor.process(node, result);\n    }\n    return result;\n  }\n\n  /**\n   * Inspects all lines of the given document and wraps all of them that exceed {@link CodeStyleSettings#RIGHT_MARGIN right margin}.\n   * <p/>\n   * I.e. the algorithm is to do the following for every line:\n   * <p/>\n   * <pre>\n   * <ol>\n   *   <li>\n   *      Check if the line exceeds {@link CodeStyleSettings#RIGHT_MARGIN right margin}. Go to the next line in the case of\n   *      negative answer;\n   *   </li>\n   *   <li>Determine line wrap position; </li>\n   *   <li>\n   *      Perform 'smart wrap', i.e. not only wrap the line but insert additional characters over than line feed if necessary.\n   *      For example consider that we wrap a single-line comment - we need to insert comment symbols on a start of the wrapped\n   *      part as well. Generally, we get the same behavior as during pressing 'Enter' at wrap position during editing document;\n   *   </li>\n   * </ol>\n   </pre>\n   *\n   * @param file        file that holds parsed document tree\n   * @param document    target document\n   * @param startOffset start offset of the first line to check for wrapping (inclusive)\n   * @param endOffset   end offset of the first line to check for wrapping (exclusive)\n   */\n  private void wrapLongLinesIfNecessary(@NotNull final PsiFile file, @Nullable final Document document, final int startOffset,\n                                        final int endOffset)\n  {\n    if (!mySettings.getCommonSettings(file.getLanguage()).WRAP_LONG_LINES ||\n        PostprocessReformattingAspect.getInstance(file.getProject()).isViewProviderLocked(file.getViewProvider()) ||\n        document == null) {\n      return;\n    }\n\n    final VirtualFile vFile = FileDocumentManager.getInstance().getFile(document);\n    if ((vFile == null || vFile instanceof LightVirtualFile) && !ApplicationManager.getApplication().isUnitTestMode()) {\n      // we assume that control flow reaches this place when the document is backed by a \"virtual\" file so any changes made by\n      // a formatter affect only PSI and it is out of sync with a document text\n      return;\n    }\n\n    Editor editor = PsiUtilBase.findEditor(file);\n    EditorFactory editorFactory = null;\n    if (editor == null) {\n      if (!ApplicationManager.getApplication().isDispatchThread()) {\n        return;\n      }\n      editorFactory = EditorFactory.getInstance();\n      editor = editorFactory.createEditor(document);\n    }\n    try {\n      final Editor editorToUse = editor;\n      ApplicationManager.getApplication().runWriteAction(new Runnable() {\n        @Override\n        public void run() {\n          final CaretModel caretModel = editorToUse.getCaretModel();\n          final int caretOffset = caretModel.getOffset();\n          final RangeMarker caretMarker = editorToUse.getDocument().createRangeMarker(caretOffset, caretOffset);\n          doWrapLongLinesIfNecessary(editorToUse, file.getProject(), editorToUse.getDocument(), startOffset, endOffset);\n          if (caretMarker.isValid() && caretModel.getOffset() != caretMarker.getStartOffset()) {\n            caretModel.moveToOffset(caretMarker.getStartOffset());\n          } \n        }\n      });\n    }\n    finally {\n      PsiDocumentManager documentManager = PsiDocumentManager.getInstance(file.getProject());\n      if (documentManager.isUncommited(document)) documentManager.commitDocument(document);\n      if (editorFactory != null) {\n        editorFactory.releaseEditor(editor);\n      }\n    }\n  }\n\n  private void doWrapLongLinesIfNecessary(@NotNull final Editor editor, @NotNull final Project project, @NotNull Document document, \n                                          int startOffset, int endOffset) {\n    // Normalization.\n    int startOffsetToUse = Math.min(document.getTextLength(), Math.max(0, startOffset));\n    int endOffsetToUse = Math.min(document.getTextLength(), Math.max(0, endOffset));\n\n    LineWrapPositionStrategy strategy = LanguageLineWrapPositionStrategy.INSTANCE.forEditor(editor);\n    CharSequence text = document.getCharsSequence();\n    int startLine = document.getLineNumber(startOffsetToUse);\n    int endLine = document.getLineNumber(Math.max(0, endOffsetToUse - 1));\n    int maxLine = Math.min(document.getLineCount(), endLine + 1);\n    int tabSize = EditorUtil.getTabSize(editor);\n    if (tabSize <= 0) {\n      tabSize = 1;\n    }\n    int spaceSize = EditorUtil.getSpaceWidth(Font.PLAIN, editor);\n\n    for (int line = startLine; line < maxLine; line++) {\n      int startLineOffset = document.getLineStartOffset(line);\n      int endLineOffset = document.getLineEndOffset(line);\n\n      boolean hasTabs = false;\n      boolean canOptimize = true;\n      boolean hasNonSpaceSymbols = false;\n      loop:\n      for (int i = startLineOffset; i < Math.min(endLineOffset, endOffsetToUse); i++) {\n        char c = text.charAt(i);\n        switch (c) {\n          case '\\t': {\n            hasTabs = true;\n            if (hasNonSpaceSymbols) {\n              canOptimize = false;\n              break loop;\n            }\n          }\n          case ' ': break;\n          default: hasNonSpaceSymbols = true;\n        }\n      }\n\n      boolean wrapLine = false; \n      int preferredWrapPosition = Integer.MAX_VALUE;\n      if (!hasTabs) {\n        if (Math.min(endLineOffset, endOffsetToUse) - startLineOffset > mySettings.RIGHT_MARGIN) {\n          preferredWrapPosition = startLineOffset + mySettings.RIGHT_MARGIN - FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS;\n          wrapLine = true;\n        }\n      }\n      else if (canOptimize) {\n        int width = 0;\n        int symbolWidth;\n        for (int i = startLineOffset; i < Math.min(endLineOffset, endOffsetToUse); i++) {\n          char c = text.charAt(i);\n          switch (c) {\n            case '\\t': symbolWidth = tabSize - (width % tabSize); break;\n            default: symbolWidth = 1;\n          }\n          if (width + symbolWidth + FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS >= mySettings.RIGHT_MARGIN\n              && (Math.min(endLineOffset, endOffsetToUse) - i) >= FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS)\n          {\n            // Remember preferred position.\n            preferredWrapPosition = i - 1;\n          }\n          if (width + symbolWidth >= mySettings.RIGHT_MARGIN) {\n            wrapLine = true;\n            break;\n          }\n          width += symbolWidth;\n        }\n      }\n      else {\n        int width = 0;\n        int x = 0;\n        int newX;\n        int symbolWidth;\n        for (int i = startLineOffset; i < Math.min(endLineOffset, endOffsetToUse); i++) {\n          char c = text.charAt(i);\n          switch (c) {\n            case '\\t':\n              newX = EditorUtil.nextTabStop(x, editor);\n              int diffInPixels = newX - x;\n              symbolWidth = diffInPixels / spaceSize;\n              if (diffInPixels % spaceSize > 0) {\n                symbolWidth++;\n              }\n              break;\n            default: newX = x + EditorUtil.charWidth(c, Font.PLAIN, editor); symbolWidth = 1;\n          }\n          if (width + symbolWidth + FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS >= mySettings.RIGHT_MARGIN\n              && (Math.min(endLineOffset, endOffsetToUse) - i) >= FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS)\n          {\n            preferredWrapPosition = i - 1;\n          }\n          if (width + symbolWidth >= mySettings.RIGHT_MARGIN) {\n            wrapLine = true;\n            break;\n          }\n          x = newX;\n          width += symbolWidth;\n        }\n      }\n      if (!wrapLine || preferredWrapPosition >= endLineOffset) {\n        continue;\n      }\n      if (preferredWrapPosition >= endOffsetToUse) {\n        return;\n      }\n\n      // We know that current line exceeds right margin if control flow reaches this place, so, wrap it.\n      int wrapOffset = strategy.calculateWrapPosition(\n        document, editor.getProject(), Math.max(startLineOffset, startOffsetToUse), Math.min(endLineOffset, endOffsetToUse),\n        preferredWrapPosition, false, false\n      );\n      if (wrapOffset < 0) {\n        continue;\n      }\n      editor.getCaretModel().moveToOffset(wrapOffset);\n      \n      // There is a possible case that formatting is performed from project view and editor is not opened yet. The problem is that\n      // its data context doesn't contain information about project then. So, we explicitly support that here (see IDEA-72791).\n      final DataContext baseDataContext = DataManager.getInstance().getDataContext(editor.getComponent());\n      final DataContext dataContext = new DelegatingDataContext(baseDataContext) {\n        @Override\n        public Object getData(@NonNls String dataId) {\n          Object result = baseDataContext.getData(dataId);\n          if (result == null && PlatformDataKeys.PROJECT.is(dataId)) {\n            result = project;\n          } \n          return result;\n        }\n      };\n      \n\n      SelectionModel selectionModel = editor.getSelectionModel();\n      int startSelectionOffset = 0;\n      int endSelectionOffset = 0;\n      boolean restoreSelection = selectionModel.hasSelection();\n      if (restoreSelection) {\n        startSelectionOffset = selectionModel.getSelectionStart();\n        endSelectionOffset = selectionModel.getSelectionEnd();\n        selectionModel.removeSelection();\n      }\n      int textLengthBeforeWrap = document.getTextLength();\n\n      DataManager.getInstance().saveInDataContext(dataContext, WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY, true);\n      CommandProcessor commandProcessor = CommandProcessor.getInstance();\n      try {\n        Runnable command = new Runnable() {\n          @Override\n          public void run() {\n            EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_ENTER).execute(editor, dataContext);\n          }\n        };\n        if (commandProcessor.getCurrentCommand() == null) {\n          commandProcessor.executeCommand(editor.getProject(), command, WRAP_LINE_COMMAND_NAME, null);\n        }\n        else {\n          command.run();\n        }\n      }\n      finally {\n        DataManager.getInstance().saveInDataContext(dataContext, WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY, null);\n      }\n      if (restoreSelection) {\n        int symbolsDiff = document.getTextLength() - textLengthBeforeWrap;\n        int newSelectionStart = startSelectionOffset;\n        int newSelectionEnd = endSelectionOffset;\n        if (startSelectionOffset >= wrapOffset) {\n          newSelectionStart += symbolsDiff;\n        }\n        if (endSelectionOffset >= wrapOffset) {\n          newSelectionEnd += symbolsDiff;\n        }\n        selectionModel.setSelection(newSelectionStart, newSelectionEnd);\n      }\n\n      // We know that number of lines is just increased, hence, update the data accordingly.\n      maxLine++;\n    }\n  }\n  \n  private static class DelegatingDataContext implements DataContext, UserDataHolder {\n    \n    private final DataContext myDataContextDelegate;\n    private final UserDataHolder myDataHolderDelegate;\n\n    DelegatingDataContext(DataContext delegate) {\n      myDataContextDelegate = delegate;\n      if (delegate instanceof UserDataHolder) {\n        myDataHolderDelegate = (UserDataHolder)delegate;\n      }\n      else {\n        myDataHolderDelegate = null;\n      }\n    }\n\n    @Override\n    public Object getData(@NonNls String dataId) {\n      return myDataContextDelegate.getData(dataId);\n    }\n\n    @Override\n    public <T> T getUserData(@NotNull Key<T> key) {\n      return myDataHolderDelegate == null ? null : myDataHolderDelegate.getUserData(key);\n    }\n\n    @Override\n    public <T> void putUserData(@NotNull Key<T> key, @Nullable T value) {\n      if (myDataHolderDelegate != null) {\n        myDataHolderDelegate.putUserData(key, value);\n      }\n    }\n  }\n}\n\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T01:37:39.368081"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.6484329104423523,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.001132572302594781,
+      "Adapter": 0.0038950261659920216,
+      "Builder": 0.13771595060825348,
+      "Decorator": 0.013114585541188717,
+      "Facade": 0.6484329104423523,
+      "FactoryMethod": 0.002349911956116557,
+      "Memento": 0.0019067820394411683,
+      "None": 0.0014838967472314835,
+      "Observer": 0.05587591603398323,
+      "Prototype": 0.017975052818655968,
+      "Proxy": 0.010408992879092693,
+      "Singleton": 0.04170772433280945,
+      "Visitor": 0.06400077044963837
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "Ġ2000",
+      "2012",
+      "ĠJet",
+      "Br",
+      "ains",
+      "Ġs",
+      "r",
+      "o",
+      "Ċ",
+      "Ċ",
+      "ĠLicensed",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "License",
+      "Ċ",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "Ċ",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "impl",
+      "source",
+      "code",
+      "Style",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "format",
+      "ting",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ide",
+      "Data",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "in",
+      "jected",
+      "editor",
+      "Document",
+      "Window",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "lang",
+      "AST",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "lang",
+      "Language",
+      "Format",
+      "ting",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "action",
+      "System",
+      "Data",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "action",
+      "System",
+      "Ide",
+      "A",
+      "ctions",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "action",
+      "System",
+      "Platform",
+      "Data",
+      "Keys",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "application",
+      "Application",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "command",
+      "Command",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "diagn",
+      "ostic",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "editor",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "editor",
+      "action",
+      "System",
+      "Editor",
+      "Action",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "editor",
+      "ex",
+      "util",
+      "Editor",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "ext",
+      "ensions",
+      "Ext",
+      "ensions",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "file",
+      "Editor",
+      "File",
+      "Document",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "project",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "util",
+      "Key",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "util",
+      "Text",
+      "Range",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "util",
+      "User",
+      "Data",
+      "H",
+      "older",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "20002012",
+        "type": "identifier",
+        "shap_value": 0.13213178126647246
+      },
+      {
+        "index": 2,
+        "token": "JetBrains",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "sro",
+        "type": "identifier",
+        "shap_value": -0.0011813836129447614
+      },
+      {
+        "index": 4,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.09462009684679512
+      },
+      {
+        "index": 10,
+        "token": "20theLicense",
+        "type": "identifier",
+        "shap_value": 0.6825502915336774
+      },
+      {
+        "index": 11,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.09941138652956369
+      },
+      {
+        "index": 38,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": -0.029890541881018324
+      },
+      {
+        "index": 58,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "comintellijpsiimplsourcecodeStyle",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "comintellijformatting",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "comintellijideDataManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "comintellijinjectededitorDocumentWindow",
+        "type": "identifier",
+        "shap_value": -0.014380101236360996
+      },
+      {
+        "index": 87,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "comintellijlangASTNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "comintellijlangLanguageFormatting",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "comintellijopenapiactionSystemDataContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "comintellijopenapiactionSystemIdeActions",
+        "type": "identifier",
+        "shap_value": 0.007418241704901804
+      },
+      {
+        "index": 95,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "comintellijopenapiactionSystemPlatformDataKeys",
+        "type": "identifier",
+        "shap_value": 0.19403148337635898
+      },
+      {
+        "index": 97,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "comintellijopenapiapplicationApplicationManager",
+        "type": "identifier",
+        "shap_value": 0.025528864118253825
+      },
+      {
+        "index": 99,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "comintellijopenapicommandCommandProcessor",
+        "type": "identifier",
+        "shap_value": 0.01606221955860571
+      },
+      {
+        "index": 101,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "comintellijopenapidiagnosticLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "comintellijopenapieditor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "comintellijopenapieditoractionSystemEditorActionManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "comintellijopenapieditorexutilEditorUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "comintellijopenapiextensionsExtensions",
+        "type": "identifier",
+        "shap_value": -0.014380101236360986
+      },
+      {
+        "index": 111,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "comintellijopenapifileEditorFileDocumentManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "comintellijopenapiprojectProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "comintellijopenapiutilKey",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "comintellijopenapiutilTextRange",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "comintellijopenapiutilUserDataHolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "comintellijopenapi",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "20002012",
+        "identifier",
+        0.13213178126647246
+      ],
+      [
+        "JetBrains",
+        "identifier",
+        0.0
+      ],
+      [
+        "sro",
+        "identifier",
+        -0.0011813836129447614
+      ],
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.09462009684679512
+      ],
+      [
+        "20theLicense",
+        "identifier",
+        0.6825502915336774
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.09941138652956369
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        -0.029890541881018324
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiimplsourcecodeStyle",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijformatting",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijideDataManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijinjectededitorDocumentWindow",
+        "identifier",
+        -0.014380101236360996
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijlangASTNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijlangLanguageFormatting",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiactionSystemDataContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiactionSystemIdeActions",
+        "identifier",
+        0.007418241704901804
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiactionSystemPlatformDataKeys",
+        "identifier",
+        0.19403148337635898
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiapplicationApplicationManager",
+        "identifier",
+        0.025528864118253825
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapicommandCommandProcessor",
+        "identifier",
+        0.01606221955860571
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapidiagnosticLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapieditor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapieditoractionSystemEditorActionManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapieditorexutilEditorUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiextensionsExtensions",
+        "identifier",
+        -0.014380101236360986
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapifileEditorFileDocumentManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiprojectProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiutilKey",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiutilTextRange",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiutilUserDataHolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapi",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.1919222369679439,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 100,
+    "syntax_count": 23,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92,
+      94,
+      96,
+      98,
+      100,
+      102,
+      104,
+      106,
+      108,
+      110,
+      112,
+      114,
+      116,
+      118,
+      120,
+      122
+    ],
+    "syntax_indices": [
+      68,
+      79,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91,
+      93,
+      95,
+      97,
+      99,
+      101,
+      103,
+      105,
+      107,
+      109,
+      111,
+      113,
+      115,
+      117,
+      119,
+      121
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Facade",
+    "correct": true,
+    "confidence": 0.6484329104423523
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": true
+  }
+}

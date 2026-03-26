@@ -1,0 +1,1532 @@
+{
+  "sample_index": 94,
+  "sample_metadata": {
+    "original_text": "/* AbstractUiFactory.java\n\n\tPurpose:\n\t\t\n\tDescription:\n\t\t\n\tHistory:\n\t\tWed Apr 19 11:32:23     2006, Created by tomyeh\n\nCopyright (C) 2006 Potix Corporation. All Rights Reserved.\n\n{{IS_RIGHT\n\tThis program is distributed under LGPL Version 2.1 in the hope that\n\tit will be useful, but WITHOUT ANY WARRANTY.\n}}IS_RIGHT\n*/\npackage org.zkoss.zk.ui.impl;\n\nimport java.io.IOException;\nimport java.io.Reader;\nimport java.util.HashMap;\nimport java.util.Map;\n\nimport org.zkoss.idom.Document;\nimport org.zkoss.lang.Classes;\nimport org.zkoss.zk.ui.Component;\nimport org.zkoss.zk.ui.Desktop;\nimport org.zkoss.zk.ui.Execution;\nimport org.zkoss.zk.ui.Executions;\nimport org.zkoss.zk.ui.Page;\nimport org.zkoss.zk.ui.Richlet;\nimport org.zkoss.zk.ui.UiException;\nimport org.zkoss.zk.ui.WebApp;\nimport org.zkoss.zk.ui.ext.BeforeCompose;\nimport org.zkoss.zk.ui.metainfo.ComponentDefinition;\nimport org.zkoss.zk.ui.metainfo.ComponentInfo;\nimport org.zkoss.zk.ui.metainfo.DefinitionNotFoundException;\nimport org.zkoss.zk.ui.metainfo.LanguageDefinition;\nimport org.zkoss.zk.ui.metainfo.PageDefinition;\nimport org.zkoss.zk.ui.metainfo.PageDefinitions;\nimport org.zkoss.zk.ui.sys.RequestInfo;\nimport org.zkoss.zk.ui.sys.ServerPush;\nimport org.zkoss.zk.ui.sys.UiFactory;\nimport org.zkoss.zk.ui.util.Composer;\n\n/**\n * The sketetal implementation of {@link UiFactory}.\n *\n * <p>Derived class must immplement {@link UiFactory#newSession}, which\n * depends on the Web container.\n *\n * @author tomyeh\n */\nabstract public class AbstractUiFactory implements UiFactory {\n\t\n\t//-- UiFactory --//\n\tpublic void start(WebApp wapp) {\n\t}\n\tpublic void stop(WebApp wapp) {\n\t}\n\n\tpublic boolean isRichlet(RequestInfo ri, boolean bRichlet) {\n\t\treturn bRichlet;\n\t}\n\tpublic Richlet getRichlet(RequestInfo ri, String path) {\n\t\treturn ri.getWebApp().getConfiguration().getRichletByPath(path);\n\t}\n\n\tpublic Desktop newDesktop(RequestInfo ri, String updateURI, String path) {\n\t\tString deviceType = null;\n\t\tif (path != null) { //convert to directory\n\t\t\t//though UiEngine.execNewPage will set the device type later,\n\t\t\t//we 'guess' a value first by use of the extension\n\t\t\t//reason: less dependent of how UiEngine is implemented\n\t\t\tfinal int k = path.lastIndexOf('.') + 1;\n\t\t\tif (k > 0 && path.indexOf('/', k) < 0 && k < path.length()) {\n\t\t\t\tfinal String ext = path.substring(k);\n\t\t\t\ttry {\n\t\t\t\t\tdeviceType =\n\t\t\t\t\t\tLanguageDefinition.getByExtension(ext).getDeviceType();\n\t\t\t\t} catch (DefinitionNotFoundException ex) { //ignore\n\t\t\t\t} \n\t\t\t}\n\t\t}\n\t\treturn new DesktopImpl(ri.getWebApp(), updateURI, path, deviceType,\n\t\t\tri.getNativeRequest());\n\t}\n\tpublic Page newPage(RequestInfo ri, PageDefinition pagedef, String path) {\n\t\treturn new PageImpl(pagedef);\n\t}\n\tpublic Page newPage(RequestInfo ri, Richlet richlet, String path) {\n\t\treturn new PageImpl(richlet, path);\n\t}\n\tpublic Component newComponent(Page page, Component parent,\n\tComponentInfo compInfo, Component insertBefore) {\n\t\tfinal Component comp = compInfo.newInstance(page, parent);\n\t\tUtils.setComponentInfo(comp, compInfo);\n\t\t\n\t\tif (parent != null)\n\t\t\tparent.insertBefore(comp, insertBefore);\n\t\telse\n\t\t\tcomp.setPageBefore(page, insertBefore);\n\n\t\tif (comp instanceof BeforeCompose)\n\t\t\t((BeforeCompose)comp).beforeCompose();\n\t\tcompInfo.applyProperties(comp); //include comp's definition\n\t\t\n\t\tUtils.setComponentInfo(comp, null);\n\t\treturn comp;\n\t}\n\tpublic Component newComponent(Page page, Component parent,\n\tComponentDefinition compdef, String clsnm) {\n\t\tfinal Component comp = compdef.newInstance(page, clsnm);\n\n\t\tif (parent != null) comp.setParent(parent);\n\t\telse comp.setPage(page);\n\n\t\tcomp.applyProperties(); //including custom-attributes\n\t\treturn comp;\n\t}\n\n\t/** Instantiates a composer of the given class.\n\t * <p>Default: creates an instance of klass by use of its no-arg constructor.\n\t * @since 6.0.0\n\t */\n\tpublic Composer newComposer(Page page, Class klass) {\n\t\tif (!Composer.class.isAssignableFrom(klass))\n\t\t\tthrow new UiException(klass + \" must implement \"+Composer.class);\n\t\ttry {\n\t\t\treturn (Composer)klass.newInstance();\n\t\t} catch (Throwable ex) {\n\t\t\tthrow UiException.Aide.wrap(ex, \"Unable to instantiate \"+klass);\n\t\t}\n\t}\n\t/** Instantiates a composer of the given class name.\n\t * <p>Default: use {@link Page#resolveClass} to resolve the class\n\t * and then invoke {@link #newComposer(Page, Class)} to instantiate an instance.\n\t * @since 6.0.0\n\t */\n\tpublic Composer newComposer(Page page, String className)\n\tthrows ClassNotFoundException {\n\t\treturn newComposer(page,\n\t\t\tpage != null ? page.resolveClass(className): Classes.forNameByThread(className));\n\t}\n\t/** Instantiates a server push of the given class.\n\t * <p>Default: creates an instance of klass by use of its no-arg constructor.\n\t * @since 6.0.0\n\t */\n\tpublic ServerPush newServerPush(Desktop desktop, Class klass) {\n\t\tif (!ServerPush.class.isAssignableFrom(klass))\n\t\t\tthrow new UiException(klass + \" must implement \"+ServerPush.class);\n\t\ttry {\n\t\t\treturn (ServerPush)klass.newInstance();\n\t\t} catch (Throwable ex) {\n\t\t\tthrow UiException.Aide.wrap(ex, \"Unable to instantiate \"+klass);\n\t\t}\n\t}\n\n\t/** Returns the page definition of the specified path, or null if not found.\n\t *\n\t * <p>Dependency: Execution.createComponents -&amp; Execution.getPageDefinition\n\t * -&amp; UiFactory.getPageDefiition -&amp; PageDefinitions.getPageDefinition\n\t */\n\tpublic PageDefinition getPageDefinition(RequestInfo ri, String path) {\n\t\treturn PageDefinitions.getPageDefinition(\n\t\t\tri.getWebApp(), ri.getLocator(), path);\n\t}\n\t/** Returns the page definition of the specified content; never null.\n\t *\n\t * <p>Dependency: Execution.createComponentsDirectly -&amp; Execution.getPageDefinitionDirectly\n\t * -&amp; UiFactory.getPageDefiitionDirectly -&amp; PageDefintions.getPageDefinitionDirectly\n\t */\n\tpublic PageDefinition getPageDefinitionDirectly(\n\tRequestInfo ri, String content, String extension) {\n\t\treturn PageDefinitions.getPageDefinitionDirectly(\n\t\t\tri.getWebApp(), ri.getLocator(), content, extension);\n\t}\n\n\tpublic PageDefinition getPageDefinitionDirectly(\n\tRequestInfo ri, Document content, String extension) {\n\t\treturn PageDefinitions.getPageDefinitionDirectly(\n\t\t\tri.getWebApp(), ri.getLocator(), content, extension);\n\t}\n\tpublic PageDefinition getPageDefinitionDirectly(\n\tRequestInfo ri, Reader reader, String extension) throws IOException {\n\t\treturn PageDefinitions.getPageDefinitionDirectly(\n\t\t\tri.getWebApp(), ri.getLocator(), reader, extension);\n\t}\n}\n",
+    "variant": "raw",
+    "timestamp": "2025-12-29T11:59:23.937385"
+  },
+  "prediction": {
+    "predicted_pattern": "AbstractFactory",
+    "confidence": 0.731853187084198,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.731853187084198,
+      "Adapter": 0.0017514211358502507,
+      "Builder": 0.005457775667309761,
+      "Decorator": 0.0031864233314990997,
+      "Facade": 0.02083144523203373,
+      "FactoryMethod": 0.20167002081871033,
+      "Memento": 0.003915751352906227,
+      "None": 0.0014481450198218226,
+      "Observer": 0.002198056783527136,
+      "Prototype": 0.019780799746513367,
+      "Proxy": 0.002387939253821969,
+      "Singleton": 0.003662643488496542,
+      "Visitor": 0.0018564648926258087
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "ĠAbstract",
+      "U",
+      "i",
+      "Factory",
+      "java",
+      "ĊĊ",
+      "ĉ",
+      "Pur",
+      "pose",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Description",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "History",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Wed",
+      "ĠApr",
+      "Ġ19",
+      "Ġ11",
+      "32",
+      "23",
+      "Ġ2006",
+      "ĠCreated",
+      "Ġby",
+      "Ġto",
+      "my",
+      "eh",
+      "Ċ",
+      "Ċ",
+      "Copyright",
+      "C",
+      "Ġ2006",
+      "ĠPot",
+      "ix",
+      "ĠCorporation",
+      "ĠAll",
+      "ĠRights",
+      "ĠReserved",
+      "Ċ",
+      "Ċ",
+      "IS",
+      "R",
+      "IGHT",
+      "Ċ",
+      "ĉ",
+      "This",
+      "Ġprogram",
+      "Ġis",
+      "Ġdistributed",
+      "Ġunder",
+      "ĠLG",
+      "PL",
+      "ĠVersion",
+      "Ġ2",
+      "1",
+      "Ġin",
+      "Ġthe",
+      "Ġhope",
+      "Ġthat",
+      "Ċ",
+      "ĉ",
+      "it",
+      "Ġwill",
+      "Ġbe",
+      "Ġuseful",
+      "Ġbut",
+      "ĠWITHOUT",
+      "ĠANY",
+      "ĠWARRANT",
+      "Y",
+      "Ċ",
+      "IS",
+      "R",
+      "IGHT",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "impl",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Reader",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "id",
+      "om",
+      "Document",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "lang",
+      "Class",
+      "es",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Component",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Desktop",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Exec",
+      "ution",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Exec",
+      "utions",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Page",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Rich",
+      "let",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "U",
+      "i",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "Web",
+      "App",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "ext",
+      "Before",
+      "Comp",
+      "ose",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "met",
+      "ain",
+      "fo",
+      "Component",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "met",
+      "ain",
+      "fo",
+      "Component",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "met",
+      "ain",
+      "fo",
+      "Definition",
+      "Not",
+      "Found",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "met",
+      "ain",
+      "fo",
+      "Language",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "met",
+      "ain",
+      "fo",
+      "Page",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "met",
+      "ain",
+      "fo",
+      "Page",
+      "Def",
+      "initions",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "sys",
+      "Request",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "sys",
+      "Server",
+      "Push",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "z",
+      "k",
+      "oss",
+      "z",
+      "k",
+      "ui",
+      "sys",
+      "U",
+      "i",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "AbstractUiFactoryjava",
+        "type": "identifier",
+        "shap_value": 1.9759412100866822
+      },
+      {
+        "index": 1,
+        "token": "Purpose",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "Description",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "History",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Wed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Apr",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "19",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "113223",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "2006",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "Created",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "tomyeh",
+        "type": "identifier",
+        "shap_value": 0.9456335859180242
+      },
+      {
+        "index": 12,
+        "token": "CopyrightC",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 13,
+        "token": "2006",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "Potix",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "Corporation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "Rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "Reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "ISRIGHT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "LGPL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "21",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": -0.28811988910131814
+      },
+      {
+        "index": 29,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "hope",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "it",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "will",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "be",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "useful",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "but",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "WARRANTY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "ISRIGHT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "orgzkosszkuiimpl",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 43,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.18781522752852364
+      },
+      {
+        "index": 46,
+        "token": "javaioReader",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "orgzkossidomDocument",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "orgzkosslangClasses",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 55,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.3983186631094054
+      },
+      {
+        "index": 56,
+        "token": "orgzkosszkuiComponent",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 57,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.8709857021010681
+      },
+      {
+        "index": 58,
+        "token": "orgzkosszkuiDesktop",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "orgzkosszkuiExecution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "orgzkosszkuiExecutions",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 63,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "orgzkosszkuiPage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "orgzkosszkuiRichlet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.1949293620101071
+      },
+      {
+        "index": 68,
+        "token": "orgzkosszkuiUiException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "orgzkosszkuiWebApp",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 71,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "orgzkosszkuiextBeforeCompose",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "orgzkosszkuimetainfoComponentDefinition",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 75,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "orgzkosszkuimetainfoComponentInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "orgzkosszkuimetainfoDefinitionNotFoundException",
+        "type": "identifier",
+        "shap_value": 0.08350513083233484
+      },
+      {
+        "index": 79,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "orgzkosszkuimetainfoLanguageDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "orgzkosszkuimetainfoPageDefinition",
+        "type": "identifier",
+        "shap_value": -0.7829225020142058
+      },
+      {
+        "index": 83,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.1267420443100284
+      },
+      {
+        "index": 84,
+        "token": "orgzkosszkuimetainfoPageDefinitions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "orgzkosszkuisysRequestInfo",
+        "type": "identifier",
+        "shap_value": -0.13201951215747282
+      },
+      {
+        "index": 87,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "orgzkosszkuisysServerPush",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "orgzkosszkuisysUiFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "org",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "AbstractUiFactoryjava",
+        "identifier",
+        1.9759412100866822
+      ],
+      [
+        "Purpose",
+        "identifier",
+        0.0
+      ],
+      [
+        "Description",
+        "identifier",
+        0.0
+      ],
+      [
+        "History",
+        "identifier",
+        0.0
+      ],
+      [
+        "Wed",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apr",
+        "identifier",
+        0.0
+      ],
+      [
+        "19",
+        "identifier",
+        0.0
+      ],
+      [
+        "113223",
+        "identifier",
+        0.0
+      ],
+      [
+        "2006",
+        "identifier",
+        0.0
+      ],
+      [
+        "Created",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "tomyeh",
+        "identifier",
+        0.9456335859180242
+      ],
+      [
+        "CopyrightC",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "2006",
+        "identifier",
+        0.0
+      ],
+      [
+        "Potix",
+        "identifier",
+        0.0
+      ],
+      [
+        "Corporation",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "Rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "Reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "ISRIGHT",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "LGPL",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "21",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        -0.28811988910131814
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "hope",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "it",
+        "identifier",
+        0.0
+      ],
+      [
+        "will",
+        "identifier",
+        0.0
+      ],
+      [
+        "be",
+        "identifier",
+        0.0
+      ],
+      [
+        "useful",
+        "identifier",
+        0.0
+      ],
+      [
+        "but",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTY",
+        "identifier",
+        0.0
+      ],
+      [
+        "ISRIGHT",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiimpl",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.18781522752852364
+      ],
+      [
+        "javaioReader",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkossidomDocument",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosslangClasses",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        0.3983186631094054
+      ],
+      [
+        "orgzkosszkuiComponent",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        -0.8709857021010681
+      ],
+      [
+        "orgzkosszkuiDesktop",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiExecution",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiExecutions",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiPage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiRichlet",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.1949293620101071
+      ],
+      [
+        "orgzkosszkuiUiException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiWebApp",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuiextBeforeCompose",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuimetainfoComponentDefinition",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuimetainfoComponentInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuimetainfoDefinitionNotFoundException",
+        "identifier",
+        0.08350513083233484
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuimetainfoLanguageDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuimetainfoPageDefinition",
+        "identifier",
+        -0.7829225020142058
+      ],
+      [
+        "import",
+        "syntax",
+        1.1267420443100284
+      ],
+      [
+        "orgzkosszkuimetainfoPageDefinitions",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuisysRequestInfo",
+        "identifier",
+        -0.13201951215747282
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuisysServerPush",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgzkosszkuisysUiFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "org",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.3865539393903883,
+    "syntax_shap_sum": 0.27133041577973505,
+    "identifier_count": 63,
+    "syntax_count": 30,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      42,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92
+    ],
+    "syntax_indices": [
+      41,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91
+    ],
+    "predicted_pattern": "AbstractFactory",
+    "true_pattern": "AbstractFactory",
+    "correct": true,
+    "confidence": 0.731853187084198
+  },
+  "ground_truth": {
+    "true_pattern": "AbstractFactory",
+    "correct": true
+  }
+}

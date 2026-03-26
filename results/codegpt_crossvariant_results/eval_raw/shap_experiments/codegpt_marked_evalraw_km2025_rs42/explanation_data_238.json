@@ -1,0 +1,1378 @@
+{
+  "sample_index": 238,
+  "sample_metadata": {
+    "original_text": "/*******************************************************************************\n * Copyright (c) 2009, 2010 Alena Laskavaia \n * All rights reserved. This program and the accompanying materials\n * are made available under the terms of the Eclipse Public License v1.0\n * which accompanies this distribution, and is available at\n * http://www.eclipse.org/legal/epl-v10.html\n *\n * Contributors:\n *    Alena Laskavaia  - initial API and implementation\n *******************************************************************************/\npackage org.eclipse.cdt.codan.core.cxx.internal.model.cfg;\n\nimport java.util.ArrayList;\nimport java.util.Collection;\nimport java.util.HashMap;\nimport java.util.Iterator;\n\nimport org.eclipse.cdt.codan.core.model.cfg.IBasicBlock;\nimport org.eclipse.cdt.codan.core.model.cfg.IBranchNode;\nimport org.eclipse.cdt.codan.core.model.cfg.ICfgData;\nimport org.eclipse.cdt.codan.core.model.cfg.IConnectorNode;\nimport org.eclipse.cdt.codan.core.model.cfg.IDecisionNode;\nimport org.eclipse.cdt.codan.core.model.cfg.IExitNode;\nimport org.eclipse.cdt.codan.core.model.cfg.IJumpNode;\nimport org.eclipse.cdt.codan.core.model.cfg.IPlainNode;\nimport org.eclipse.cdt.codan.core.model.cfg.ISingleOutgoing;\nimport org.eclipse.cdt.codan.core.model.cfg.IStartNode;\nimport org.eclipse.cdt.codan.internal.core.cfg.AbstractBasicBlock;\nimport org.eclipse.cdt.codan.internal.core.cfg.DecisionNode;\nimport org.eclipse.cdt.codan.internal.core.cfg.JumpNode;\nimport org.eclipse.cdt.core.dom.ast.IASTBreakStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTCaseStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTCompoundStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTContinueStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclarationStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTDefaultStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTDoStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTExpression;\nimport org.eclipse.cdt.core.dom.ast.IASTExpressionStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTForStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTFunctionCallExpression;\nimport org.eclipse.cdt.core.dom.ast.IASTFunctionDefinition;\nimport org.eclipse.cdt.core.dom.ast.IASTGotoStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTIfStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTLabelStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTNode;\nimport org.eclipse.cdt.core.dom.ast.IASTNullStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTProblemStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTReturnStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTSwitchStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTUnaryExpression;\nimport org.eclipse.cdt.core.dom.ast.IASTWhileStatement;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTCatchHandler;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTTryBlockStatement;\n\n/**\n * This class creates C control flow graph\n */\npublic class ControlFlowGraphBuilder {\n\tCxxStartNode start;\n\tCollection<IExitNode> exits;\n\tCollection<IBasicBlock> dead;\n\tCxxExitNode returnExit;\n\tCxxNodeFactory factory = new CxxNodeFactory();\n\tIConnectorNode outerBreak;\n\tIConnectorNode outerContinue;\n\tHashMap<String, IBasicBlock> labels = new HashMap<String, IBasicBlock>(0);\n\n\t/**\n\t * @param def\n\t * @return\n\t */\n\tpublic CxxControlFlowGraph build(IASTFunctionDefinition def) {\n\t\tIASTStatement body = def.getBody();\n\t\tstart = new CxxStartNode();\n\t\texits = new ArrayList<IExitNode>();\n\t\tdead = new ArrayList<IBasicBlock>();\n\t\tIBasicBlock last = createSubGraph(start, body);\n\t\tif (!(last instanceof IExitNode) && !deadConnector(last)) {\n\t\t\treturnExit = factory.createExitNode(null);\n\t\t\treturnExit.setStartNode(start);\n\t\t\taddOutgoing(last, returnExit);\n\t\t\texits.add(returnExit);\n\t\t\tif (dead.size() > 0) {\n\t\t\t\tfor (Iterator<IBasicBlock> iterator = dead.iterator(); iterator.hasNext();) {\n\t\t\t\t\tIBasicBlock ds = iterator.next();\n\t\t\t\t\tIBasicBlock dl = findLast(ds);\n\t\t\t\t\tif (dl != null && dl.getOutgoingSize() == 0 && dl != returnExit) {\n\t\t\t\t\t\t((AbstractBasicBlock) dl).addOutgoing(returnExit);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tCxxControlFlowGraph graph = new CxxControlFlowGraph(start, exits);\n\t\tgraph.setUnconnectedNodes(dead);\n\t\treturn graph;\n\t}\n\n\t/**\n\t * @param last\n\t * @return\n\t */\n\tprivate boolean deadConnector(IBasicBlock conn) {\n\t\tif (conn instanceof IJumpNode || conn instanceof IConnectorNode) {\n\t\t\tif (conn.getIncomingSize() == 0) {\n\t\t\t\treturn true;\n\t\t\t}\n\t\t\tif (conn instanceof IJumpNode) {\n\t\t\t\tIJumpNode jm = (IJumpNode) conn;\n\t\t\t\tif (jm.isBackwardArc())\n\t\t\t\t\treturn false;\n\t\t\t}\n\t\t\tIBasicBlock[] conns = conn.getIncomingNodes();\n\t\t\tfor (int i = 0; i < conns.length; i++) {\n\t\t\t\tIBasicBlock bb = conns[i];\n\t\t\t\tif (!deadConnector(bb))\n\t\t\t\t\treturn false;\n\t\t\t}\n\t\t\treturn true;\n\t\t}\n\t\treturn false;\n\t}\n\n\tpublic IBasicBlock findLast(IBasicBlock node) {\n\t\tif (node instanceof IJumpNode)\n\t\t\treturn null;\n\t\tif (node.getOutgoingSize() == 0)\n\t\t\treturn node;\n\t\tif (node instanceof ISingleOutgoing) {\n\t\t\treturn findLast(((ISingleOutgoing) node).getOutgoing());\n\t\t} else if (node instanceof IDecisionNode) {\n\t\t\treturn findLast(((IDecisionNode) node).getMergeNode().getOutgoing());\n\t\t}\n\t\treturn node;\n\t}\n\n\t/**\n\t * @param start2\n\t * @param body\n\t */\n\tprivate IBasicBlock createSubGraph(IBasicBlock prev, IASTNode body) {\n\t\tif (body instanceof IASTCompoundStatement) {\n\t\t\tIASTCompoundStatement comp = (IASTCompoundStatement) body;\n\t\t\tIASTNode[] children = comp.getChildren();\n\t\t\tfor (int i = 0; i < children.length; i++) {\n\t\t\t\tIASTNode node = children[i];\n\t\t\t\tIBasicBlock last = createSubGraph(prev, node);\n\t\t\t\tprev = last;\n\t\t\t}\n\t\t} else if (body instanceof IASTExpressionStatement || body instanceof IASTDeclarationStatement || body instanceof IASTNullStatement) {\n\t\t\tif (isThrowStatement(body) || isExitStatement(body)) {\n\t\t\t\tCxxExitNode node = createExitNode(prev, body);\n\t\t\t\treturn node;\n\t\t\t}\n\t\t\tCxxPlainNode node = factory.createPlainNode(body);\n\t\t\taddOutgoing(prev, node);\n\t\t\treturn node;\n\t\t} else if (body instanceof IASTIfStatement) {\n\t\t\treturn createIf(prev, (IASTIfStatement) body);\n\t\t} else if (body instanceof IASTWhileStatement) {\n\t\t\treturn createWhile(prev, (IASTWhileStatement) body);\n\t\t} else if (body instanceof IASTForStatement) {\n\t\t\treturn createFor(prev, (IASTForStatement) body);\n\t\t} else if (body instanceof IASTDoStatement) {\n\t\t\treturn createDoWhile(prev, (IASTDoStatement) body);\n\t\t} else if (body instanceof IASTReturnStatement) {\n\t\t\tCxxExitNode node = createExitNode(prev, body);\n\t\t\treturn node;\n\t\t} else if (body instanceof IASTBreakStatement) {\n\t\t\tif (outerBreak != null)\n\t\t\t\treturn addJump(prev, outerBreak);\n\t\t\treturn prev;\n\t\t} else if (body instanceof IASTContinueStatement) {\n\t\t\tif (outerContinue != null)\n\t\t\t\treturn addJump(prev, outerContinue);\n\t\t\treturn prev;\n\t\t} else if (body instanceof IASTSwitchStatement) {\n\t\t\treturn createSwitch(prev, (IASTSwitchStatement) body);\n\t\t} else if (body instanceof IASTLabelStatement) {\n\t\t\tIASTLabelStatement ast = (IASTLabelStatement) body;\n\t\t\tString labelName = ast.getName().toString();\n\t\t\tIBranchNode labNode = (IBranchNode) labels.get(labelName);\n\t\t\tIConnectorNode conn;\n\t\t\tif (labNode != null) {\n\t\t\t\tconn = (IConnectorNode) labNode.getOutgoing();\n\t\t\t\taddOutgoing(prev, labNode);\n\t\t\t} else {\n\t\t\t\t// labeled statement contains of connector for jumps, branch for\n\t\t\t\t// label\n\t\t\t\t// and nested statement\n\t\t\t\tconn = createLabelNodes(prev, labelName);\n\t\t\t}\n\t\t\treturn createSubGraph(conn, ast.getNestedStatement());\n\t\t} else if (body instanceof IASTGotoStatement) {\n\t\t\tIASTGotoStatement ast = (IASTGotoStatement) body;\n\t\t\tString labelName = ast.getName().toString();\n\t\t\tIConnectorNode conn;\n\t\t\tIBranchNode labNode = (IBranchNode) labels.get(labelName);\n\t\t\tif (labNode != null) {\n\t\t\t\tconn = (IConnectorNode) labNode.getOutgoing();\n\t\t\t} else {\n\t\t\t\tconn = createLabelNodes(null, labelName);\n\t\t\t}\n\t\t\tIJumpNode gotoNode = factory.createJumpNode();\n\t\t\t((JumpNode) gotoNode).setJump(conn, labNode != null);\n\t\t\taddOutgoing(prev, gotoNode);\n\t\t\treturn gotoNode;\n\t\t} else if (body instanceof IASTProblemStatement) {\n\t\t\t// System.err.println(\"problem\");\n\t\t\tCxxPlainNode node = factory.createPlainNode(body);\n\t\t\taddOutgoing(prev, node);\n\t\t\treturn node;\n\t\t} else if (body == null) {\n\t\t\t// skip - sometimes body is empty such as no else\n\t\t} else if (body instanceof ICPPASTTryBlockStatement) {\n\t\t\treturn createTry(prev, (ICPPASTTryBlockStatement) body);\n\t\t} else {\n\t\t\tSystem.err.println(\"unknown statement for cfg: \" + body); //$NON-NLS-1$\n\t\t}\n\t\treturn prev;\n\t}\n\n\t/**\n\t * @param prev\n\t * @param body\n\t * @return\n\t */\n\tprivate IBasicBlock createTry(IBasicBlock prev, ICPPASTTryBlockStatement body) {\n\t\tDecisionNode ifNode = factory.createDecisionNode(body);\n\t\taddOutgoing(prev, ifNode);\n\t\tIConnectorNode mergeNode = factory.createConnectorNode();\n\t\tifNode.setMergeNode(mergeNode);\n\t\tIBranchNode thenNode = factory.createBranchNode(IBranchNode.THEN);\n\t\taddOutgoing(ifNode, thenNode);\n\t\tIBasicBlock then = createSubGraph(thenNode, body.getTryBody());\n\t\taddJump(then, mergeNode);\n\t\tICPPASTCatchHandler[] catchHandlers = body.getCatchHandlers();\n\t\tfor (int i = 0; i < catchHandlers.length; i++) {\n\t\t\tICPPASTCatchHandler handler = catchHandlers[i];\n\t\t\tIBranchNode handlerNode = factory.createBranchNode(handler.getDeclaration());\n\t\t\taddOutgoing(ifNode, handlerNode);\n\t\t\tIBasicBlock els = createSubGraph(handlerNode, handler.getCatchBody());\n\t\t\taddJump(els, mergeNode);\n\t\t}\n\t\treturn mergeNode;\n\t}\n\n\t/**\n\t * @param body\n\t * @return\n\t */\n\tprivate boolean isThrowStatement(IASTNode body) {\n\t\tif (!(body instanceof IASTExpressionStatement))\n\t\t\treturn false;\n\t\tIASTExpression expression = ((IASTExpressionStatement) body).getExpression();\n\t\tif (!(expression instanceof IASTUnaryExpression))\n\t\t\treturn false;\n\t\treturn ((IASTUnaryExpression) expression).getOperator() == IASTUnaryExpression.op_throw;\n\t}\n\n\tprivate boolean isExitStatement(IASTNode body) {\n\t\tif (!(body instanceof IASTExpressionStatement))\n\t\t\treturn false;\n\t\tIASTExpression expression = ((IASTExpressionStatement) body).getExpression();\n\t\tif (!(expression instanceof IASTFunctionCallExpression))\n\t\t\treturn false;\n\t\tIASTExpression functionNameExpression = ((IASTFunctionCallExpression) expression).getFunctionNameExpression();\n\t\treturn functionNameExpression.getRawSignature().equals(\"exit\"); //$NON-NLS-1$\n\t}\n\n\t/**\n\t * @param prev\n\t * @param body\n\t * @return\n\t */\n\tprotected CxxExitNode createExitNode(IBasicBlock prev, IASTNode body) {\n\t\tCxxExitNode node = factory.createExitNode(body);\n\t\tnode.setStartNode(start);\n\t\taddOutgoing(prev, node);\n\t\texits.add(node);\n\t\treturn node;\n\t}\n\n\t/**\n\t * @param prev\n\t * @param labelName\n\t * @return\n\t */\n\tprotected IConnectorNode createLabelNodes(IBasicBlock prev, String labelName) {\n\t\tIBranchNode branch = factory.createBranchNode(labelName);\n\t\tif (prev != null)\n\t\t\taddOutgoing(prev, branch);\n\t\tlabels.put(labelName, branch);\n\t\tIConnectorNode conn = factory.createConnectorNode();\n\t\taddOutgoing(branch, conn);\n\t\treturn conn;\n\t}\n\n\t/**\n\t * @param prev\n\t * @param body\n\t * @return\n\t */\n\tprotected IBasicBlock createIf(IBasicBlock prev, IASTIfStatement body) {\n\t\tDecisionNode ifNode = factory.createDecisionNode(body.getConditionExpression());\n\t\taddOutgoing(prev, ifNode);\n\t\tIConnectorNode mergeNode = factory.createConnectorNode();\n\t\tifNode.setMergeNode(mergeNode);\n\t\tIBranchNode thenNode = factory.createBranchNode(IBranchNode.THEN);\n\t\taddOutgoing(ifNode, thenNode);\n\t\tIBasicBlock then = createSubGraph(thenNode, body.getThenClause());\n\t\taddJump(then, mergeNode);\n\t\tIBranchNode elseNode = factory.createBranchNode(IBranchNode.ELSE);\n\t\taddOutgoing(ifNode, elseNode);\n\t\tIBasicBlock els = createSubGraph(elseNode, body.getElseClause());\n\t\taddJump(els, mergeNode);\n\t\treturn mergeNode;\n\t}\n\n\t/**\n\t * @param prev\n\t * @param body\n\t * @return\n\t */\n\tprivate IBasicBlock createSwitch(IBasicBlock prev, IASTSwitchStatement body) {\n\t\tDecisionNode node = factory.createDecisionNode(body.getControllerExpression());\n\t\taddOutgoing(prev, node);\n\t\tIConnectorNode conn = factory.createConnectorNode();\n\t\tnode.setMergeNode(conn);\n\t\tcreateSwitchBody(node, conn, body.getBody());\n\t\treturn conn;\n\t}\n\n\t/**\n\t * @param switchNode\n\t * @param mergeNode\n\t * @param def\n\t * @param body\n\t */\n\tprivate void createSwitchBody(DecisionNode switchNode, IConnectorNode mergeNode, IASTStatement body) {\n\t\tif (!(body instanceof IASTCompoundStatement))\n\t\t\treturn; // bad\n\t\tIASTCompoundStatement comp = (IASTCompoundStatement) body;\n\t\tIASTNode[] children = comp.getChildren();\n\t\tIBasicBlock prev = switchNode;\n\t\tfor (int i = 0; i < children.length; i++) {\n\t\t\tIASTNode elem = children[i];\n\t\t\tif (elem instanceof IASTCaseStatement || elem instanceof IASTDefaultStatement) {\n\t\t\t\tIBranchNode lbl = null;\n\t\t\t\tif (elem instanceof IASTCaseStatement) {\n\t\t\t\t\tIASTCaseStatement caseSt = (IASTCaseStatement) elem;\n\t\t\t\t\tlbl = factory.createBranchNode(caseSt);\n\t\t\t\t} else if (elem instanceof IASTDefaultStatement) {\n\t\t\t\t\tlbl = factory.createBranchNode(IBranchNode.DEFAULT);\n\t\t\t\t}\n\t\t\t\tif (!(prev instanceof IExitNode) && prev != switchNode) {\n\t\t\t\t\tIConnectorNode here = factory.createConnectorNode();\n\t\t\t\t\taddJump(prev, here);\n\t\t\t\t\taddOutgoing(lbl, here);\n\t\t\t\t\tprev = here;\n\t\t\t\t} else {\n\t\t\t\t\tprev = lbl;\n\t\t\t\t}\n\t\t\t\taddOutgoing(switchNode, lbl);\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tif (elem instanceof IASTBreakStatement) {\n\t\t\t\tprev = addJump(prev, mergeNode);\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tIBasicBlock last = createSubGraph(prev, elem);\n\t\t\tprev = last;\n\t\t}\n\t\taddJump(prev, mergeNode);\n\t}\n\n\t/**\n\t * @param prev\n\t * @param forNode\n\t * @return\n\t */\n\tprivate IBasicBlock createFor(IBasicBlock prev, IASTForStatement forNode) {\n\t\t// add initializer\n\t\tIPlainNode init = factory.createPlainNode(forNode.getInitializerStatement());\n\t\taddOutgoing(prev, init);\n\t\tprev = init;\n\t\t// add continue connector\n\t\tIConnectorNode beforeCheck = factory.createConnectorNode();\n\t\taddOutgoing(prev, beforeCheck);\n\t\t// decision node\n\t\tCxxDecisionNode decision = factory.createDecisionNode(forNode.getConditionExpression());\n\t\taddOutgoing(beforeCheck, decision);\n\t\t// add break connector\n\t\tIConnectorNode nBreak = factory.createConnectorNode();\n\t\tdecision.setMergeNode(nBreak);\n\t\t// create body and jump to continue node\n\t\tIBranchNode loopStart = factory.createBranchNode(IBranchNode.THEN);\n\t\taddOutgoing(decision, loopStart);\n\t\t// set break/continue\n\t\tIConnectorNode nContinue = factory.createConnectorNode();\n\t\tIConnectorNode savedContinue = outerContinue;\n\t\tIConnectorNode savedBreak = outerBreak;\n\t\touterContinue = nContinue;\n\t\touterBreak = nBreak;\n\t\tIBasicBlock endBody = createSubGraph(loopStart, forNode.getBody());\n\t\touterContinue = savedContinue;\n\t\touterBreak = savedBreak;\n\t\t// inc\n\t\tIPlainNode inc = factory.createPlainNode(forNode.getIterationExpression());\n\t\taddOutgoing(endBody, nContinue);\n\t\taddOutgoing(nContinue, inc);\n\t\t// connect with backward link\n\t\taddJump(inc, beforeCheck, true);\n\t\t// add \"else\" branch\n\t\tIBranchNode loopEnd = factory.createBranchNode(IBranchNode.ELSE);\n\t\taddOutgoing(decision, loopEnd);\n\t\taddJump(loopEnd, nBreak);\n\t\treturn nBreak;\n\t}\n\n\t/**\n\t * @param prev\n\t * @param body\n\t * @return\n\t */\n\tprotected IBasicBlock createWhile(IBasicBlock prev, IASTWhileStatement body) {\n\t\t// add continue connector\n\t\tIConnectorNode nContinue = factory.createConnectorNode();\n\t\taddOutgoing(prev, nContinue);\n\t\t// decision node\n\t\tCxxDecisionNode decision = factory.createDecisionNode(body.getCondition());\n\t\taddOutgoing(nContinue, decision);\n\t\t// add break connector\n\t\tIConnectorNode nBreak = factory.createConnectorNode();\n\t\tdecision.setMergeNode(nBreak);\n\t\t// create body and jump to continue node\n\t\tIBranchNode loopStart = factory.createBranchNode(IBranchNode.THEN);\n\t\taddOutgoing(decision, loopStart);\n\t\t// set break/continue\n\t\tIConnectorNode savedContinue = outerContinue;\n\t\tIConnectorNode savedBreak = outerBreak;\n\t\touterContinue = nContinue;\n\t\touterBreak = nBreak;\n\t\tIBasicBlock endBody = createSubGraph(loopStart, body.getBody());\n\t\t// restore\n\t\touterContinue = savedContinue;\n\t\touterBreak = savedBreak;\n\t\t// backward jump\n\t\taddJump(endBody, nContinue, true);\n\t\t// connect with else branch\n\t\tIBranchNode loopEnd = factory.createBranchNode(IBranchNode.ELSE);\n\t\taddOutgoing(decision, loopEnd);\n\t\taddJump(loopEnd, nBreak);\n\t\treturn nBreak;\n\t}\n\n\tprotected IBasicBlock createDoWhile(IBasicBlock prev, IASTDoStatement body) {\n\t\t// create body and jump to continue node\n\t\tIConnectorNode loopStart = factory.createConnectorNode();\n\t\taddOutgoing(prev, loopStart);\n\t\t// continue/break\n\t\tIConnectorNode nContinue = factory.createConnectorNode();\n\t\tIConnectorNode nBreak = factory.createConnectorNode();\n\t\tIConnectorNode savedContinue = outerContinue;\n\t\tIConnectorNode savedBreak = outerBreak;\n\t\touterContinue = nContinue;\n\t\touterBreak = nBreak;\n\t\tIBasicBlock endBody = createSubGraph(loopStart, body.getBody());\n\t\t// restore\n\t\touterContinue = savedContinue;\n\t\touterBreak = savedBreak;\n\t\t// add continue connector\n\t\taddOutgoing(endBody, nContinue);\n\t\t// decision node\n\t\tCxxDecisionNode decision = factory.createDecisionNode(body.getCondition());\n\t\taddOutgoing(nContinue, decision);\n\t\t// then branch\n\t\tIBranchNode thenNode = factory.createBranchNode(IBranchNode.THEN);\n\t\taddOutgoing(decision, thenNode);\n\t\tIJumpNode jumpToStart = factory.createJumpNode();\n\t\taddOutgoing(thenNode, jumpToStart);\n\t\t((JumpNode) jumpToStart).setBackward(true);\n\t\t// connect with backward link\n\t\taddOutgoing(jumpToStart, loopStart);\n\t\t// connect with else branch\n\t\tIBranchNode loopEnd = factory.createBranchNode(IBranchNode.ELSE);\n\t\taddOutgoing(decision, loopEnd);\n\t\t// add break connector\n\t\tdecision.setMergeNode(nBreak);\n\t\taddJump(loopEnd, nBreak);\n\t\treturn nBreak;\n\t}\n\n\tprivate IJumpNode addJump(IBasicBlock prev, IConnectorNode conn) {\n\t\treturn addJump(prev, conn, false);\n\t}\n\n\tprivate IJumpNode addJump(IBasicBlock prev, IConnectorNode conn, boolean backward) {\n\t\tif (prev instanceof IJumpNode)\n\t\t\treturn (IJumpNode) prev;\n\t\tif (prev instanceof IExitNode)\n\t\t\treturn null;\n\t\tIJumpNode jump = factory.createJumpNode();\n\t\taddOutgoing(prev, jump);\n\t\taddOutgoing(jump, conn);\n\t\t((JumpNode) jump).setBackward(backward);\n\t\treturn jump;\n\t}\n\n\t/**\n\t * @param prev\n\t * @param node\n\t */\n\tprivate void addOutgoing(IBasicBlock prev, IBasicBlock node) {\n\t\tif (prev instanceof IExitNode || prev == null) {\n\t\t\tdead.add(node);\n\t\t\treturn;\n\t\t} else if (prev instanceof ICfgData) {\n\t\t\tif (prev instanceof IDecisionNode && !(node instanceof IBranchNode)) {\n\t\t\t\tdead.add(node);\n\t\t\t\treturn;\n\t\t\t}\n\t\t\t((AbstractBasicBlock) prev).addOutgoing(node);\n\t\t}\n\t\tif (!(node instanceof IStartNode))\n\t\t\t((AbstractBasicBlock) node).addIncoming(prev);\n\t}\n}\n",
+    "training_variant": "marked",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-08T19:58:17.706565"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.30382394790649414,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.026001261547207832,
+      "Adapter": 0.04302258417010307,
+      "Builder": 0.18446242809295654,
+      "Decorator": 0.002278548199683428,
+      "Facade": 0.30382394790649414,
+      "FactoryMethod": 0.020087139680981636,
+      "Memento": 0.07058408111333847,
+      "None": 0.018427463248372078,
+      "Observer": 0.06018342822790146,
+      "Prototype": 0.015446800738573074,
+      "Proxy": 0.00784916803240776,
+      "Singleton": 0.22045864164829254,
+      "Visitor": 0.027374502271413803
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2009",
+      "Ġ2010",
+      "ĠA",
+      "len",
+      "a",
+      "ĠL",
+      "ask",
+      "av",
+      "aia",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "ĠThis",
+      "Ġprogram",
+      "Ġand",
+      "Ġthe",
+      "Ġac",
+      "company",
+      "ing",
+      "Ġmaterials",
+      "Ċ",
+      "Ġare",
+      "Ġmade",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠE",
+      "clipse",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "1",
+      "0",
+      "Ċ",
+      "Ġwhich",
+      "Ġaccomp",
+      "anies",
+      "Ġthis",
+      "Ġdistribution",
+      "Ġand",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "ec",
+      "lipse",
+      "org",
+      "legal",
+      "ep",
+      "l",
+      "v",
+      "10",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠCon",
+      "trib",
+      "utors",
+      "Ċ",
+      "ĠA",
+      "len",
+      "a",
+      "ĠL",
+      "ask",
+      "av",
+      "aia",
+      "Ġinitial",
+      "ĠAPI",
+      "Ġand",
+      "Ġimplementation",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "cxx",
+      "internal",
+      "model",
+      "cfg",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "IB",
+      "asic",
+      "Block",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "IB",
+      "ranch",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "IC",
+      "fg",
+      "Data",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "I",
+      "Connector",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "ID",
+      "ec",
+      "ision",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "I",
+      "Exit",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "I",
+      "Jump",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "IP",
+      "lain",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "IS",
+      "ingle",
+      "Outgoing",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "core",
+      "model",
+      "cfg",
+      "I",
+      "Start",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "internal",
+      "core",
+      "cfg",
+      "Abstract",
+      "Basic",
+      "Block",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "internal",
+      "core",
+      "cfg",
+      "Decision",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "cod",
+      "an",
+      "internal",
+      "core",
+      "cfg",
+      "Jump",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Break",
+      "Statement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": -0.18534718527200394
+      },
+      {
+        "index": 1,
+        "token": "2009",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "2010",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Alena",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Laskavaia",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "accompanying",
+        "type": "identifier",
+        "shap_value": -0.16483767422878456
+      },
+      {
+        "index": 13,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "Eclipse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "v10",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "accompanies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": -0.15564845623200654
+      },
+      {
+        "index": 31,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "httpwwweclipseorglegaleplv10html",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "Contributors",
+        "type": "identifier",
+        "shap_value": 0.42614674163056876
+      },
+      {
+        "index": 36,
+        "token": "Alena",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "Laskavaia",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "initial",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "API",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsecdtcodancorecxxinternalmodelcfg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0250600835412643
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipsecdtcodancoremodelcfgIBasicBlock",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipsecdtcodancoremodelcfgIBranchNode",
+        "type": "identifier",
+        "shap_value": 0.6001832543680166
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipsecdtcodancoremodelcfgICfgData",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgeclipsecdtcodancoremodelcfgIConnectorNode",
+        "type": "identifier",
+        "shap_value": 0.21925529004769315
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgeclipsecdtcodancoremodelcfgIDecisionNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgeclipsecdtcodancoremodelcfgIExitNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgeclipsecdtcodancoremodelcfgIJumpNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgeclipsecdtcodancoremodelcfgIPlainNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgeclipsecdtcodancoremodelcfgISingleOutgoing",
+        "type": "identifier",
+        "shap_value": 0.1069807831739066
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "orgeclipsecdtcodancoremodelcfgIStartNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "orgeclipsecdtcodaninternalcorecfgAbstractBasicBlock",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "orgeclipsecdtcodaninternalcorecfgDecisionNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "orgeclipsecdtcodaninternalcorecfgJumpNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "orgeclipsecdtcoredomastIASTBreakStatement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "orgeclipsecdtcoredomastIAST",
+        "type": "identifier",
+        "shap_value": -0.012121654173033146
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        -0.18534718527200394
+      ],
+      [
+        "2009",
+        "identifier",
+        0.0
+      ],
+      [
+        "2010",
+        "identifier",
+        0.0
+      ],
+      [
+        "Alena",
+        "identifier",
+        0.0
+      ],
+      [
+        "Laskavaia",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanying",
+        "identifier",
+        -0.16483767422878456
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eclipse",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "v10",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanies",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        -0.15564845623200654
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwweclipseorglegaleplv10html",
+        "identifier",
+        0.0
+      ],
+      [
+        "Contributors",
+        "identifier",
+        0.42614674163056876
+      ],
+      [
+        "Alena",
+        "identifier",
+        0.0
+      ],
+      [
+        "Laskavaia",
+        "identifier",
+        0.0
+      ],
+      [
+        "initial",
+        "identifier",
+        0.0
+      ],
+      [
+        "API",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancorecxxinternalmodelcfg",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0250600835412643
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIBasicBlock",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIBranchNode",
+        "identifier",
+        0.6001832543680166
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgICfgData",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIConnectorNode",
+        "identifier",
+        0.21925529004769315
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIDecisionNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIExitNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIJumpNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIPlainNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgISingleOutgoing",
+        "identifier",
+        0.1069807831739066
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodancoremodelcfgIStartNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodaninternalcorecfgAbstractBasicBlock",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodaninternalcorecfgDecisionNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcodaninternalcorecfgJumpNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTBreakStatement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIAST",
+        "identifier",
+        -0.012121654173033146
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.834611099314357,
+    "syntax_shap_sum": 0.0250600835412643,
+    "identifier_count": 57,
+    "syntax_count": 25,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      43,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81
+    ],
+    "syntax_indices": [
+      23,
+      42,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.30382394790649414
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

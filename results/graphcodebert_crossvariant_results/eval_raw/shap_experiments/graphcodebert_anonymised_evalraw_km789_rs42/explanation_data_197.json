@@ -1,0 +1,1672 @@
+{
+  "sample_index": 197,
+  "sample_metadata": {
+    "original_text": "/*******************************************************************************\n * Copyright (c) 2002, 2009 IBM Corporation and others.\n * All rights reserved. This program and the accompanying materials\n * are made available under the terms of the Eclipse Public License v1.0\n * which accompanies this distribution, and is available at\n * http://www.eclipse.org/legal/epl-v10.html\n *\n * Contributors:\n * Rational Software - Initial API and implementation\n * Anton Leherbauer (Wind River Systems)\n *******************************************************************************/\npackage org.eclipse.cdt.internal.ui.editor;\n\n\nimport java.net.URI;\nimport java.util.ArrayList;\nimport java.util.HashSet;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Set;\n\nimport org.eclipse.core.filebuffers.FileBuffers;\nimport org.eclipse.core.filebuffers.ITextFileBuffer;\nimport org.eclipse.core.filebuffers.ITextFileBufferManager;\nimport org.eclipse.core.filebuffers.LocationKind;\nimport org.eclipse.core.filesystem.EFS;\nimport org.eclipse.core.filesystem.IFileStore;\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.ResourceAttributes;\nimport org.eclipse.core.runtime.Assert;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IAdaptable;\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.IStatus;\nimport org.eclipse.core.runtime.NullProgressMonitor;\nimport org.eclipse.jface.text.BadLocationException;\nimport org.eclipse.jface.text.DefaultLineTracker;\nimport org.eclipse.jface.text.DocumentEvent;\nimport org.eclipse.jface.text.IDocument;\nimport org.eclipse.jface.text.IDocumentListener;\nimport org.eclipse.jface.text.ISynchronizable;\nimport org.eclipse.swt.widgets.Display;\n\nimport org.eclipse.cdt.core.model.BufferChangedEvent;\nimport org.eclipse.cdt.core.model.CModelException;\nimport org.eclipse.cdt.core.model.IBuffer;\nimport org.eclipse.cdt.core.model.IBufferChangedListener;\nimport org.eclipse.cdt.core.model.IOpenable;\nimport org.eclipse.cdt.ui.CUIPlugin;\n\n\n/**\n * Adapts <code>IDocument</code> to <code>IBuffer</code>. Uses the\n * same algorithm as the text widget to determine the buffer's line delimiter.\n * All text inserted into the buffer is converted to this line delimiter.\n * This class is <code>public</code> for test purposes only.\n * \n * This class is similar to the JDT DocumentAdapter class.\n */\npublic class DocumentAdapter implements IBuffer, IDocumentListener, IAdaptable {\n\n\t/**\n\t * Internal implementation of a NULL instanceof IBuffer.\n\t */\n\tstatic private class NullBuffer implements IBuffer {\n\t\t\t\n\t\t@Override\n\t\tpublic void addBufferChangedListener(IBufferChangedListener listener) {}\n\t\t\n\t\t@Override\n\t\tpublic void append(char[] text) {}\n\t\t\n\t\t@Override\n\t\tpublic void append(String text) {}\n\t\t\n\t\t@Override\n\t\tpublic void close() {}\n\t\t\n\t\t@Override\n\t\tpublic char getChar(int position) {\n\t\t\treturn 0;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic char[] getCharacters() {\n\t\t\treturn null;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic String getContents() {\n\t\t\treturn null;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic int getLength() {\n\t\t\treturn 0;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic IOpenable getOwner() {\n\t\t\treturn null;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic String getText(int offset, int length) {\n\t\t\treturn null;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic IResource getUnderlyingResource() {\n\t\t\treturn null;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic boolean hasUnsavedChanges() {\n\t\t\treturn false;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic boolean isClosed() {\n\t\t\treturn false;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic boolean isReadOnly() {\n\t\t\treturn true;\n\t\t}\n\t\t\n\t\t@Override\n\t\tpublic void removeBufferChangedListener(IBufferChangedListener listener) {}\n\t\t\n\t\t@Override\n\t\tpublic void replace(int position, int length, char[] text) {}\n\t\t\n\t\t@Override\n\t\tpublic void replace(int position, int length, String text) {}\n\t\t\n\t\t@Override\n\t\tpublic void save(IProgressMonitor progress, boolean force) throws CModelException {}\n\t\t\n\t\t@Override\n\t\tpublic void setContents(char[] contents) {}\n\t\t\n\t\t@Override\n\t\tpublic void setContents(String contents) {}\n\t}\n\t\t\n\t\n\t/** NULL implementing <code>IBuffer</code> */\n\tpublic final static IBuffer NULL= new NullBuffer();\n\n\t/**\n\t *  Executes a document set content call in the ui thread.\n\t */\n\tprotected class DocumentSetCommand implements Runnable {\n\t\t\n\t\tprivate String fContents;\n\t\t\n\t\t@Override\n\t\tpublic void run() {\n\t\t\tfDocument.set(fContents);\n\t\t}\n\t\n\t\tpublic void set(String contents) {\n\t\t\tfContents= contents;\n\t\t\tDisplay.getDefault().syncExec(this);\n\t\t}\n\t}\n\n\t/**\n\t * Executes a document replace call in the ui thread.\n\t */\n\tprotected class DocumentReplaceCommand implements Runnable {\n\t\t\n\t\tprivate int fOffset;\n\t\tprivate int fLength;\n\t\tprivate String fText;\n\t\t\n\t\t@Override\n\t\tpublic void run() {\n\t\t\ttry {\n\t\t\t\tfDocument.replace(fOffset, fLength, fText);\n\t\t\t} catch (BadLocationException x) {\n\t\t\t\t// ignore\n\t\t\t}\n\t\t}\n\t\t\n\t\tpublic void replace(int offset, int length, String text) {\n\t\t\tfOffset= offset;\n\t\t\tfLength= length;\n\t\t\tfText= text;\n\t\t\tDisplay.getDefault().syncExec(this);\n\t\t}\n\t}\n\n\tprivate static final boolean DEBUG_LINE_DELIMITERS= true;\n\n\tprivate IOpenable fOwner;\n\tprivate IFile fFile;\n\tprivate ITextFileBuffer fTextFileBuffer;\n\tIDocument fDocument;\n\n\tprivate DocumentSetCommand fSetCmd= new DocumentSetCommand();\n\tprivate DocumentReplaceCommand fReplaceCmd= new DocumentReplaceCommand();\n\n\tprivate Set<String> fLegalLineDelimiters;\n\n\tprivate List<IBufferChangedListener> fBufferListeners= new ArrayList<IBufferChangedListener>(3);\n\tprivate IStatus fStatus;\n\n\tfinal private IPath fLocation;\n\tfinal private LocationKind fLocationKind;\n\n\tprivate IFileStore fFileStore;\n\n\t\n\tpublic DocumentAdapter(IOpenable owner, IFile file) {\n\t\tfOwner= owner;\n\t\tfFile= file;\n\t\tfLocation= file.getFullPath();\n\t\tfLocationKind= LocationKind.IFILE;\n\n\t\tinitialize();\n\t}\n\n\tpublic DocumentAdapter(IOpenable owner, IPath location) {\n\t\tfOwner= owner;\n\t\tfLocation= location;\n\t\tfLocationKind= LocationKind.NORMALIZE;\n\t\t\n\t\tinitialize();\n\t}\n\n\tpublic DocumentAdapter(IOpenable owner, URI locationUri) throws CoreException {\n\t\tfOwner= owner;\n\t\tfFileStore= EFS.getStore(locationUri);\n\n\t\tfLocation= null;\n\t\tfLocationKind= null;\n\n\t\tinitialize();\n\t}\n\n\tprivate void initialize() {\n\t\tITextFileBufferManager manager= FileBuffers.getTextFileBufferManager();\n\t\ttry {\n\t\t\tif (fLocation != null) {\n\t\t\t\tmanager.connect(fLocation, fLocationKind, new NullProgressMonitor());\n\t\t\t\tfTextFileBuffer= manager.getTextFileBuffer(fLocation, fLocationKind);\n\t\t\t} else {\n\t\t\t\tmanager.connectFileStore(fFileStore, new NullProgressMonitor());\n\t\t\t\tfTextFileBuffer= manager.getFileStoreTextFileBuffer(fFileStore);\n\t\t\t}\n\t\t\tfDocument= fTextFileBuffer.getDocument();\n\t\t} catch (CoreException x) {\n\t\t\tfStatus= x.getStatus();\n\t\t\tif (fLocation != null) {\n\t\t\t\tfDocument= manager.createEmptyDocument(fLocation, fLocationKind);\n\t\t\t}\n\t\t\tif (fDocument instanceof ISynchronizable) {\n\t\t\t\t((ISynchronizable)fDocument).setLockObject(new Object());\n\t\t\t}\n\t\t}\n\t\tfDocument.addPrenotifiedDocumentListener(this);\n\t}\n\n\t/**\n\t * Returns the status of this document adapter.\n\t */\n\tpublic IStatus getStatus() {\n\t\tif (fStatus != null)\n\t\t\treturn fStatus;\n\t\tif (fTextFileBuffer != null)\n\t\t\treturn fTextFileBuffer.getStatus();\n\t\treturn null;\n\t}\n\t\n\t/**\n\t * Returns the adapted document.\n\t * \n\t * @return the adapted document\n\t */\n\tpublic IDocument getDocument() {\n\t\treturn fDocument;\n\t}\n\n\t/*\n\t * @see IBuffer#addBufferChangedListener(IBufferChangedListener)\n\t */\n\t@Override\n\tpublic void addBufferChangedListener(IBufferChangedListener listener) {\n\t\tAssert.isNotNull(listener);\n\t\tif (!fBufferListeners.contains(listener))\n\t\t\tfBufferListeners.add(listener);\n\t}\n\t\n\t/*\n\t * @see IBuffer#removeBufferChangedListener(IBufferChangedListener)\n\t */\n\t@Override\n\tpublic void removeBufferChangedListener(IBufferChangedListener listener) {\n\t\tAssert.isNotNull(listener);\n\t\tfBufferListeners.remove(listener);\n\t}\n\t\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#append(char[])\n\t */\n\t@Override\n\tpublic void append(char[] text) {\n\t\tappend(new String(text));\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#append(java.lang.String)\n\t */\n\t@Override\n\tpublic void append(String text) {\n\t\tif (DEBUG_LINE_DELIMITERS) {\n\t\t\tvalidateLineDelimiters(text);\n\t\t}\n\t\tfReplaceCmd.replace(fDocument.getLength(), 0, text);\n\t}\n\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#close()\n\t */\n\t@Override\n\tpublic void close() {\n\t\t\n\t\tif (isClosed())\n\t\t\treturn;\n\t\t\t\n\t\tIDocument d= fDocument;\n\t\tfDocument= null;\n\t\td.removePrenotifiedDocumentListener(this);\n\t\t\n\t\tif (fTextFileBuffer != null) {\n\t\t\tITextFileBufferManager manager= FileBuffers.getTextFileBufferManager();\n\t\t\ttry {\n\t\t\t\tif (fLocation != null) {\n\t\t\t\t\tmanager.disconnect(fLocation, fLocationKind, new NullProgressMonitor());\n\t\t\t\t} else {\n\t\t\t\t\tmanager.disconnectFileStore(fFileStore, new NullProgressMonitor());\n\t\t\t\t}\n\t\t\t} catch (CoreException x) {\n\t\t\t\t// ignore\n\t\t\t}\n\t\t\tfTextFileBuffer= null;\n\t\t}\n\t\t\n\t\tfireBufferChanged(new BufferChangedEvent(this, 0, 0, null));\n\t\tfBufferListeners.clear();\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getChar(int)\n\t */\n\t@Override\n\tpublic char getChar(int position) {\n\t\ttry {\n\t\t\treturn fDocument.getChar(position);\n\t\t} catch (BadLocationException x) {\n\t\t\tthrow new ArrayIndexOutOfBoundsException();\n\t\t}\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getCharacters()\n\t */\n\t@Override\n\tpublic char[] getCharacters() {\n\t\tString content= getContents();\n\t\treturn content == null ? null : content.toCharArray();\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getContents()\n\t */\n\t@Override\n\tpublic String getContents() {\n\t\treturn fDocument.get();\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getLength()\n\t */\n\t@Override\n\tpublic int getLength() {\n\t\treturn fDocument.getLength();\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getOwner()\n\t */\n\t@Override\n\tpublic IOpenable getOwner() {\n\t\treturn fOwner;\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getText(int, int)\n\t */\n\t@Override\n\tpublic String getText(int offset, int length) {\n\t\ttry {\n\t\t\treturn fDocument.get(offset, length);\n\t\t} catch (BadLocationException x) {\n\t\t\tthrow new ArrayIndexOutOfBoundsException();\n\t\t}\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#getUnderlyingResource()\n\t */\n\t@Override\n\tpublic IResource getUnderlyingResource() {\n\t\treturn fFile;\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#hasUnsavedChanges()\n\t */\n\t@Override\n\tpublic boolean hasUnsavedChanges() {\n\t\treturn fTextFileBuffer != null ? fTextFileBuffer.isDirty() : false;\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#isClosed()\n\t */\n\t@Override\n\tpublic boolean isClosed() {\n\t\treturn fDocument == null;\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#isReadOnly()\n\t */\n\t@Override\n\tpublic boolean isReadOnly() {\n\t\tIResource resource= getUnderlyingResource();\n\t\tif (resource != null) {\n\t\t\tResourceAttributes attributes = resource.getResourceAttributes();\n\t\t\tif (attributes != null) {\n\t\t\t\treturn attributes.isReadOnly();\n\t\t\t}\n\t\t}\n\t\treturn false;\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#replace(int, int, char[])\n\t */\n\t@Override\n\tpublic void replace(int position, int length, char[] text) {\n\t\treplace(position, length, new String(text));\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#replace(int, int, java.lang.String)\n\t */\n\t@Override\n\tpublic void replace(int position, int length, String text) {\n\t\tif (DEBUG_LINE_DELIMITERS) {\n\t\t\tvalidateLineDelimiters(text);\n\t\t}\n\t\tfReplaceCmd.replace(position, length, text);\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#save(org.eclipse.core.runtime.IProgressMonitor, boolean)\n\t */\n\t@Override\n\tpublic void save(IProgressMonitor progress, boolean force) throws CModelException {\n\t\ttry {\n\t\t\tif (fTextFileBuffer != null)\n\t\t\t\tfTextFileBuffer.commit(progress, force);\n\t\t} catch (CoreException e) {\n\t\t\tthrow new CModelException(e);\n\t\t}\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#setContents(char[])\n\t */\n\t@Override\n\tpublic void setContents(char[] contents) {\n\t\tsetContents(new String(contents));\n\t}\n\n\t/**\n\t * @see org.eclipse.cdt.core.model.IBuffer#setContents(java.lang.String)\n\t */\n\t@Override\n\tpublic void setContents(String contents) {\n\t\tint oldLength= fDocument.getLength();\n\t\t\n\t\tif (contents == null) {\n\t\t\t\n\t\t\tif (oldLength != 0)\n\t\t\t\tfSetCmd.set(\"\"); //$NON-NLS-1$\n\t\t\n\t\t} else {\n\t\t\t// set only if different\n\t\t\tif (DEBUG_LINE_DELIMITERS) {\n\t\t\t\tvalidateLineDelimiters(contents);\n\t\t\t}\n\t\t\t\n\t\t\tint newLength= contents.length();\n\t\t\tif (oldLength != newLength || !contents.equals(fDocument.get()))\n\t\t\t\tfSetCmd.set(contents);\n\t\t\t\n\t\t}\n\t}\n\n\tprivate void validateLineDelimiters(String contents) {\n\n\t\tif (fLegalLineDelimiters == null) {\n\t\t\t// collect all line delimiters in the document\n\t\t\tHashSet<String> existingDelimiters= new HashSet<String>();\n\n\t\t\tfor (int i= fDocument.getNumberOfLines() - 1; i >= 0; i-- ) {\n\t\t\t\ttry {\n\t\t\t\t\tString curr= fDocument.getLineDelimiter(i);\n\t\t\t\t\tif (curr != null) {\n\t\t\t\t\t\texistingDelimiters.add(curr);\n\t\t\t\t\t}\n\t\t\t\t} catch (BadLocationException e) {\n\t\t\t\t\tCUIPlugin.log(e);\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (existingDelimiters.isEmpty()) {\n\t\t\t\treturn; // first insertion of a line delimiter: no test\n\t\t\t}\n\t\t\tfLegalLineDelimiters= existingDelimiters;\n\t\t\t\n\t\t}\n\t\t\n\t\tDefaultLineTracker tracker= new DefaultLineTracker();\n\t\ttracker.set(contents);\n\t\t\n\t\tint lines= tracker.getNumberOfLines();\n\t\tif (lines <= 1)\n\t\t\treturn;\n\t\t\n\t\tfor (int i= 0; i < lines; i++) {\n\t\t\ttry {\n\t\t\t\tString curr= tracker.getLineDelimiter(i);\n\t\t\t\tif (curr != null && !fLegalLineDelimiters.contains(curr)) {\n\t\t\t\t\tStringBuffer buf= new StringBuffer(\"New line delimiter added to new code: \"); //$NON-NLS-1$\n\t\t\t\t\tfor (int k= 0; k < curr.length(); k++) {\n\t\t\t\t\t\tbuf.append(String.valueOf((int) curr.charAt(k)));\n\t\t\t\t\t}\n\t\t\t\t\tCUIPlugin.log(new Exception(buf.toString()));\n\t\t\t\t}\n\t\t\t} catch (BadLocationException e) {\n\t\t\t\tCUIPlugin.log(e);\n\t\t\t}\n\t\t}\n\t}\n\n\t/*\n\t * @see IDocumentListener#documentAboutToBeChanged(DocumentEvent)\n\t */\n\t@Override\n\tpublic void documentAboutToBeChanged(DocumentEvent event) {\n\t\t// there is nothing to do here\n\t}\n\n\t/*\n\t * @see IDocumentListener#documentChanged(DocumentEvent)\n\t */\n\t@Override\n\tpublic void documentChanged(DocumentEvent event) {\n\t\tfireBufferChanged(new BufferChangedEvent(this, event.getOffset(), event.getLength(), event.getText()));\n\t}\n\t\n\tprivate void fireBufferChanged(BufferChangedEvent event) {\n\t\tif (fBufferListeners != null && fBufferListeners.size() > 0) {\n\t\t\tIterator<IBufferChangedListener> e= new ArrayList<IBufferChangedListener>(fBufferListeners).iterator();\n\t\t\twhile (e.hasNext())\n\t\t\t\te.next().bufferChanged(event);\n\t\t}\n\t}\n\n\t@Override\n\t@SuppressWarnings({ \"unchecked\", \"rawtypes\" })\n\tpublic Object getAdapter(Class adapter) {\n\t\tif (adapter.isAssignableFrom(ITextFileBuffer.class)) {\n\t\t\treturn fTextFileBuffer;\n\t\t} else if (adapter.isAssignableFrom(IDocument.class)) {\n\t\t\treturn fDocument;\n\t\t}\n\t\treturn null;\n\t}\n}\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T04:18:34.709781"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.6701126098632812,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.02620885893702507,
+      "Adapter": 0.0015556523576378822,
+      "Builder": 0.6701126098632812,
+      "Decorator": 0.00211133249104023,
+      "Facade": 0.2055211365222931,
+      "FactoryMethod": 0.04518767446279526,
+      "Memento": 0.006094221957027912,
+      "None": 0.0018178514437749982,
+      "Observer": 0.0015687330160290003,
+      "Prototype": 0.0027670550625771284,
+      "Proxy": 0.010881452821195126,
+      "Singleton": 0.007063073571771383,
+      "Visitor": 0.01911030150949955
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2002",
+      "Ġ2009",
+      "ĠIBM",
+      "ĠCorporation",
+      "Ġand",
+      "Ġothers",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "ĠThis",
+      "Ġprogram",
+      "Ġand",
+      "Ġthe",
+      "Ġaccompanying",
+      "Ġmaterials",
+      "Ċ",
+      "Ġare",
+      "Ġmade",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠEclipse",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "1",
+      "0",
+      "Ċ",
+      "Ġwhich",
+      "Ġaccompanies",
+      "Ġthis",
+      "Ġdistribution",
+      "Ġand",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "e",
+      "clipse",
+      "org",
+      "legal",
+      "e",
+      "pl",
+      "v",
+      "10",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠContribut",
+      "ors",
+      "Ċ",
+      "ĠRational",
+      "ĠSoftware",
+      "ĠInitial",
+      "ĠAPI",
+      "Ġand",
+      "Ġimplementation",
+      "Ċ",
+      "ĠAnton",
+      "ĠLe",
+      "her",
+      "b",
+      "auer",
+      "Wind",
+      "ĠRiver",
+      "ĠSystems",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "ui",
+      "editor",
+      "ĊĊ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "file",
+      "buff",
+      "ers",
+      "File",
+      "Buff",
+      "ers",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "file",
+      "buff",
+      "ers",
+      "IT",
+      "ext",
+      "File",
+      "Buffer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "file",
+      "buff",
+      "ers",
+      "IT",
+      "ext",
+      "File",
+      "Buffer",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "file",
+      "buff",
+      "ers",
+      "Location",
+      "Kind",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "files",
+      "ystem",
+      "E",
+      "FS",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "files",
+      "ystem",
+      "IF",
+      "ile",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Resource",
+      "Attributes",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Ass",
+      "ert",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Adapt",
+      "able",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IP",
+      "ath",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Null",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "text",
+      "Bad",
+      "Location",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "text",
+      "Default",
+      "Line",
+      "Tracker",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "text",
+      "Document",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "text",
+      "ID",
+      "ocument",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "text",
+      "ID",
+      "ocument",
+      "Listener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "2002",
+        "type": "identifier",
+        "shap_value": 1.8161700060022903
+      },
+      {
+        "index": 2,
+        "token": "2009",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "IBM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Corporation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "others",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 3.894104677218333
+      },
+      {
+        "index": 9,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "accompanying",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "Eclipse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "v10",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "accompanies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": -0.21745177515269207
+      },
+      {
+        "index": 35,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "httpwwweclipseorglegaleplv10html",
+        "type": "identifier",
+        "shap_value": 0.06466827000513778
+      },
+      {
+        "index": 37,
+        "token": "Contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Rational",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "Initial",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "API",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "Anton",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "LeherbauerWind",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "River",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "Systems",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsecdtinternaluieditor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.15851236837871088
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgeclipsecorefilebuffersFileBuffers",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgeclipsecorefilebuffersITextFileBuffer",
+        "type": "identifier",
+        "shap_value": -0.1508288443236181
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgeclipsecorefilebuffersITextFileBufferManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgeclipsecorefilebuffersLocationKind",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "orgeclipsecorefilesystemEFS",
+        "type": "identifier",
+        "shap_value": -1.2784321894682378
+      },
+      {
+        "index": 72,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "orgeclipsecorefilesystemIFileStore",
+        "type": "identifier",
+        "shap_value": -1.2614870452833513
+      },
+      {
+        "index": 74,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.8890732918254776
+      },
+      {
+        "index": 75,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "orgeclipsecoreresourcesResourceAttributes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "orgeclipsecoreruntimeAssert",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "orgeclipsecoreruntimeIAdaptable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": -1.2784321894682373
+      },
+      {
+        "index": 88,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "orgeclipsecoreruntimeIStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "orgeclipsecoreruntimeNullProgressMonitor",
+        "type": "identifier",
+        "shap_value": 6.780466867762594
+      },
+      {
+        "index": 94,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "orgeclipsejfacetextBadLocationException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "orgeclipsejfacetextDefaultLineTracker",
+        "type": "identifier",
+        "shap_value": -0.15082884432362229
+      },
+      {
+        "index": 98,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "orgeclipsejfacetextDocumentEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "orgeclipsejfacetextIDocument",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "orgeclipsejfacetextIDocumentListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "orgeclipsej",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.0
+      ],
+      [
+        "2002",
+        "identifier",
+        1.8161700060022903
+      ],
+      [
+        "2009",
+        "identifier",
+        0.0
+      ],
+      [
+        "IBM",
+        "identifier",
+        0.0
+      ],
+      [
+        "Corporation",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "others",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        3.894104677218333
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanying",
+        "identifier",
+        0.0
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eclipse",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "v10",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanies",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        -0.21745177515269207
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwweclipseorglegaleplv10html",
+        "identifier",
+        0.06466827000513778
+      ],
+      [
+        "Contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "Rational",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "Initial",
+        "identifier",
+        0.0
+      ],
+      [
+        "API",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "Anton",
+        "identifier",
+        0.0
+      ],
+      [
+        "LeherbauerWind",
+        "identifier",
+        0.0
+      ],
+      [
+        "River",
+        "identifier",
+        0.0
+      ],
+      [
+        "Systems",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternaluieditor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.15851236837871088
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersFileBuffers",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersITextFileBuffer",
+        "identifier",
+        -0.1508288443236181
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersITextFileBufferManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersLocationKind",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemEFS",
+        "identifier",
+        -1.2784321894682378
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemIFileStore",
+        "identifier",
+        -1.2614870452833513
+      ],
+      [
+        "import",
+        "syntax",
+        -0.8890732918254776
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesResourceAttributes",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeAssert",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIAdaptable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        -1.2784321894682373
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeNullProgressMonitor",
+        "identifier",
+        6.780466867762594
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextBadLocationException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextDefaultLineTracker",
+        "identifier",
+        -0.15082884432362229
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextDocumentEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextIDocument",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextIDocumentListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsej",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 8.217948932968596,
+    "syntax_shap_sum": -0.7305609234467667,
+    "identifier_count": 70,
+    "syntax_count": 36,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      49,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91,
+      93,
+      95,
+      97,
+      99,
+      101,
+      103,
+      105
+    ],
+    "syntax_indices": [
+      25,
+      48,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92,
+      94,
+      96,
+      98,
+      100,
+      102,
+      104
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Adapter",
+    "correct": false,
+    "confidence": 0.6701126098632812
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": false
+  }
+}

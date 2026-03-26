@@ -1,0 +1,1542 @@
+{
+  "sample_index": 111,
+  "sample_metadata": {
+    "original_text": "package org.apache.tools.ant.taskdefs.rmic;\n\nimport java.io.File;\nimport java.util.Random;\nimport java.util.Vector;\nimport java.util.List;\nimport java.util.ArrayList;\n\nimport org.apache.tools.ant.Project;\nimport org.apache.tools.ant.taskdefs.Rmic;\nimport org.apache.tools.ant.types.Commandline;\nimport org.apache.tools.ant.types.Path;\nimport org.apache.tools.ant.util.FileNameMapper;\nimport org.apache.tools.ant.util.StringUtils;\n\n\npublic abstract class DefaultRmicAdapter implements RmicAdapter {\n\n    private Rmic attributes;\n    private FileNameMapper mapper;\n    private static final Random RAND = new Random();\n    \n    public static final String RMI_STUB_SUFFIX = \"_Stub\";\n    \n    public static final String RMI_SKEL_SUFFIX = \"_Skel\";\n    \n    public static final String RMI_TIE_SUFFIX = \"_Tie\";\n    \n    public static final String STUB_COMPAT = \"-vcompat\";\n    \n    public static final String STUB_1_1 = \"-v1.1\";\n    \n    public static final String STUB_1_2 = \"-v1.2\";\n\n    \n    public static final String STUB_OPTION_1_1 = \"1.1\";\n    \n    public static final String STUB_OPTION_1_2 = \"1.2\";\n    \n    public static final String STUB_OPTION_COMPAT = \"compat\";\n\n    \n    public DefaultRmicAdapter() {\n    }\n\n    \n    public void setRmic(final Rmic attributes) {\n        this.attributes = attributes;\n        mapper = new RmicFileNameMapper();\n    }\n\n    \n    public Rmic getRmic() {\n        return attributes;\n    }\n\n    \n    protected String getStubClassSuffix() {\n        return RMI_STUB_SUFFIX;\n    }\n\n    \n    protected String getSkelClassSuffix() {\n        return RMI_SKEL_SUFFIX;\n    }\n\n    \n    protected String getTieClassSuffix() {\n        return RMI_TIE_SUFFIX;\n    }\n\n    \n    public FileNameMapper getMapper() {\n        return mapper;\n    }\n\n    \n    public Path getClasspath() {\n        return getCompileClasspath();\n    }\n\n    \n    protected Path getCompileClasspath() {\n        Path classpath = new Path(attributes.getProject());\n        \n        \n        classpath.setLocation(attributes.getBase());\n\n        \n        \n\n        Path cp = attributes.getClasspath();\n        if (cp == null) {\n            cp = new Path(attributes.getProject());\n        }\n        if (attributes.getIncludeantruntime()) {\n            classpath.addExisting(cp.concatSystemClasspath(\"last\"));\n        } else {\n            classpath.addExisting(cp.concatSystemClasspath(\"ignore\"));\n        }\n\n        if (attributes.getIncludejavaruntime()) {\n            classpath.addJavaRuntime();\n        }\n        return classpath;\n    }\n\n    \n    protected Commandline setupRmicCommand() {\n        return setupRmicCommand(null);\n    }\n\n    \n    protected Commandline setupRmicCommand(String[] options) {\n        Commandline cmd = new Commandline();\n\n        if (options != null) {\n            for (int i = 0; i < options.length; i++) {\n                cmd.createArgument().setValue(options[i]);\n            }\n        }\n\n        Path classpath = getCompileClasspath();\n\n        cmd.createArgument().setValue(\"-d\");\n        cmd.createArgument().setFile(attributes.getOutputDir());\n\n        if (attributes.getExtdirs() != null) {\n            cmd.createArgument().setValue(\"-extdirs\");\n            cmd.createArgument().setPath(attributes.getExtdirs());\n        }\n\n        cmd.createArgument().setValue(\"-classpath\");\n        cmd.createArgument().setPath(classpath);\n        String stubOption = addStubVersionOptions();\n        if (stubOption != null) {\n            \n            cmd.createArgument().setValue(stubOption);\n        }\n\n\n        if (null != attributes.getSourceBase()) {\n            cmd.createArgument().setValue(\"-keepgenerated\");\n        }\n\n        if (attributes.getIiop()) {\n            attributes.log(\"IIOP has been turned on.\", Project.MSG_INFO);\n            cmd.createArgument().setValue(\"-iiop\");\n            if (attributes.getIiopopts() != null) {\n                attributes.log(\"IIOP Options: \" + attributes.getIiopopts(),\n                               Project.MSG_INFO);\n                cmd.createArgument().setValue(attributes.getIiopopts());\n            }\n        }\n\n        if (attributes.getIdl())  {\n            cmd.createArgument().setValue(\"-idl\");\n            attributes.log(\"IDL has been turned on.\", Project.MSG_INFO);\n            if (attributes.getIdlopts() != null) {\n                cmd.createArgument().setValue(attributes.getIdlopts());\n                attributes.log(\"IDL Options: \" + attributes.getIdlopts(),\n                               Project.MSG_INFO);\n            }\n        }\n\n        if (attributes.getDebug()) {\n            cmd.createArgument().setValue(\"-g\");\n        }\n\n        String[] compilerArgs = attributes.getCurrentCompilerArgs();\n        compilerArgs = preprocessCompilerArgs(compilerArgs);\n        cmd.addArguments(compilerArgs);\n\n        logAndAddFilesToCompile(cmd);\n        return cmd;\n     }\n\n    \n    protected String addStubVersionOptions() {\n        \n        String stubVersion = attributes.getStubVersion();\n        \n        String stubOption = null;\n        if (null != stubVersion) {\n            if (STUB_OPTION_1_1.equals(stubVersion)) {\n                stubOption = STUB_1_1;\n            } else if (STUB_OPTION_1_2.equals(stubVersion)) {\n                stubOption = STUB_1_2;\n            } else if (STUB_OPTION_COMPAT.equals(stubVersion)) {\n                stubOption = STUB_COMPAT;\n            } else {\n                \n                attributes.log(\"Unknown stub option \" + stubVersion);\n                \n            }\n        }\n        \n        \n        if (stubOption == null\n            && !attributes.getIiop()\n            && !attributes.getIdl()) {\n            stubOption = STUB_COMPAT;\n        }\n        return stubOption;\n    }\n\n    \n    protected String[] preprocessCompilerArgs(String[] compilerArgs) {\n        return compilerArgs;\n    }\n\n\n    \n    protected String[] filterJvmCompilerArgs(String[] compilerArgs) {\n        int len = compilerArgs.length;\n        List args = new ArrayList(len);\n        for (int i = 0; i < len; i++) {\n            String arg = compilerArgs[i];\n            if (!arg.startsWith(\"-J\")) {\n                args.add(arg);\n            } else {\n                attributes.log(\"Dropping \" + arg + \" from compiler arguments\");\n            }\n        }\n        int count = args.size();\n        return (String[]) args.toArray(new String[count]);\n    }\n\n\n    \n    protected void logAndAddFilesToCompile(Commandline cmd) {\n        Vector compileList = attributes.getCompileList();\n\n        attributes.log(\"Compilation \" + cmd.describeArguments(),\n                       Project.MSG_VERBOSE);\n\n        StringBuffer niceSourceList = new StringBuffer(\"File\");\n        int cListSize = compileList.size();\n        if (cListSize != 1) {\n            niceSourceList.append(\"s\");\n        }\n        niceSourceList.append(\" to be compiled:\");\n\n        for (int i = 0; i < cListSize; i++) {\n            String arg = (String) compileList.elementAt(i);\n            cmd.createArgument().setValue(arg);\n            niceSourceList.append(\"    \");\n            niceSourceList.append(arg);\n        }\n\n        attributes.log(niceSourceList.toString(), Project.MSG_VERBOSE);\n    }\n\n    \n    private class RmicFileNameMapper implements FileNameMapper {\n\n        RmicFileNameMapper() {\n        }\n\n        \n        public void setFrom(String s) {\n        }\n        \n        public void setTo(String s) {\n        }\n\n        public String[] mapFileName(String name) {\n            if (name == null\n                || !name.endsWith(\".class\")\n                || name.endsWith(getStubClassSuffix() + \".class\")\n                || name.endsWith(getSkelClassSuffix() + \".class\")\n                || name.endsWith(getTieClassSuffix() + \".class\")) {\n                \n                return null;\n            }\n\n            \n            String base = StringUtils.removeSuffix(name, \".class\");\n\n            String classname = base.replace(File.separatorChar, '.');\n            if (attributes.getVerify()\n                && !attributes.isValidRmiRemote(classname)) {\n                return null;\n            }\n\n            \n            String[] target = new String[] {name + \".tmp.\" + RAND.nextLong()};\n\n            if (!attributes.getIiop() && !attributes.getIdl()) {\n                \n                if (STUB_OPTION_1_2.equals(attributes.getStubVersion())) {\n                    target = new String[] {\n                        base + getStubClassSuffix() + \".class\"\n                    };\n                } else {\n                    target = new String[] {\n                        base + getStubClassSuffix() + \".class\",\n                        base + getSkelClassSuffix() + \".class\",\n                    };\n                }\n            } else if (!attributes.getIdl()) {\n                int lastSlash = base.lastIndexOf(File.separatorChar);\n\n                String dirname = \"\";\n                \n                int index = -1;\n                if (lastSlash == -1) {\n                    \n                    index = 0;\n                } else {\n                    index = lastSlash + 1;\n                    dirname = base.substring(0, index);\n                }\n\n                String filename = base.substring(index);\n\n                try {\n                    Class c = attributes.getLoader().loadClass(classname);\n\n                    if (c.isInterface()) {\n                        \n                        target = new String[] {\n                            dirname + \"_\" + filename + getStubClassSuffix()\n                            + \".class\"\n                        };\n                    } else {\n                        \n                        Class interf = attributes.getRemoteInterface(c);\n                        String iName = interf.getName();\n                        String iDir = \"\";\n                        int iIndex = -1;\n                        int lastDot = iName.lastIndexOf(\".\");\n                        if (lastDot == -1) {\n                            \n                            iIndex = 0;\n                        } else {\n                            iIndex = lastDot + 1;\n                            iDir = iName.substring(0, iIndex);\n                            iDir = iDir.replace('.', File.separatorChar);\n                        }\n\n                        target = new String[] {\n                            dirname + \"_\" + filename + getTieClassSuffix()\n                            + \".class\",\n                            iDir + \"_\" + iName.substring(iIndex)\n                            + getStubClassSuffix() + \".class\"\n                        };\n                    }\n                } catch (ClassNotFoundException e) {\n                    attributes.log(\"Unable to verify class \" + classname\n                                   + \". It could not be found.\",\n                                   Project.MSG_WARN);\n                } catch (NoClassDefFoundError e) {\n                    attributes.log(\"Unable to verify class \" + classname\n                                   + \". It is not defined.\", Project.MSG_WARN);\n                } catch (Throwable t) {\n                    attributes.log(\"Unable to verify class \" + classname\n                                   + \". Loading caused Exception: \"\n                                   + t.getMessage(), Project.MSG_WARN);\n                }\n            }\n            return target;\n        }\n    }\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-29T18:25:41.494883"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.9677969813346863,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0022119462955743074,
+      "Adapter": 0.9677969813346863,
+      "Builder": 0.0009980053873732686,
+      "Decorator": 0.00200096913613379,
+      "Facade": 0.001871130894869566,
+      "FactoryMethod": 0.0019628882873803377,
+      "Memento": 0.001438100473023951,
+      "None": 0.0016573199536651373,
+      "Observer": 0.0014667547075077891,
+      "Prototype": 0.010551190935075283,
+      "Proxy": 0.0024188326206058264,
+      "Singleton": 0.004459276329725981,
+      "Visitor": 0.0011665774509310722
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "task",
+      "def",
+      "s",
+      "r",
+      "mic",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Random",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Vector",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "task",
+      "def",
+      "s",
+      "R",
+      "mic",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "types",
+      "Command",
+      "line",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "types",
+      "Path",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "util",
+      "File",
+      "Name",
+      "M",
+      "apper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "tools",
+      "ant",
+      "util",
+      "String",
+      "Ut",
+      "ils",
+      "ĊĊ",
+      "Ċ",
+      "public",
+      "Ġabstract",
+      "Ġclass",
+      "ĠDefault",
+      "R",
+      "mic",
+      "Adapter",
+      "Ġimplements",
+      "ĠR",
+      "mic",
+      "Adapter",
+      "ĊĊ",
+      "Ġprivate",
+      "ĠR",
+      "mic",
+      "Ġattributes",
+      "Ċ",
+      "Ġprivate",
+      "ĠFile",
+      "Name",
+      "M",
+      "apper",
+      "Ġm",
+      "apper",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠRandom",
+      "ĠRAND",
+      "Ġnew",
+      "ĠRandom",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "MI",
+      "ST",
+      "UB",
+      "SU",
+      "FF",
+      "IX",
+      "St",
+      "ub",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "MI",
+      "SK",
+      "EL",
+      "SU",
+      "FF",
+      "IX",
+      "S",
+      "kel",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "MI",
+      "T",
+      "IE",
+      "SU",
+      "FF",
+      "IX",
+      "T",
+      "ie",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠST",
+      "UB",
+      "COM",
+      "P",
+      "AT",
+      "v",
+      "comp",
+      "at",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠST",
+      "UB",
+      "1",
+      "1",
+      "v",
+      "1",
+      "1",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠST",
+      "UB",
+      "1",
+      "2",
+      "v",
+      "1",
+      "2",
+      "ĊĊ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠST",
+      "UB",
+      "OP",
+      "TION",
+      "1",
+      "1",
+      "1",
+      "1",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠST",
+      "UB",
+      "OP",
+      "TION",
+      "1",
+      "2",
+      "1",
+      "2",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠST",
+      "UB",
+      "OP",
+      "TION",
+      "COM",
+      "P",
+      "AT",
+      "comp",
+      "at",
+      "ĊĊ",
+      "Ċ",
+      "Ġpublic",
+      "ĠDefault",
+      "R",
+      "mic",
+      "Adapter",
+      "Ċ",
+      "ĊĊ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "R",
+      "mic",
+      "final",
+      "ĠR",
+      "mic",
+      "Ġattributes",
+      "Ċ",
+      "Ġthis",
+      "att",
+      "ributes",
+      "Ġattributes",
+      "Ċ",
+      "Ġm",
+      "apper",
+      "Ġnew",
+      "ĠR",
+      "mic",
+      "File",
+      "Name"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachetoolsanttaskdefsrmic",
+        "type": "identifier",
+        "shap_value": -0.9311162411892243
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilRandom",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilVector",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapachetoolsantProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapachetoolsanttaskdefsRmic",
+        "type": "identifier",
+        "shap_value": 1.9887280305998978
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapachetoolsanttypesCommandline",
+        "type": "identifier",
+        "shap_value": 0.3658224733967117
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachetoolsanttypesPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachetoolsantutilFileNameMapper",
+        "type": "identifier",
+        "shap_value": 0.6745766806136102
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachetoolsantutilStringUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "abstract",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "DefaultRmicAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "RmicAdapter",
+        "type": "identifier",
+        "shap_value": 0.14460206874279907
+      },
+      {
+        "index": 30,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "Rmic",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "attributes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "FileNameMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "mapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "Random",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "RAND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "Random",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "RMISTUBSUFFIXStub",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "RMISKELSUFFIXSkel",
+        "type": "identifier",
+        "shap_value": 0.14460206874279957
+      },
+      {
+        "index": 53,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "RMITIESUFFIXTie",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "STUBCOMPATvcompat",
+        "type": "identifier",
+        "shap_value": 0.45878128473215163
+      },
+      {
+        "index": 63,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "STUB11v11",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "STUB12v12",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "STUBOPTION1111",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "STUBOPTION1212",
+        "type": "identifier",
+        "shap_value": 0.4710786007195471
+      },
+      {
+        "index": 83,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "STUBOPTIONCOMPATcompat",
+        "type": "identifier",
+        "shap_value": 0.08490503085444706
+      },
+      {
+        "index": 88,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "DefaultRmicAdapter",
+        "type": "identifier",
+        "shap_value": 0.3087542072168984
+      },
+      {
+        "index": 90,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "setRmicfinal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "Rmic",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "attributes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "thisattributes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "attributes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "mapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": -0.3887914579631453
+      },
+      {
+        "index": 99,
+        "token": "RmicFileName",
+        "type": "identifier",
+        "shap_value": 1.6056929218028344
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsanttaskdefsrmic",
+        "identifier",
+        -0.9311162411892243
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilRandom",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilVector",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsantProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsanttaskdefsRmic",
+        "identifier",
+        1.9887280305998978
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsanttypesCommandline",
+        "identifier",
+        0.3658224733967117
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsanttypesPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsantutilFileNameMapper",
+        "identifier",
+        0.6745766806136102
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachetoolsantutilStringUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "abstract",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultRmicAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "RmicAdapter",
+        "identifier",
+        0.14460206874279907
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Rmic",
+        "identifier",
+        0.0
+      ],
+      [
+        "attributes",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "FileNameMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "mapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Random",
+        "identifier",
+        0.0
+      ],
+      [
+        "RAND",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "Random",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RMISTUBSUFFIXStub",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RMISKELSUFFIXSkel",
+        "identifier",
+        0.14460206874279957
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RMITIESUFFIXTie",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "STUBCOMPATvcompat",
+        "identifier",
+        0.45878128473215163
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "STUB11v11",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "STUB12v12",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "STUBOPTION1111",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "STUBOPTION1212",
+        "identifier",
+        0.4710786007195471
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "STUBOPTIONCOMPATcompat",
+        "identifier",
+        0.08490503085444706
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultRmicAdapter",
+        "identifier",
+        0.3087542072168984
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setRmicfinal",
+        "identifier",
+        0.0
+      ],
+      [
+        "Rmic",
+        "identifier",
+        0.0
+      ],
+      [
+        "attributes",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisattributes",
+        "identifier",
+        0.0
+      ],
+      [
+        "attributes",
+        "identifier",
+        0.0
+      ],
+      [
+        "mapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        -0.3887914579631453
+      ],
+      [
+        "RmicFileName",
+        "identifier",
+        1.6056929218028344
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 5.3164271262324725,
+    "syntax_shap_sum": -0.3887914579631453,
+    "identifier_count": 33,
+    "syntax_count": 67,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      27,
+      29,
+      31,
+      32,
+      34,
+      35,
+      39,
+      40,
+      42,
+      47,
+      52,
+      57,
+      62,
+      67,
+      72,
+      77,
+      82,
+      87,
+      89,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      99
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      25,
+      26,
+      28,
+      30,
+      33,
+      36,
+      37,
+      38,
+      41,
+      43,
+      44,
+      45,
+      46,
+      48,
+      49,
+      50,
+      51,
+      53,
+      54,
+      55,
+      56,
+      58,
+      59,
+      60,
+      61,
+      63,
+      64,
+      65,
+      66,
+      68,
+      69,
+      70,
+      71,
+      73,
+      74,
+      75,
+      76,
+      78,
+      79,
+      80,
+      81,
+      83,
+      84,
+      85,
+      86,
+      88,
+      90,
+      91,
+      98
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Adapter",
+    "correct": true,
+    "confidence": 0.9677969813346863
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": true
+  }
+}

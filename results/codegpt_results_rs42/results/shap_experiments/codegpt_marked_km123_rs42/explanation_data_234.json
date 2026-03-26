@@ -1,0 +1,1786 @@
+{
+  "sample_index": 234,
+  "sample_metadata": {
+    "original_text": "package net.sourceforge.cruisecontrol.builders;\n\nimport java.io.BufferedReader;\nimport java.io.File;\nimport java.io.FileNotFoundException;\nimport java.io.FileReader;\nimport java.io.IOException;\nimport java.io.Serializable;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map;\n\nimport net.sourceforge.cruisecontrol.Builder;\nimport net.sourceforge.cruisecontrol.CruiseControlException;\nimport net.sourceforge.cruisecontrol.Progress;\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Description;\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Required;\nimport net.sourceforge.cruisecontrol.util.Commandline;\nimport net.sourceforge.cruisecontrol.util.Directory;\nimport net.sourceforge.cruisecontrol.util.Util;\n\nimport org.apache.log4j.Logger;\nimport org.jdom.Element;\n\n[CLASS] public class XcodeBuilder extends Builder implements Script {\n\n[INVOKE] [VAR]     private static final Logger LOG = Logger.getLogger(XcodeBuilder.class);\n[VAR]     private static final String DEFAULT_OUTFILE_NAME = \"xcodebuild.cc.output\";\n\n[VAR]     Directory directory = new Directory();\n[VAR]     private int exitCode = -1;\n[VAR]     private boolean hitBuildFailedMessage;\n[VAR]     private long timeout = ScriptRunner.NO_TIMEOUT;\n[VAR]     private boolean buildTimedOut;\n[VAR]     private final Arguments arguments = new Arguments();\n[VAR]     private Map<String, String> buildProperties;\n    \n    @Override\n[METH]     public Element build(Map<String, String> properties, Progress progressIn) throws CruiseControlException {\n\n[INVOKE] [VAR]         final Progress progress = getShowProgress() ? progressIn : null;\n        \n        \n\n[INVOKE]         setProperties(properties);\n[INVOKE] [VAR]         OutputFile file = createOutputFile(directory, DEFAULT_OUTFILE_NAME);\n[INVOKE]         runScript(file);\n[INVOKE]         return elementFromFile(file);\n    }\n\n[METH]     void setProperties(Map<String, String> properties) {\n        buildProperties = properties;\n    }\n\n[METH]     private void runScript(OutputFile file) throws CruiseControlException {\n[INVOKE]         LOG.info(\"starting build\");\n[INVOKE] [VAR]         String projectName = buildProperties.get(Builder.BUILD_PROP_PROJECTNAME);\n[INVOKE] [VAR]         boolean finished = createScriptRunner().runScript(this, timeout,\n[INVOKE]                 getBuildOutputConsumer(projectName, file.file, file.file.getName()));\n        buildTimedOut = !finished;\n[INVOKE]         LOG.info(\"build finished with exit code \" + exitCode);\n    }\n\n[METH]     ScriptRunner createScriptRunner() {\n        return new ScriptRunner();\n    }\n\n[METH]     OutputFile createOutputFile(Directory d, String filename) {\n        return new OutputFile(d, filename);\n    }\n\n[METH]     Element elementFromFile(OutputFile file) {\n        hitBuildFailedMessage = false;\n        \n[VAR]         Element build = new Element(\"build\");\n[INVOKE]         while (file.hasMoreLines()) {\n[INVOKE] [VAR]             String line = file.nextLine();\n[INVOKE] [VAR]             Element message = getElementFromLine(line);\n            if (message != null) {\n[INVOKE]                 build.addContent(message);\n            }\n        }\n\n        if (hitBuildFailedMessage) {\n[INVOKE]             build.setAttribute(\"error\", \"** BUILD FAILED **\");\n        } else if (timeout != ScriptRunner.NO_TIMEOUT && buildTimedOut) {\n[INVOKE]             build.setAttribute(\"error\", \"build timed out\");\n        }\n        \n        return build;\n    }\n\n    @Override\n[METH]     public Element buildWithTarget(Map<String, String> properties, String target, Progress progress)\n            throws CruiseControlException {\n[INVOKE]         arguments.overrideTarget(target);\n        try {\n[INVOKE]             return build(properties, progress);\n        } finally {\n[INVOKE]             arguments.resetTarget();\n        }\n    }\n\n    @Override\n[METH]     public void validate() throws CruiseControlException {\n[INVOKE]         LOG.debug(\"super.validate()\");\n        super.validate();\n        \n[INVOKE]         LOG.debug(\"validate directory\");\n[INVOKE]         directory.validate();\n        \n[INVOKE]         LOG.debug(\"validate args\");\n[INVOKE]         arguments.validate();\n    }\n\n[METH]     public Commandline buildCommandline() throws CruiseControlException {\n[VAR]         Commandline cmdLine = new Commandline();\n[INVOKE]         cmdLine.setWorkingDir(directory);\n[INVOKE]         cmdLine.setExecutable(\"xcodebuild\");\n[INVOKE]         arguments.addArguments(cmdLine, buildProperties);\n        return cmdLine;\n    }\n\n[METH]     public int getExitCode() {\n        return exitCode;\n    }\n\n[METH]     public void setExitCode(int result) {\n[INVOKE]         LOG.debug(\"exit code set to \" + result);\n        exitCode = result;\n    }\n\n[METH]     public void setDirectory(String path) {\n[INVOKE]         directory.setPath(path);\n    }\n\n[METH]     public Element getElementFromLine(String line) {\n        if (hitBuildFailedMessage) {\n[INVOKE]             return messageAtLevel(line, \"error\");\n        }\n        \n[INVOKE] [VAR]         Element e = messageAtLevelIfContains(line, \"warn\", \" warning: \");\n        if (e != null) {\n            return e;\n        }\n        \n[INVOKE]         e = messageAtLevelIfContains(line, \"error\", \" error: \");\n        if (e != null) {\n            return e;\n        }\n        \n[INVOKE]         e = messageAtLevelIfContains(line, \"error\", \"** BUILD FAILED **\");\n        if (e != null) {\n            hitBuildFailedMessage = true;\n            return e;\n        }\n\n        return null;\n    }\n\n[METH]     private Element messageAtLevelIfContains(String line, String messageLevel, String semaphore) {\n[INVOKE]         if (line.contains(semaphore)) {\n[INVOKE]             return messageAtLevel(line, messageLevel);\n        }\n        \n        return null;\n    }\n\n[METH]     private Element messageAtLevel(String line, String messageLevel) {\n[VAR]         Element target = new Element(\"target\");\n[VAR]         Element task = new Element(\"task\");\n[INVOKE]         target.addContent(task);\n[VAR]         Element message = new Element(\"message\");\n[INVOKE]         task.addContent(message);\n[INVOKE]         message.setAttribute(\"priority\", messageLevel);\n[INVOKE]         message.setText(line);\n        return target;\n    }\n\n[METH]     public void setTimeout(long timeout) {\n        this.timeout = timeout;\n    }\n    \n[CLASS]     static class OutputFile {\n[VAR]         private final File file;\n[VAR]         private BufferedReader reader;\n[VAR]         private String nextLine;\n\n[METH]         OutputFile(Directory dir, String filename) {\n[INVOKE]             file = new File(dir.toFile(), filename);\n        }\n        \n[METH]         public String nextLine() {\n            return nextLine;\n        }\n\n[METH]         public boolean hasMoreLines() {\n            if (reader == null) {\n[INVOKE]                 createReader();\n            }\n            try {\n[INVOKE]                 nextLine = reader.readLine();\n            } catch (IOException e) {\n[INVOKE]                 LOG.error(\"error reading file \" + file.getAbsolutePath(), e);\n                if (reader != null) {\n                    try {\n[INVOKE]                         reader.close();\n                    } catch (IOException ex) {\n                    }\n                }\n                throw new RuntimeException(e);\n            }\n            \n            if (nextLine != null) {\n                return true;\n            }\n            \n[INVOKE]             LOG.debug(\"reached end of build output\");\n            try {\n[INVOKE]                 reader.close();\n                reader = null;\n            } catch (IOException ex) {\n            }\n            return false;\n        }\n\n[METH]         private void createReader() {\n[INVOKE]             LOG.debug(\"creating reader for file \" + file.getAbsolutePath());\n            try {\n                reader = new BufferedReader(new FileReader(file));\n            } catch (FileNotFoundException e) {\n[INVOKE]                 LOG.error(\"error creating reader for file \" + file.getAbsolutePath(), e);\n                if (reader != null) {\n                    try {\n[INVOKE]                         reader.close();\n                    } catch (IOException ex) {\n                    }\n                }\n                throw new RuntimeException(e);\n            }\n        }\n    }\n\n    @Description(\"Pass specified argument to xcodebuild. The element has the required attribute: value.\")\n[METH]     public Arg createArg() {\n[INVOKE]         return arguments.createArg();\n    }\n    \n[CLASS]     class Arguments implements Serializable {\n\n[VAR]         private static final long serialVersionUID = -6252774653884713089L;\n\n[VAR]         private final List<Arg> args = new ArrayList<Arg>();\n[VAR]         private Arg overrideTarget;\n[VAR]         private Arg originalTarget;\n\n[METH]         public Arg createArg() {\n[VAR]             Arg arg = new Arg();\n[INVOKE]             args.add(arg);\n            return arg;\n        }\n\n[METH]         public void resetTarget() {\n[INVOKE]             args.remove(overrideTarget);\n            if (originalTarget != null) {\n[INVOKE]               args.add(originalTarget);\n              originalTarget = null;\n            }\n        }\n\n[METH]         public void overrideTarget(String string) {\n[INVOKE]             saveOriginalTarget();\n[INVOKE]             overrideTarget = createArg();\n[INVOKE]             overrideTarget.setValue(\"-target \" + string);\n        }\n\n[METH]         private void saveOriginalTarget() {\n            for (final Arg arg : args) {\n[INVOKE]                 if (arg.value.startsWith(\"-target \")) {\n                    originalTarget = arg;\n[INVOKE]                     args.remove(arg);\n                    break;\n                }\n            }\n        }\n\n[METH]         public void validate() throws CruiseControlException {\n            for (final Arg arg : args) {\n[INVOKE]                 arg.validate();\n            }\n        }\n\n[METH]         public void addArguments(Commandline cmdLine, Map<String, String> buildProperties) {\n            for (final Arg arg : args) {\n[INVOKE] [VAR]                 String value = substituteProperties(buildProperties, arg.value);\n[INVOKE]                 cmdLine.createArgument().setValue(value);\n            }\n        }\n        \n[METH]         private String substituteProperties(Map<String, String> properties, String string) {\n[VAR]             String value = string;\n            try {\n[INVOKE]                 value = Util.parsePropertiesInString(properties, string, false);\n            } catch (CruiseControlException e) {\n[INVOKE]                 LOG.error(\"exception substituting properties into arguments: \" + string, e);\n            }\n            return value;\n        }\n\n    }\n    \n    @Description(\"Passes an argument to xcodebuild. Example: <code>&lt;arg value=\\\"-project \"\n            + \"${projectname}\\\"&gt;</code>.\")\n[CLASS]     public class Arg implements Serializable {\n\n[VAR]         private static final long serialVersionUID = 832468395631809962L;\n\n[VAR]         String value;\n\n        @Description(\"Argument to be passed on the command line. Any of the <a href=\\\"\"\n                + \"#buildproperties\\\">properties passed to builders</a> can \"\n                + \"be substituted into the value.\")\n        @Required\n[METH]         public void setValue(String value) {\n[INVOKE]             this.value = value.trim();\n        }\n\n[METH]         public void validate() throws InvalidValueException {\n[INVOKE]             if (value.length() == 0) {\n                throw new InvalidValueException();\n            }\n        }\n        \n[CLASS]         class InvalidValueException extends CruiseControlException {\n\n[VAR]             private static final long serialVersionUID = -1464414088701915032L;\n\n[METH]             InvalidValueException() {\n                super(\"value of arg can't be an empty string\");\n            }\n        }\n    }\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T04:27:59.369508"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9368874430656433,
+    "all_class_probabilities": {
+      "AbstractFactory": 3.541304977261461e-05,
+      "Adapter": 0.0016383889596909285,
+      "Builder": 0.9368874430656433,
+      "Decorator": 0.0008469413151033223,
+      "Facade": 0.013115000911056995,
+      "FactoryMethod": 0.001381669077090919,
+      "Memento": 0.0051138754934072495,
+      "None": 0.0041385372169315815,
+      "Observer": 0.017184101045131683,
+      "Prototype": 0.0030752564780414104,
+      "Proxy": 0.0017952555790543556,
+      "Singleton": 0.014170429669320583,
+      "Visitor": 0.0006177026662044227
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "builders",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Buffered",
+      "Reader",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "NotFoundException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "FileReader",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Serializable",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "C",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "Progress",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Required",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Command",
+      "line",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Directory",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Util",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "log",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "dom",
+      "Element",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠX",
+      "code",
+      "Builder",
+      "Ġextends",
+      "ĠBuilder",
+      "Ġimplements",
+      "ĠScript",
+      "Ċ",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLogger",
+      "ĠLOG",
+      "ĠLogger",
+      "getLogger",
+      "X",
+      "code",
+      "Builder",
+      "class",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDEFAULT",
+      "OUT",
+      "FILE",
+      "NAME",
+      "x",
+      "code",
+      "build",
+      "cc",
+      "output",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "ĠDirectory",
+      "Ġdirectory",
+      "Ġnew",
+      "ĠDirectory",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġint",
+      "Ġexit",
+      "Code",
+      "1",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġhit",
+      "Build",
+      "Failed",
+      "Message",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġlong",
+      "Ġtimeout",
+      "ĠScript",
+      "Runner",
+      "NO",
+      "TIMEOUT",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġbuild",
+      "TimedOut",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġfinal",
+      "ĠArguments",
+      "Ġarguments",
+      "Ġnew",
+      "ĠArguments",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠMap",
+      "String",
+      "ĠString",
+      "Ġbuild",
+      "Properties",
+      "Ċ",
+      "Ċ",
+      "Override",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "ĠElement",
+      "Ġbuild",
+      "Map",
+      "String",
+      "ĠString",
+      "Ġproperties",
+      "ĠProgress",
+      "Ġprogress",
+      "In",
+      "Ġthrows",
+      "ĠC",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]",
+      "Ġfinal",
+      "ĠProgress",
+      "Ġprogress",
+      "Ġget",
+      "Show",
+      "Progress",
+      "Ġprogress",
+      "In",
+      "Ġnull",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[INVOKE]",
+      "Ġset",
+      "Properties",
+      "properties",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "netsourceforgecruisecontrolbuilders",
+        "type": "identifier",
+        "shap_value": 1.9563114593777762
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioBufferedReader",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javaioFileNotFoundException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javaioFileReader",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javaioSerializable",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "netsourceforgecruisecontrolBuilder",
+        "type": "identifier",
+        "shap_value": 0.6854952250859442
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "netsourceforgecruisecontrolCruiseControlException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.3512379509690466
+      },
+      {
+        "index": 25,
+        "token": "netsourceforgecruisecontrolProgress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "netsourceforgecruisecontrolgendocannotationsDescription",
+        "type": "identifier",
+        "shap_value": 0.20053303440691223
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "netsourceforgecruisecontrolgendocannotationsRequired",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "netsourceforgecruisecontrolutilCommandline",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "netsourceforgecruisecontrolutilDirectory",
+        "type": "identifier",
+        "shap_value": 0.7348040448214397
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "netsourceforgecruisecontrolutilUtil",
+        "type": "identifier",
+        "shap_value": 0.20053303440691225
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachelog4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgjdomElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "XcodeBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "Builder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "Script",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.5102725690077297
+      },
+      {
+        "index": 53,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "LoggergetLoggerXcodeBuilderclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "DEFAULTOUTFILENAMExcodebuildccoutput",
+        "type": "identifier",
+        "shap_value": 0.801842179961509
+      },
+      {
+        "index": 62,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Directory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "directory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "Directory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "exitCode1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "hitBuildFailedMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "timeout",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "ScriptRunnerNOTIMEOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "buildTimedOut",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "Arguments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "arguments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "Arguments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "MapString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "buildProperties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "Element",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "buildMapString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "Progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "progressIn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "CruiseControlException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "Progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "getShowProgress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "progressIn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "setPropertiesproperties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolbuilders",
+        "identifier",
+        1.9563114593777762
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioBufferedReader",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFileNotFoundException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFileReader",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioSerializable",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolBuilder",
+        "identifier",
+        0.6854952250859442
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolCruiseControlException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.3512379509690466
+      ],
+      [
+        "netsourceforgecruisecontrolProgress",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsDescription",
+        "identifier",
+        0.20053303440691223
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsRequired",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilCommandline",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilDirectory",
+        "identifier",
+        0.7348040448214397
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilUtil",
+        "identifier",
+        0.20053303440691225
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachelog4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdomElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "XcodeBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "Builder",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "Script",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.5102725690077297
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggergetLoggerXcodeBuilderclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DEFAULTOUTFILENAMExcodebuildccoutput",
+        "identifier",
+        0.801842179961509
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "Directory",
+        "identifier",
+        0.0
+      ],
+      [
+        "directory",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "Directory",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "exitCode1",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "hitBuildFailedMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "timeout",
+        "identifier",
+        0.0
+      ],
+      [
+        "ScriptRunnerNOTIMEOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "buildTimedOut",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Arguments",
+        "identifier",
+        0.0
+      ],
+      [
+        "arguments",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "Arguments",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapString",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "buildProperties",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "Element",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildMapString",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "Progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "progressIn",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "CruiseControlException",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "getShowProgress",
+        "identifier",
+        0.0
+      ],
+      [
+        "progressIn",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "setPropertiesproperties",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 4.579518978060493,
+    "syntax_shap_sum": 0.15903461803868307,
+    "identifier_count": 44,
+    "syntax_count": 75,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      43,
+      45,
+      47,
+      53,
+      54,
+      55,
+      61,
+      63,
+      64,
+      66,
+      70,
+      74,
+      78,
+      79,
+      83,
+      87,
+      88,
+      90,
+      93,
+      95,
+      96,
+      99,
+      100,
+      102,
+      103,
+      104,
+      106,
+      110,
+      111,
+      112,
+      113,
+      114,
+      116
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      41,
+      42,
+      44,
+      46,
+      48,
+      49,
+      50,
+      51,
+      52,
+      56,
+      57,
+      58,
+      59,
+      60,
+      62,
+      65,
+      67,
+      68,
+      69,
+      71,
+      72,
+      73,
+      75,
+      76,
+      77,
+      80,
+      81,
+      82,
+      84,
+      85,
+      86,
+      89,
+      91,
+      92,
+      94,
+      97,
+      98,
+      101,
+      105,
+      107,
+      108,
+      109,
+      115,
+      117,
+      118
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9368874430656433
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

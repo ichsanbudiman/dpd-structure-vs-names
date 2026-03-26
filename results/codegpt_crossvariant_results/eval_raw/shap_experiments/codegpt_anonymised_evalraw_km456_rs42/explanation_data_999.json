@@ -1,0 +1,1999 @@
+{
+  "sample_index": 999,
+  "sample_metadata": {
+    "original_text": "/**\n *\n * Copyright (C) 2009 Cloud Conscious, LLC. <info@cloudconscious.com>\n *\n * ====================================================================\n * Licensed under the Apache License, Version 2.0 (the \"License\");\n * you may not use this file except in compliance with the License.\n * You may obtain a copy of the License at\n *\n * http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n * ====================================================================\n */\npackage org.jclouds.http.httpnio.config;\n\nimport static com.google.common.base.Preconditions.checkState;\n\nimport java.io.Closeable;\nimport java.io.IOException;\nimport java.net.URI;\nimport java.util.concurrent.ArrayBlockingQueue;\nimport java.util.concurrent.BlockingQueue;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.LinkedBlockingQueue;\nimport java.util.concurrent.Semaphore;\n\nimport javax.inject.Inject;\nimport javax.inject.Named;\nimport javax.inject.Provider;\nimport javax.inject.Singleton;\n\nimport org.apache.http.ConnectionReuseStrategy;\nimport org.apache.http.HttpEntity;\nimport org.apache.http.HttpVersion;\nimport org.apache.http.impl.DefaultConnectionReuseStrategy;\nimport org.apache.http.impl.nio.reactor.DefaultConnectingIOReactor;\nimport org.apache.http.nio.NHttpConnection;\nimport org.apache.http.nio.entity.BufferingNHttpEntity;\nimport org.apache.http.nio.entity.ConsumingNHttpEntity;\nimport org.apache.http.nio.protocol.AsyncNHttpClientHandler;\nimport org.apache.http.nio.protocol.NHttpRequestExecutionHandler;\nimport org.apache.http.nio.reactor.IOReactorException;\nimport org.apache.http.nio.util.ByteBufferAllocator;\nimport org.apache.http.nio.util.HeapByteBufferAllocator;\nimport org.apache.http.params.BasicHttpParams;\nimport org.apache.http.params.CoreConnectionPNames;\nimport org.apache.http.params.CoreProtocolPNames;\nimport org.apache.http.params.HttpParams;\nimport org.apache.http.params.HttpProtocolParams;\nimport org.apache.http.protocol.BasicHttpProcessor;\nimport org.apache.http.protocol.RequestConnControl;\nimport org.apache.http.protocol.RequestContent;\nimport org.apache.http.protocol.RequestExpectContinue;\nimport org.apache.http.protocol.RequestTargetHost;\nimport org.apache.http.protocol.RequestUserAgent;\nimport org.jclouds.Constants;\nimport org.jclouds.http.HttpCommandRendezvous;\nimport org.jclouds.http.HttpUtils;\nimport org.jclouds.http.TransformingHttpCommandExecutorService;\nimport org.jclouds.http.config.ConfiguresHttpCommandExecutorService;\nimport org.jclouds.http.httpnio.pool.NioHttpCommandConnectionPool;\nimport org.jclouds.http.httpnio.pool.NioHttpCommandExecutionHandler;\nimport org.jclouds.http.httpnio.pool.NioTransformingHttpCommandExecutorService;\nimport org.jclouds.http.httpnio.pool.NioHttpCommandExecutionHandler.ConsumingNHttpEntityFactory;\nimport org.jclouds.http.pool.config.ConnectionPoolCommandExecutorServiceModule;\nimport org.jclouds.lifecycle.Closer;\n\nimport com.google.inject.Provides;\nimport com.google.inject.Scopes;\nimport com.google.inject.TypeLiteral;\n\n/**\n * \n * @author Adrian Cole\n */\n@ConfiguresHttpCommandExecutorService\npublic class NioTransformingHttpCommandExecutorServiceModule extends\n         ConnectionPoolCommandExecutorServiceModule<NHttpConnection> {\n\n   @Provides\n   // @Singleton per uri...\n   public AsyncNHttpClientHandler provideAsyncNttpConnectionHandler(\n            BasicHttpProcessor httpProcessor, NHttpRequestExecutionHandler execHandler,\n            ConnectionReuseStrategy connStrategy, ByteBufferAllocator allocator, HttpParams params) {\n      return new AsyncNHttpClientHandler(httpProcessor, execHandler, connStrategy, allocator,\n               params);\n\n   }\n\n   @Provides\n   @Singleton\n   public BasicHttpProcessor provideConnectionProcessor() {\n      BasicHttpProcessor httpproc = new BasicHttpProcessor();\n      httpproc.addInterceptor(new RequestContent());\n      httpproc.addInterceptor(new RequestTargetHost());\n      httpproc.addInterceptor(new RequestConnControl());\n      httpproc.addInterceptor(new RequestUserAgent());\n      httpproc.addInterceptor(new RequestExpectContinue());\n      return httpproc;\n   }\n\n   @Singleton\n   @Provides\n   HttpParams newBasicHttpParams(HttpUtils utils) {\n      BasicHttpParams params = new BasicHttpParams();\n\n      params.setIntParameter(CoreConnectionPNames.SOCKET_BUFFER_SIZE, 8 * 1024)\n               .setBooleanParameter(CoreConnectionPNames.STALE_CONNECTION_CHECK, true)\n               .setBooleanParameter(CoreConnectionPNames.TCP_NODELAY, true).setParameter(\n                        CoreProtocolPNames.ORIGIN_SERVER, \"jclouds/1.0\");\n\n      if (utils.getConnectionTimeout() > 0) {\n         params.setIntParameter(CoreConnectionPNames.CONNECTION_TIMEOUT, utils\n                  .getConnectionTimeout());\n      }\n\n      if (utils.getSocketOpenTimeout() > 0) {\n         params.setIntParameter(CoreConnectionPNames.SO_TIMEOUT, utils.getSocketOpenTimeout());\n      }\n\n      HttpProtocolParams.setVersion(params, HttpVersion.HTTP_1_1);\n      return params;\n   }\n\n   protected void configure() {\n      super.configure();\n      bind(TransformingHttpCommandExecutorService.class).to(\n               NioTransformingHttpCommandExecutorService.class);\n      bind(new TypeLiteral<BlockingQueue<HttpCommandRendezvous<?>>>() {\n      }).to(new TypeLiteral<LinkedBlockingQueue<HttpCommandRendezvous<?>>>() {\n      }).in(Scopes.SINGLETON);\n      bind(NioHttpCommandExecutionHandler.ConsumingNHttpEntityFactory.class).to(\n               ConsumingNHttpEntityFactoryImpl.class).in(Scopes.SINGLETON);\n      bind(NHttpRequestExecutionHandler.class).to(NioHttpCommandExecutionHandler.class).in(\n               Scopes.SINGLETON);\n      bind(ConnectionReuseStrategy.class).to(DefaultConnectionReuseStrategy.class).in(\n               Scopes.SINGLETON);\n      bind(ByteBufferAllocator.class).to(HeapByteBufferAllocator.class);\n      bind(NioHttpCommandConnectionPool.Factory.class).to(Factory.class).in(Scopes.SINGLETON);\n   }\n\n   private static class Factory implements NioHttpCommandConnectionPool.Factory {\n\n      Closer closer;\n      ExecutorService executor;\n      int maxConnectionReuse;\n      int maxSessionFailures;\n      Provider<Semaphore> allConnections;\n      Provider<BlockingQueue<HttpCommandRendezvous<?>>> commandQueue;\n      Provider<BlockingQueue<NHttpConnection>> available;\n      Provider<AsyncNHttpClientHandler> clientHandler;\n      Provider<DefaultConnectingIOReactor> ioReactor;\n      HttpParams params;\n\n      @SuppressWarnings(\"unused\")\n      @Inject\n      Factory(Closer closer, @Named(Constants.PROPERTY_USER_THREADS) ExecutorService executor,\n               @Named(Constants.PROPERTY_MAX_CONNECTION_REUSE) int maxConnectionReuse,\n               @Named(Constants.PROPERTY_MAX_SESSION_FAILURES) int maxSessionFailures,\n               Provider<Semaphore> allConnections,\n               Provider<BlockingQueue<HttpCommandRendezvous<?>>> commandQueue,\n               Provider<BlockingQueue<NHttpConnection>> available,\n               Provider<AsyncNHttpClientHandler> clientHandler,\n               Provider<DefaultConnectingIOReactor> ioReactor, HttpParams params) {\n         this.closer = closer;\n         this.executor = executor;\n         this.maxConnectionReuse = maxConnectionReuse;\n         this.maxSessionFailures = maxSessionFailures;\n         this.allConnections = allConnections;\n         this.commandQueue = commandQueue;\n         this.available = available;\n         this.clientHandler = clientHandler;\n         this.ioReactor = ioReactor;\n         this.params = params;\n      }\n\n      public NioHttpCommandConnectionPool create(URI endPoint) {\n         NioHttpCommandConnectionPool pool = new NioHttpCommandConnectionPool(executor,\n                  allConnections.get(), commandQueue.get(), available.get(), clientHandler.get(),\n                  ioReactor.get(), params, endPoint, maxConnectionReuse, maxSessionFailures);\n         pool.start();\n         closer.addToClose(new PoolCloser(pool));\n         return pool;\n      }\n\n      private static class PoolCloser implements Closeable {\n         private final NioHttpCommandConnectionPool pool;\n\n         protected PoolCloser(NioHttpCommandConnectionPool pool) {\n            this.pool = pool;\n         }\n\n         public void close() throws IOException {\n            pool.shutdown();\n         }\n      }\n\n   }\n\n   private static class ConsumingNHttpEntityFactoryImpl implements ConsumingNHttpEntityFactory {\n      @Inject\n      javax.inject.Provider<ByteBufferAllocator> allocatorProvider;\n\n      public ConsumingNHttpEntity create(HttpEntity httpEntity) {\n         return new BufferingNHttpEntity(httpEntity, allocatorProvider.get());\n      }\n   }\n\n   @Override\n   public BlockingQueue<NHttpConnection> provideAvailablePool(HttpUtils utils) throws Exception {\n      return new ArrayBlockingQueue<NHttpConnection>(utils.getMaxConnectionsPerHost() != 0 ? utils\n               .getMaxConnectionsPerHost() : utils.getMaxConnections(), true);\n   }\n\n   @Provides\n   // uri scope\n   public DefaultConnectingIOReactor provideDefaultConnectingIOReactor(\n            @Named(Constants.PROPERTY_IO_WORKER_THREADS) int maxWorkerThreads, HttpParams params)\n            throws IOReactorException {\n      checkState(maxWorkerThreads > 0, \"io reactor needs at least 1 thread\");\n      return new DefaultConnectingIOReactor(maxWorkerThreads, params);\n   }\n\n}",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-09T01:07:08.637441"
+  },
+  "prediction": {
+    "predicted_pattern": "Singleton",
+    "confidence": 0.30288466811180115,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.008175291121006012,
+      "Adapter": 0.15890878438949585,
+      "Builder": 0.041562121361494064,
+      "Decorator": 0.030438119545578957,
+      "Facade": 0.0302739180624485,
+      "FactoryMethod": 0.020513005554676056,
+      "Memento": 0.06193497031927109,
+      "None": 0.002075926400721073,
+      "Observer": 0.017236504703760147,
+      "Prototype": 0.019823217764496803,
+      "Proxy": 0.300994873046875,
+      "Singleton": 0.30288466811180115,
+      "Visitor": 0.005178568884730339
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "Ċ",
+      "ĠCopyright",
+      "C",
+      "Ġ2009",
+      "ĠCloud",
+      "ĠCon",
+      "sci",
+      "ous",
+      "ĠL",
+      "LC",
+      "info",
+      "cloud",
+      "cons",
+      "ci",
+      "ous",
+      "com",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠL",
+      "ic",
+      "ensed",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "License",
+      "Ċ",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "licenses",
+      "LICENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġag",
+      "reed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBA",
+      "SIS",
+      "Ċ",
+      "ĠWITH",
+      "OUT",
+      "ĠW",
+      "AR",
+      "RAN",
+      "TIES",
+      "ĠOR",
+      "ĠCON",
+      "DITION",
+      "S",
+      "ĠOF",
+      "ĠANY",
+      "ĠKIND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgover",
+      "ning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "j",
+      "clouds",
+      "http",
+      "http",
+      "nio",
+      "config",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġstatic",
+      "Ġcom",
+      "google",
+      "common",
+      "base",
+      "Pre",
+      "conditions",
+      "check",
+      "State",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Close",
+      "able",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "concurrent",
+      "Array",
+      "Blocking",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "concurrent",
+      "Blocking",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "concurrent",
+      "Executor",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "concurrent",
+      "Linked",
+      "Blocking",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "concurrent",
+      "Semaphore",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjav",
+      "ax",
+      "inject",
+      "Inject",
+      "Ċ",
+      "import",
+      "Ġjav",
+      "ax",
+      "inject",
+      "Named",
+      "Ċ",
+      "import",
+      "Ġjav",
+      "ax",
+      "inject",
+      "Provider",
+      "Ċ",
+      "import",
+      "Ġjav",
+      "ax",
+      "inject",
+      "Singleton",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Connection",
+      "Re",
+      "use",
+      "Strategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Entity",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Version",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Connection",
+      "Re",
+      "use",
+      "Strategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "nio",
+      "reactor",
+      "Default",
+      "Connecting",
+      "IO",
+      "Reactor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "nio",
+      "N",
+      "Http",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "nio",
+      "entity",
+      "Buffer",
+      "ing",
+      "N",
+      "Http",
+      "Entity",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "nio",
+      "entity",
+      "Con",
+      "suming",
+      "N",
+      "Http",
+      "Entity",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "nio",
+      "protocol",
+      "Async",
+      "N",
+      "Http",
+      "Client",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "nio",
+      "protocol",
+      "N",
+      "HttpRequest",
+      "Execution",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "nio",
+      "reactor",
+      "IO",
+      "Reactor",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "CopyrightC",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "2009",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "Cloud",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Conscious",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "LLCinfocloudconsciouscom",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.1408169106876346
+      },
+      {
+        "index": 8,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "20theLicense",
+        "type": "identifier",
+        "shap_value": -0.30139530153441496
+      },
+      {
+        "index": 12,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.025806294189940515
+      },
+      {
+        "index": 22,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.1408169106876346
+      },
+      {
+        "index": 23,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": -1.0684348675053836
+      },
+      {
+        "index": 39,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.5813056645703143
+      },
+      {
+        "index": 41,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.1408169106876346
+      },
+      {
+        "index": 67,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.14081691068763486
+      },
+      {
+        "index": 74,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "orgjcloudshttphttpnioconfig",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "comgooglecommonbasePreconditionscheckState",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "javaioCloseable",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.24646763326231802
+      },
+      {
+        "index": 91,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "javautilconcurrentArrayBlockingQueue",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "javautilconcurrentBlockingQueue",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "javautilconcurrentExecutorService",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "javautilconcurrentLinkedBlockingQueue",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "javautilconcurrentSemaphore",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "javaxinjectInject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "javaxinjectNamed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "javaxinjectProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "javaxinjectSingleton",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "orgapachehttpConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "orgapachehttpHttpEntity",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "orgapachehttpHttpVersion",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "orgapachehttpimplnioreactorDefaultConnectingIOReactor",
+        "type": "identifier",
+        "shap_value": -0.05492766827209719
+      },
+      {
+        "index": 119,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "orgapachehttpnioNHttpConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "orgapachehttpnioentityBufferingNHttpEntity",
+        "type": "identifier",
+        "shap_value": 0.09102696222899329
+      },
+      {
+        "index": 123,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "orgapachehttpnioentityConsumingNHttpEntity",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "orgapachehttpnioprotocolAsyncNHttpClientHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "orgapachehttpnioprotocolNHttpRequestExecutionHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "orgapachehttpnioreactorIOReactorException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "orgapachehttp",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "CopyrightC",
+        "identifier",
+        0.0
+      ],
+      [
+        "2009",
+        "identifier",
+        0.0
+      ],
+      [
+        "Cloud",
+        "identifier",
+        0.0
+      ],
+      [
+        "Conscious",
+        "identifier",
+        0.0
+      ],
+      [
+        "LLCinfocloudconsciouscom",
+        "identifier",
+        0.0
+      ],
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.1408169106876346
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20theLicense",
+        "identifier",
+        -0.30139530153441496
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.025806294189940515
+      ],
+      [
+        "the",
+        "identifier",
+        0.1408169106876346
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        -1.0684348675053836
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.5813056645703143
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.1408169106876346
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.14081691068763486
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjcloudshttphttpnioconfig",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommonbasePreconditionscheckState",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioCloseable",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.24646763326231802
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentArrayBlockingQueue",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentBlockingQueue",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentExecutorService",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentLinkedBlockingQueue",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentSemaphore",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectInject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectNamed",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectSingleton",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpConnectionReuseStrategy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpEntity",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpVersion",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplnioreactorDefaultConnectingIOReactor",
+        "identifier",
+        -0.05492766827209719
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioNHttpConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioentityBufferingNHttpEntity",
+        "identifier",
+        0.09102696222899329
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioentityConsumingNHttpEntity",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioprotocolAsyncNHttpClientHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioprotocolNHttpRequestExecutionHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioreactorIOReactorException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttp",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.163351273572109,
+    "syntax_shap_sum": 0.24646763326231802,
+    "identifier_count": 97,
+    "syntax_count": 36,
+    "vote": "syntax",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      81,
+      84,
+      102,
+      104,
+      106,
+      108,
+      110,
+      112,
+      114,
+      116,
+      118,
+      120,
+      122,
+      124,
+      126,
+      128,
+      130,
+      132
+    ],
+    "syntax_indices": [
+      69,
+      80,
+      82,
+      83,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      103,
+      105,
+      107,
+      109,
+      111,
+      113,
+      115,
+      117,
+      119,
+      121,
+      123,
+      125,
+      127,
+      129,
+      131
+    ],
+    "predicted_pattern": "Singleton",
+    "true_pattern": "Singleton",
+    "correct": true,
+    "confidence": 0.30288466811180115
+  },
+  "ground_truth": {
+    "true_pattern": "Singleton",
+    "correct": true
+  }
+}

@@ -1,0 +1,1246 @@
+{
+  "sample_index": 1078,
+  "sample_metadata": {
+    "original_text": "package org.apache.openejb.cdi;\n\nimport java.util.concurrent.ConcurrentHashMap;\nimport org.apache.openejb.AppContext;\nimport org.apache.openejb.OpenEJBRuntimeException;\nimport org.apache.openejb.assembler.classic.AppInfo;\nimport org.apache.openejb.assembler.classic.EjbJarInfo;\nimport org.apache.openejb.core.WebContext;\nimport org.apache.openejb.loader.SystemInstance;\nimport org.apache.openejb.spi.ContainerSystem;\nimport org.apache.openejb.util.LogCategory;\nimport org.apache.openejb.util.Logger;\nimport org.apache.openejb.util.classloader.MultipleClassLoader;\nimport org.apache.webbeans.config.OpenWebBeansConfiguration;\nimport org.apache.webbeans.config.WebBeansContext;\nimport org.apache.webbeans.intercept.ApplicationScopedBeanInterceptorHandler;\nimport org.apache.webbeans.intercept.NormalScopedBeanInterceptorHandler;\nimport org.apache.webbeans.proxy.Factory;\nimport org.apache.webbeans.proxy.ProxyFactory;\nimport org.apache.webbeans.proxy.javassist.JavassistFactory;\nimport org.apache.webbeans.spi.ContainerLifecycle;\nimport org.apache.webbeans.spi.ContextsService;\nimport org.apache.webbeans.spi.ConversationService;\nimport org.apache.webbeans.spi.LoaderService;\nimport org.apache.webbeans.spi.ResourceInjectionService;\nimport org.apache.webbeans.spi.ScannerService;\nimport org.apache.webbeans.spi.SecurityService;\nimport org.apache.webbeans.spi.TransactionService;\nimport org.apache.webbeans.spi.adaptor.ELAdaptor;\n\nimport java.util.Collections;\nimport java.util.Comparator;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\nimport org.apache.webbeans.web.intercept.RequestScopedBeanInterceptorHandler;\n\n\npublic class ThreadSingletonServiceImpl implements ThreadSingletonService {\n\n    public static final Logger logger = Logger.getInstance(LogCategory.OPENEJB_STARTUP, ThreadSingletonServiceImpl.class);\n\n    public static final String OPENEJB_OWB_PROXY_FACTORY = \"openejb.owb.proxy-factory\";\n\n    \n    private static final ThreadLocal<WebBeansContext> contexts = new ThreadLocal<WebBeansContext>();\n    private static final Map<ClassLoader, WebBeansContext> contextByClassLoader = new ConcurrentHashMap<ClassLoader, WebBeansContext>();\n    private static final String WEBBEANS_FAILOVER_ISSUPPORTFAILOVER = \"org.apache.webbeans.web.failover.issupportfailover\";\n\n    public ThreadSingletonServiceImpl() {\n        \n    }\n\n    public static Factory owbProxyFactory() {\n        if (\"asm\".equals(SystemInstance.get().getProperty(OPENEJB_OWB_PROXY_FACTORY))) {\n            return new AsmFactory();\n        }\n        return new JavassistFactory();\n    }\n\n    @Override\n    public void initialize(StartupObject startupObject) {\n        AppContext appContext = startupObject.getAppContext();\n\n        appContext.setCdiEnabled(hasBeans(startupObject.getAppInfo()));\n\n        \n        Properties properties = new Properties();\n        Map<Class<?>, Object> services = new HashMap<Class<?>, Object>();\n        properties.setProperty(OpenWebBeansConfiguration.APPLICATION_IS_JSP, \"true\");\n        properties.setProperty(OpenWebBeansConfiguration.USE_EJB_DISCOVERY, \"true\");\n        \n        properties.setProperty(OpenWebBeansConfiguration.INTERCEPTOR_FORCE_NO_CHECKED_EXCEPTIONS, \"false\");\n        properties.setProperty(SecurityService.class.getName(), ManagedSecurityService.class.getName());\n        properties.setProperty(OpenWebBeansConfiguration.CONVERSATION_PERIODIC_DELAY, \"1800000\");\n        properties.setProperty(OpenWebBeansConfiguration.APPLICATION_SUPPORTS_CONVERSATION, \"true\");\n        properties.setProperty(OpenWebBeansConfiguration.IGNORED_INTERFACES, \"org.apache.aries.proxy.weaving.WovenProxy\");\n\n        properties.setProperty(\"org.apache.webbeans.proxy.mapping.javax.enterprise.context.ApplicationScoped\", ApplicationScopedBeanInterceptorHandler.class.getName());\n        if (SystemInstance.get().getProperty(\"openejb.loader\", \"foo\").startsWith(\"tomcat\")) {\n            properties.setProperty(\"org.apache.webbeans.proxy.mapping.javax.enterprise.context.RequestScoped\", RequestScopedBeanInterceptorHandler.class.getName());\n        } else {\n            properties.setProperty(\"org.apache.webbeans.proxy.mapping.javax.enterprise.context.RequestScoped\", NormalScopedBeanInterceptorHandler.class.getName());\n        }\n\n        if (SystemInstance.get().getOptions().get(WEBBEANS_FAILOVER_ISSUPPORTFAILOVER, false)) {\n            properties.setProperty(WEBBEANS_FAILOVER_ISSUPPORTFAILOVER, \"true\");\n        }\n\n        services.put(AppContext.class, appContext);\n        services.put(TransactionService.class, new OpenEJBTransactionService());\n        if (startupObject.getWebContext() == null) {\n            services.put(ELAdaptor.class,new CustomELAdapter(appContext));\n        } else {\n            services.put(ELAdaptor.class,new CustomELAdapter(appContext, startupObject.getWebContext()));\n        }\n        services.put(ResourceInjectionService.class, new CdiResourceInjectionService());\n        services.put(ScannerService.class, new CdiScanner());\n        services.put(LoaderService.class, new OptimizedLoaderService());\n        services.put(org.apache.webbeans.proxy.ProxyFactory.class, new ProxyFactory(owbProxyFactory()));\n\n        optional(services, ConversationService.class, \"org.apache.webbeans.jsf.DefaultConversationService\");\n\n        ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();\n        ClassLoader cl;\n        if (oldClassLoader != ThreadSingletonServiceImpl.class.getClassLoader() && ThreadSingletonServiceImpl.class.getClassLoader() != oldClassLoader.getParent()) {\n            cl = new MultipleClassLoader(oldClassLoader, ThreadSingletonServiceImpl.class.getClassLoader());\n        } else {\n            cl = oldClassLoader;\n        }\n        Thread.currentThread().setContextClassLoader(cl);\n        WebBeansContext webBeansContext;\n        Object old = null;\n        try {\n            if (startupObject.getWebContext() == null) {\n                webBeansContext = new WebBeansContext(services, properties);\n                appContext.set(WebBeansContext.class, webBeansContext);\n            } else {\n                webBeansContext = new WebappWebBeansContext(services, properties, appContext.getWebBeansContext());\n                startupObject.getWebContext().setWebbeansContext(webBeansContext);\n            }\n\n            \n            services.put(ContextsService.class, new CdiAppContextsService(webBeansContext, true));\n\n            old = contextEntered(webBeansContext);\n            setConfiguration(webBeansContext.getOpenWebBeansConfiguration());\n            try {\n                webBeansContext.getService(ContainerLifecycle.class).startApplication(startupObject);\n            } catch (Exception e) {\n                throw new OpenEJBRuntimeException(\"couldn't start owb context\", e);\n            }\n        } finally {\n            contextExited(old);\n            Thread.currentThread().setContextClassLoader(oldClassLoader);\n        }\n    }\n\n    private boolean hasBeans(AppInfo appInfo) {\n        for (EjbJarInfo ejbJar : appInfo.ejbJars) {\n            if (ejbJar.beans != null) return true;\n        }\n        return false;\n    }\n\n    private <T> void optional(Map<Class<?>, Object> services, Class<T> type, String implementation) {\n        try {\n            Class clazz = this.getClass().getClassLoader().loadClass(implementation);\n            services.put(type, type.cast(clazz.newInstance()));\n\n            logger.debug(String.format(\"CDI Service Installed: %s = %s\", type.getName(), implementation));\n        } catch (ClassNotFoundException e) {\n            logger.debug(String.format(\"CDI Service not installed: %s\", type.getName()));\n        } catch (Exception e) {\n            throw new IllegalStateException(e);\n        }\n    }\n\n    \n\n    private void setConfiguration(OpenWebBeansConfiguration configuration) {\n        \n        configuration.setProperty(SecurityService.class.getName(), ManagedSecurityService.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.INTERCEPTOR_FORCE_NO_CHECKED_EXCEPTIONS, \"false\");\n\n\n        configuration.setProperty(OpenWebBeansConfiguration.CONTAINER_LIFECYCLE, OpenEJBLifecycle.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.TRANSACTION_SERVICE, OpenEJBTransactionService.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.SCANNER_SERVICE, CdiScanner.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.CONTEXTS_SERVICE, CdiAppContextsService.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.VALIDATOR_SERVICE, OpenEJBValidatorService.class.getName());\n        configuration.setProperty(ResourceInjectionService.class.getName(), CdiResourceInjectionService.class.getName());\n    }\n\n    @Override\n    public Object contextEntered(WebBeansContext newOWBContext) {\n        return enter(newOWBContext);\n    }\n\n    public static WebBeansContext enter(WebBeansContext newOWBContext) {\n        WebBeansContext oldContext = contexts.get();\n        contexts.set(newOWBContext);\n        contextMessage(newOWBContext, \"Enter:\");\n        return oldContext;\n    }\n\n    private static void contextMessage(WebBeansContext newOWBContext, String prefix) {\n        if (logger.isDebugEnabled()) {\n            logger.debug(prefix + \"'\" + newOWBContext + \"'\");\n        }\n    }\n\n    @Override\n    public void contextExited(Object oldContext) {\n        exit(oldContext);\n    }\n\n    public static void exit(Object oldContext) {\n        if (oldContext != null && !(oldContext instanceof WebBeansContext)) throw new IllegalArgumentException(\"ThreadSingletonServiceImpl can only be used with WebBeansContext, not \" + oldContext.getClass().getName());\n        contexts.set((WebBeansContext) oldContext);\n    }\n\n    private WebBeansContext getContext(final ClassLoader cl) {\n        return get(cl);\n    }\n\n    \n    public static WebBeansContext get(final ClassLoader cl) {\n        WebBeansContext context = contextByClassLoader.get(cl);\n        if (context != null) {\n            return context;\n        }\n\n        final ContainerSystem containerSystem = SystemInstance.get().getComponent(ContainerSystem.class);\n        for (AppContext appContext : containerSystem.getAppContexts()) {\n            if (appContext.getClassLoader().equals(cl)) {\n                context = appContext.getWebBeansContext();\n                break;\n            }\n            for (WebContext web : appContext.getWebContexts()) {\n                if (web.getClassLoader().equals(cl)) {\n                    if (web.getWebbeansContext() != null) { \n                        context = web.getWebbeansContext();\n                        break;\n                    } else { \n                        context = appContext.getWebBeansContext();\n                        break;\n                    }\n                }\n            }\n            if (context != null) {\n                break;\n            }\n        }\n\n        if (context == null) {\n            context = contexts.get();\n            if (context == null) {\n                \n                \n                final List<AppContext> appContexts = containerSystem.getAppContexts();\n                if (appContexts.size() > 0) {\n                    return getWebBeansContext(appContexts);\n                }\n\n                throw new IllegalStateException(\"On a thread without an initialized context nor a classloader mapping a deployed app\");\n            }\n        } else { \n            contextByClassLoader.put(cl, context);\n        }\n\n        return context;\n    }\n\n    private static WebBeansContext getWebBeansContext(List<AppContext> appContexts) {\n        Collections.sort(appContexts, new Comparator<AppContext>() {\n            @Override\n            public int compare(AppContext appContext, AppContext appContext1) {\n                return appContext1.getWebBeansContext().getBeanManagerImpl().getBeans().size() - appContext.getWebBeansContext().getBeanManagerImpl().getBeans().size();\n            }\n        });\n        return appContexts.get(0).getWebBeansContext();\n    }\n\n    @Override\n    public WebBeansContext get(Object key) {\n        return getContext((ClassLoader) key);\n    }\n\n    @Override\n    public void clear(Object key) {\n        final WebBeansContext ctx = getContext((ClassLoader) key);\n        contextMessage(ctx, \"clearing \");\n        contextByClassLoader.remove(key);\n        ctx.clear();\n    }\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T04:06:27.350961"
+  },
+  "prediction": {
+    "predicted_pattern": "Singleton",
+    "confidence": 0.45334702730178833,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.012429451569914818,
+      "Adapter": 0.006625109352171421,
+      "Builder": 0.020852236077189445,
+      "Decorator": 0.000798983674030751,
+      "Facade": 0.07668092846870422,
+      "FactoryMethod": 0.0022079336922615767,
+      "Memento": 0.001853766618296504,
+      "None": 0.03593409061431885,
+      "Observer": 0.003326644189655781,
+      "Prototype": 0.014270179904997349,
+      "Proxy": 0.3654524087905884,
+      "Singleton": 0.45334702730178833,
+      "Visitor": 0.006221296265721321
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "c",
+      "di",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "concurrent",
+      "Con",
+      "current",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "App",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Open",
+      "E",
+      "J",
+      "B",
+      "Runtime",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "assembler",
+      "classic",
+      "App",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "assembler",
+      "classic",
+      "E",
+      "jb",
+      "Jar",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "Web",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "loader",
+      "System",
+      "Instance",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "spi",
+      "Container",
+      "System",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "util",
+      "Log",
+      "Category",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "util",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "util",
+      "class",
+      "loader",
+      "Multiple",
+      "Class",
+      "Loader",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "config",
+      "Open",
+      "Web",
+      "Be",
+      "ans",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "config",
+      "Web",
+      "Be",
+      "ans",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "intercept",
+      "Application",
+      "Scoped",
+      "Be",
+      "an",
+      "Inter",
+      "ceptor",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "intercept",
+      "Normal",
+      "Scoped",
+      "Be",
+      "an",
+      "Inter",
+      "ceptor",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "proxy",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "proxy",
+      "Proxy",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "proxy",
+      "jav",
+      "assist",
+      "J",
+      "av",
+      "assist",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Container",
+      "Life",
+      "cycle",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Contexts",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Conversation",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Loader",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Resource",
+      "Injection",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Scanner",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Security",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "Transaction",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "spi",
+      "adaptor",
+      "E",
+      "LA",
+      "dapt",
+      "or",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Comp",
+      "arator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Properties",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "be",
+      "ans",
+      "web"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapacheopenejbcdi",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilconcurrentConcurrentHashMap",
+        "type": "syntax",
+        "shap_value": -0.01300703187914228
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgapacheopenejbAppContext",
+        "type": "identifier",
+        "shap_value": 0.46135663081578965
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgapacheopenejbOpenEJBRuntimeException",
+        "type": "identifier",
+        "shap_value": 0.39218814091297144
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgapacheopenejbassemblerclassicAppInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgapacheopenejbassemblerclassicEjbJarInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapacheopenejbcoreWebContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapacheopenejbloaderSystemInstance",
+        "type": "identifier",
+        "shap_value": 0.24202584482915268
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapacheopenejbspiContainerSystem",
+        "type": "identifier",
+        "shap_value": 0.2420258448291528
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapacheopenejbutilLogCategory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapacheopenejbutilLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapacheopenejbutilclassloaderMultipleClassLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachewebbeansconfigOpenWebBeansConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgapachewebbeansconfigWebBeansContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachewebbeansinterceptApplicationScopedBeanInterceptorHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgapachewebbeansinterceptNormalScopedBeanInterceptorHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapachewebbeansproxyFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachewebbeansproxyProxyFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachewebbeansproxyjavassistJavassistFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachewebbeansspiContainerLifecycle",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachewebbeansspiContextsService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachewebbeansspiConversationService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgapachewebbeansspiLoaderService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgapachewebbeansspiResourceInjectionService",
+        "type": "identifier",
+        "shap_value": -0.1358956210947868
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgapachewebbeansspiScannerService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgapachewebbeansspiSecurityService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgapachewebbeansspiTransactionService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgapachewebbeansspiadaptorELAdaptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "javautilComparator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgapachewebbeansweb",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcdi",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentConcurrentHashMap",
+        "syntax",
+        -0.01300703187914228
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbAppContext",
+        "identifier",
+        0.46135663081578965
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbOpenEJBRuntimeException",
+        "identifier",
+        0.39218814091297144
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbassemblerclassicAppInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbassemblerclassicEjbJarInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreWebContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbloaderSystemInstance",
+        "identifier",
+        0.24202584482915268
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbspiContainerSystem",
+        "identifier",
+        0.2420258448291528
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilLogCategory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilclassloaderMultipleClassLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansconfigOpenWebBeansConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansconfigWebBeansContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansinterceptApplicationScopedBeanInterceptorHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansinterceptNormalScopedBeanInterceptorHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansproxyFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansproxyProxyFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansproxyjavassistJavassistFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiContainerLifecycle",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiContextsService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiConversationService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiLoaderService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiResourceInjectionService",
+        "identifier",
+        -0.1358956210947868
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiScannerService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiSecurityService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiTransactionService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansspiadaptorELAdaptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilComparator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansweb",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.2017008402922797,
+    "syntax_shap_sum": -0.01300703187914228,
+    "identifier_count": 28,
+    "syntax_count": 42,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      69
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68
+    ],
+    "predicted_pattern": "Singleton",
+    "true_pattern": "Singleton",
+    "correct": true,
+    "confidence": 0.45334702730178833
+  },
+  "ground_truth": {
+    "true_pattern": "Singleton",
+    "correct": true
+  }
+}

@@ -1,0 +1,1685 @@
+{
+  "sample_index": 1162,
+  "sample_metadata": {
+    "original_text": "package org.springframework.migrationanalyzer.contributions.apiusage;\n\nimport java.util.HashSet;\nimport java.util.Set;\n\nimport org.objectweb.asm.AnnotationVisitor;\nimport org.objectweb.asm.FieldVisitor;\nimport org.objectweb.asm.Label;\nimport org.objectweb.asm.MethodVisitor;\nimport org.objectweb.asm.Type;\nimport org.objectweb.asm.commons.EmptyVisitor;\nimport org.springframework.migrationanalyzer.contributions.bytecode.DescriptionBuilder;\nimport org.springframework.migrationanalyzer.contributions.bytecode.ResultGatheringClassVisitor;\n\nfinal class ApiUsageDetectingAsmVisitor extends EmptyVisitor implements ResultGatheringClassVisitor<ApiUsage> {\n\n    private final ApiUsageDetector delegateDetector;\n\n    private final Set<ApiUsage> results = new HashSet<ApiUsage>();\n\n    private static final String DESCRIPTION_FORMAT_ANNOTATED_TYPE = \"%s\";\n\n    private static final String DESCRIPTION_FORMAT_ANNOTATED_FIELD = \"%s is annotated with %s\";\n\n    private static final String DESCRIPTION_FORMAT_ANNOTATED_METHOD = \"%s is annotated with %s\";\n\n    private static final String DESCRIPTION_FORMAT_ANNOTATED_ARGUMENT = \"Argument %s of method %s is annotated with %s\";\n\n    private static final String DESCRIPTION_FORMAT_EXTENDS_TYPE = \"%s\";\n\n    private static final String DESCRIPTION_FORMAT_FIELD = \"%s\";\n\n    private static final String DESCRIPTION_FORMAT_IMPLEMENTS_INTERFACE = \"%s\";\n\n    private static final String DESCRIPTION_FORMAT_LOCAL_VARIABLE = \"%s %s in %s\";\n\n    private static final String DESCRIPTION_FORMAT_METHOD_ARGUMENT = \"Argument %s of %s\";\n\n    private static final String DESCRIPTION_FORMAT_RETURN_ARGUMENT = \"%s\";\n\n    private static final String DESCRIPTION_FORMAT_THROWS_EXCEPTION = \"%s throws %s\";\n\n    private volatile String className;\n\n    ApiUsageDetectingAsmVisitor() {\n        this.delegateDetector = new StandardApiUsageDetector();\n    }\n\n    ApiUsageDetectingAsmVisitor(ApiUsageDetector detector) {\n        this.delegateDetector = detector;\n    }\n\n    @Override\n    public Set<ApiUsage> getResults() {\n        return this.results;\n    }\n\n    @Override\n    public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {\n        Type type = Type.getObjectType(name);\n\n        this.className = type.getClassName();\n\n        detectApiUsageInImplementedInterfaces(interfaces);\n        Type superType = Type.getObjectType(superName);\n        detectApiUsage(superType, ApiUsageType.EXTENDS_TYPE, String.format(DESCRIPTION_FORMAT_EXTENDS_TYPE, superType.getClassName()));\n    }\n\n    @Override\n    public AnnotationVisitor visitAnnotation(String desc, boolean visible) {\n        Type annotationType = Type.getType(desc);\n        String annotationUsageDescription = String.format(DESCRIPTION_FORMAT_ANNOTATED_TYPE, annotationType.getClassName());\n        detectApiUsage(annotationType, ApiUsageType.ANNOTATED_TYPE, annotationUsageDescription);\n\n        return null;\n    }\n\n    @Override\n    public FieldVisitor visitField(int access, String name, String desc, String signature, Object value) {\n        Type fieldType = Type.getType(desc);\n        String fieldDescription = DescriptionBuilder.buildFieldDescription(access, name, fieldType);\n\n        detectApiUsage(fieldType, ApiUsageType.FIELD, String.format(DESCRIPTION_FORMAT_FIELD, fieldDescription));\n\n        return new ApiUsageDetectingFieldVisitor(fieldDescription);\n    }\n\n    @Override\n    public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {\n\n        String methodDescription = DescriptionBuilder.buildMethodDescription(access, name, desc, this.className);\n\n        detectApiUsageInThrownExceptions(exceptions, methodDescription);\n        detectApiUsageInMethodArguments(Type.getArgumentTypes(desc), methodDescription);\n\n        Type returnType = Type.getReturnType(desc);\n        detectApiUsage(returnType, ApiUsageType.RETURN_ARGUMENT, String.format(DESCRIPTION_FORMAT_RETURN_ARGUMENT, methodDescription));\n\n        return new ApiUsageDetectingMethodVisitor(methodDescription);\n    }\n\n    private void detectApiUsageInImplementedInterfaces(String[] typeNames) {\n        if (typeNames != null) {\n            for (String typeName : typeNames) {\n                Type objectType = Type.getObjectType(typeName);\n                detectApiUsage(objectType, ApiUsageType.IMPLEMENTS_INTERFACE,\n                    String.format(DESCRIPTION_FORMAT_IMPLEMENTS_INTERFACE, objectType.getClassName()));\n            }\n        }\n    }\n\n    private void detectApiUsageInThrownExceptions(String[] typeNames, String methodDescription) {\n        if (typeNames != null) {\n            for (String typeName : typeNames) {\n                Type objectType = Type.getObjectType(typeName);\n                detectApiUsage(objectType, ApiUsageType.THROWS_EXCEPTION,\n                    String.format(DESCRIPTION_FORMAT_THROWS_EXCEPTION, methodDescription, objectType.getClassName()));\n            }\n        }\n    }\n\n    private void detectApiUsageInMethodArguments(Type[] types, String methodDescription) {\n        int arg = 1;\n        for (Type type : types) {\n            detectApiUsage(type, ApiUsageType.METHOD_ARGUMENT, String.format(DESCRIPTION_FORMAT_METHOD_ARGUMENT, arg, methodDescription));\n            arg++;\n        }\n    }\n\n    private void detectApiUsage(Type type, ApiUsageType usageType, String usageDescription) {\n        ApiUsage apiUsage = this.delegateDetector.detectApiUsage(type.getClassName(), usageType, this.className, usageDescription);\n        if (apiUsage != null) {\n            this.results.add(apiUsage);\n        }\n    }\n\n    private final class ApiUsageDetectingFieldVisitor extends EmptyVisitor {\n\n        private final String fieldDescription;\n\n        private ApiUsageDetectingFieldVisitor(String fieldDescription) {\n            this.fieldDescription = fieldDescription;\n        }\n\n        @Override\n        public AnnotationVisitor visitAnnotation(String desc, boolean visible) {\n            Type annotationType = Type.getType(desc);\n\n            String annotationUsageDescription = buildAnnotationUsageDescriptionForField(annotationType.getClassName());\n\n            detectApiUsage(annotationType, ApiUsageType.ANNOTATED_FIELD, annotationUsageDescription);\n\n            return null;\n        }\n\n        private String buildAnnotationUsageDescriptionForField(String className) {\n            return String.format(DESCRIPTION_FORMAT_ANNOTATED_FIELD, this.fieldDescription, className);\n        }\n    }\n\n    private final class ApiUsageDetectingMethodVisitor extends EmptyVisitor {\n\n        private final String methodDescription;\n\n        private ApiUsageDetectingMethodVisitor(String methodDescription) {\n            this.methodDescription = methodDescription;\n        }\n\n        @Override\n        public AnnotationVisitor visitAnnotation(String desc, boolean visible) {\n            Type annotationType = Type.getType(desc);\n\n            String annotationUsageDescription = buildAnnotationUsageDescriptionForMethod(annotationType.getClassName());\n\n            detectApiUsage(annotationType, ApiUsageType.ANNOTATED_METHOD, annotationUsageDescription);\n            return null;\n        }\n\n        @Override\n        public AnnotationVisitor visitParameterAnnotation(int parameter, String desc, boolean visible) {\n            Type annotationType = Type.getType(desc);\n            String annotationUsageDescription = buildAnnotationUsageDescriptionForMethodParameter(parameter, annotationType.getClassName());\n            detectApiUsage(annotationType, ApiUsageType.ANNOTATED_METHOD_ARGUMENT, annotationUsageDescription);\n\n            return null;\n        }\n\n        @Override\n        public void visitLocalVariable(String name, String desc, String signature, Label start, Label end, int index) {\n            Type variableType = Type.getType(desc);\n            detectApiUsage(variableType, ApiUsageType.LOCAL_VARIABLE,\n                String.format(DESCRIPTION_FORMAT_LOCAL_VARIABLE, variableType.getClassName(), name, this.methodDescription));\n        }\n\n        private String buildAnnotationUsageDescriptionForMethod(String className) {\n            return String.format(DESCRIPTION_FORMAT_ANNOTATED_METHOD, this.methodDescription, className);\n        }\n\n        private String buildAnnotationUsageDescriptionForMethodParameter(int parameter, String className) {\n            return String.format(DESCRIPTION_FORMAT_ANNOTATED_ARGUMENT, parameter + 1, this.methodDescription, className);\n        }\n    }\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-29T23:25:43.329467"
+  },
+  "prediction": {
+    "predicted_pattern": "None",
+    "confidence": 0.3858489990234375,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.014368491247296333,
+      "Adapter": 0.010788644663989544,
+      "Builder": 0.12931503355503082,
+      "Decorator": 0.011923193000257015,
+      "Facade": 0.3080136179924011,
+      "FactoryMethod": 0.009959901683032513,
+      "Memento": 0.020020488649606705,
+      "None": 0.3858489990234375,
+      "Observer": 0.003535626921802759,
+      "Prototype": 0.011752442456781864,
+      "Proxy": 0.024858588352799416,
+      "Singleton": 0.010689725168049335,
+      "Visitor": 0.058925215154886246
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "spring",
+      "framework",
+      "m",
+      "igration",
+      "analy",
+      "zer",
+      "cont",
+      "ribut",
+      "ions",
+      "ap",
+      "ius",
+      "age",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "object",
+      "web",
+      "asm",
+      "An",
+      "notation",
+      "Vis",
+      "itor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "object",
+      "web",
+      "asm",
+      "Field",
+      "Vis",
+      "itor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "object",
+      "web",
+      "asm",
+      "Label",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "object",
+      "web",
+      "asm",
+      "Method",
+      "Vis",
+      "itor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "object",
+      "web",
+      "asm",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "object",
+      "web",
+      "asm",
+      "comm",
+      "ons",
+      "Empty",
+      "Vis",
+      "itor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "spring",
+      "framework",
+      "m",
+      "igration",
+      "analy",
+      "zer",
+      "cont",
+      "ribut",
+      "ions",
+      "byte",
+      "code",
+      "Description",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "spring",
+      "framework",
+      "m",
+      "igration",
+      "analy",
+      "zer",
+      "cont",
+      "ribut",
+      "ions",
+      "byte",
+      "code",
+      "Result",
+      "G",
+      "athering",
+      "Class",
+      "Vis",
+      "itor",
+      "Ċ",
+      "Ċ",
+      "final",
+      "Ġclass",
+      "ĠAp",
+      "i",
+      "Usage",
+      "Detect",
+      "ing",
+      "As",
+      "m",
+      "Vis",
+      "itor",
+      "Ġextends",
+      "ĠEmpty",
+      "Vis",
+      "itor",
+      "Ġimplements",
+      "ĠResult",
+      "G",
+      "athering",
+      "Class",
+      "Vis",
+      "itor",
+      "A",
+      "pi",
+      "Usage",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġfinal",
+      "ĠAp",
+      "i",
+      "Usage",
+      "Det",
+      "ector",
+      "Ġdelegate",
+      "Det",
+      "ector",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġfinal",
+      "ĠSet",
+      "A",
+      "pi",
+      "Usage",
+      "Ġresults",
+      "Ġnew",
+      "ĠHash",
+      "Set",
+      "A",
+      "pi",
+      "Usage",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "AN",
+      "NOT",
+      "ATED",
+      "TYPE",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "AN",
+      "NOT",
+      "ATED",
+      "FIELD",
+      "s",
+      "Ġis",
+      "Ġannot",
+      "ated",
+      "Ġwith",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "AN",
+      "NOT",
+      "ATED",
+      "METHOD",
+      "s",
+      "Ġis",
+      "Ġannot",
+      "ated",
+      "Ġwith",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "AN",
+      "NOT",
+      "ATED",
+      "AR",
+      "G",
+      "UM",
+      "ENT",
+      "Arg",
+      "ument",
+      "s",
+      "Ġof",
+      "Ġmethod",
+      "s",
+      "Ġis",
+      "Ġannot",
+      "ated",
+      "Ġwith",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "EXT",
+      "EN",
+      "DS",
+      "TYPE",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "FIELD",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "IM",
+      "PLE",
+      "MENTS",
+      "INTER",
+      "FACE",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "LOC",
+      "AL",
+      "V",
+      "AR",
+      "IA",
+      "BLE",
+      "s",
+      "s",
+      "Ġin",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "METHOD",
+      "AR",
+      "G",
+      "UM",
+      "ENT",
+      "Arg",
+      "ument",
+      "s",
+      "Ġof",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES",
+      "CRIPTION",
+      "FORM",
+      "AT",
+      "RET",
+      "URN",
+      "AR",
+      "G",
+      "UM",
+      "ENT",
+      "s",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDES"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgspringframeworkmigrationanalyzercontributionsapiusage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0544118318622541
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgobjectwebasmAnnotationVisitor",
+        "type": "identifier",
+        "shap_value": 0.032987345316799775
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgobjectwebasmFieldVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgobjectwebasmLabel",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgobjectwebasmMethodVisitor",
+        "type": "identifier",
+        "shap_value": 0.0652319526639467
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgobjectwebasmType",
+        "type": "identifier",
+        "shap_value": 0.002474976712799522
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgobjectwebasmcommonsEmptyVisitor",
+        "type": "identifier",
+        "shap_value": 0.04031746948718752
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgspringframeworkmigrationanalyzercontributionsbytecodeDescriptionBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgspringframeworkmigrationanalyzercontributionsbytecodeResultGatheringClassVisitor",
+        "type": "identifier",
+        "shap_value": -0.027160825911775665
+      },
+      {
+        "index": 22,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "ApiUsageDetectingAsmVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "EmptyVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ResultGatheringClassVisitorApiUsage",
+        "type": "identifier",
+        "shap_value": 0.0012584506165284346
+      },
+      {
+        "index": 29,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "ApiUsageDetector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "delegateDetector",
+        "type": "identifier",
+        "shap_value": -0.06379903899234428
+      },
+      {
+        "index": 33,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "SetApiUsage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "results",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "HashSetApiUsage",
+        "type": "identifier",
+        "shap_value": -0.08910151195192706
+      },
+      {
+        "index": 39,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "DESCRIPTIONFORMATANNOTATEDTYPEs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "DESCRIPTIONFORMATANNOTATEDFIELDs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "annotated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "withs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.03414896177957453
+      },
+      {
+        "index": 55,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "DESCRIPTIONFORMATANNOTATEDMETHODs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "annotated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "withs",
+        "type": "identifier",
+        "shap_value": 0.002474976712799522
+      },
+      {
+        "index": 60,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "DESCRIPTIONFORMATANNOTATEDARGUMENTArguments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "methods",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "annotated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "withs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "DESCRIPTIONFORMATEXTENDSTYPEs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "DESCRIPTIONFORMATFIELDs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "DESCRIPTIONFORMATIMPLEMENTSINTERFACEs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "DESCRIPTIONFORMATLOCALVARIABLEss",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "ins",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "DESCRIPTIONFORMATMETHODARGUMENTArguments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "ofs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "DESCRIPTIONFORMATRETURNARGUMENTs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "DES",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgspringframeworkmigrationanalyzercontributionsapiusage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0544118318622541
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgobjectwebasmAnnotationVisitor",
+        "identifier",
+        0.032987345316799775
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgobjectwebasmFieldVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgobjectwebasmLabel",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgobjectwebasmMethodVisitor",
+        "identifier",
+        0.0652319526639467
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgobjectwebasmType",
+        "identifier",
+        0.002474976712799522
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgobjectwebasmcommonsEmptyVisitor",
+        "identifier",
+        0.04031746948718752
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgspringframeworkmigrationanalyzercontributionsbytecodeDescriptionBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgspringframeworkmigrationanalyzercontributionsbytecodeResultGatheringClassVisitor",
+        "identifier",
+        -0.027160825911775665
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ApiUsageDetectingAsmVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "EmptyVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "ResultGatheringClassVisitorApiUsage",
+        "identifier",
+        0.0012584506165284346
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ApiUsageDetector",
+        "identifier",
+        0.0
+      ],
+      [
+        "delegateDetector",
+        "identifier",
+        -0.06379903899234428
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "SetApiUsage",
+        "identifier",
+        0.0
+      ],
+      [
+        "results",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashSetApiUsage",
+        "identifier",
+        -0.08910151195192706
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATANNOTATEDTYPEs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATANNOTATEDFIELDs",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "annotated",
+        "identifier",
+        0.0
+      ],
+      [
+        "withs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.03414896177957453
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATANNOTATEDMETHODs",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "annotated",
+        "identifier",
+        0.0
+      ],
+      [
+        "withs",
+        "identifier",
+        0.002474976712799522
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATANNOTATEDARGUMENTArguments",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "methods",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "annotated",
+        "identifier",
+        0.0
+      ],
+      [
+        "withs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATEXTENDSTYPEs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATFIELDs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATIMPLEMENTSINTERFACEs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATLOCALVARIABLEss",
+        "identifier",
+        0.0
+      ],
+      [
+        "ins",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATMETHODARGUMENTArguments",
+        "identifier",
+        0.0
+      ],
+      [
+        "ofs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DESCRIPTIONFORMATRETURNARGUMENTs",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DES",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.03531620534598553,
+    "syntax_shap_sum": 0.08856079364182863,
+    "identifier_count": 41,
+    "syntax_count": 66,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      24,
+      26,
+      28,
+      31,
+      32,
+      35,
+      36,
+      38,
+      43,
+      48,
+      49,
+      50,
+      51,
+      56,
+      57,
+      58,
+      59,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      74,
+      79,
+      84,
+      89,
+      90,
+      95,
+      96,
+      101,
+      106
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      23,
+      25,
+      27,
+      29,
+      30,
+      33,
+      34,
+      37,
+      39,
+      40,
+      41,
+      42,
+      44,
+      45,
+      46,
+      47,
+      52,
+      53,
+      54,
+      55,
+      60,
+      61,
+      62,
+      63,
+      70,
+      71,
+      72,
+      73,
+      75,
+      76,
+      77,
+      78,
+      80,
+      81,
+      82,
+      83,
+      85,
+      86,
+      87,
+      88,
+      91,
+      92,
+      93,
+      94,
+      97,
+      98,
+      99,
+      100,
+      102,
+      103,
+      104,
+      105
+    ],
+    "predicted_pattern": "None",
+    "true_pattern": "Visitor",
+    "correct": false,
+    "confidence": 0.3858489990234375
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": false
+  }
+}

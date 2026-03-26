@@ -1,0 +1,2309 @@
+{
+  "sample_index": 1179,
+  "sample_metadata": {
+    "original_text": "/**\n * Licensed to the Apache Software Foundation (ASF) under one\n * or more contributor license agreements. See the NOTICE file\n * distributed with this work for additional information\n * regarding copyright ownership. The ASF licenses this file\n * to you under the Apache License, Version 2.0 (the\n * \"License\"); you may not use this file except in compliance\n * with the License. You may obtain a copy of the License at\n *\n * http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing,\n * software distributed under the License is distributed on an\n * \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY\n * KIND, either express or implied. See the License for the\n * specific language governing permissions and limitations\n * under the License.\n */\n\npackage org.apache.cxf.tools.corba.processors.idl;\n\nimport javax.wsdl.Binding;\nimport javax.wsdl.BindingFault;\nimport javax.wsdl.BindingInput;\nimport javax.wsdl.BindingOperation;\nimport javax.wsdl.BindingOutput;\nimport javax.wsdl.Definition;\nimport javax.wsdl.Fault;\nimport javax.wsdl.Input;\nimport javax.wsdl.Message;\nimport javax.wsdl.Operation;\nimport javax.wsdl.Output;\nimport javax.wsdl.Part;\nimport javax.wsdl.PortType;\nimport javax.wsdl.WSDLException;\nimport javax.wsdl.extensions.ExtensionRegistry;\nimport javax.xml.namespace.QName;\n\nimport antlr.collections.AST;\n\nimport org.apache.cxf.binding.corba.wsdl.ArgType;\nimport org.apache.cxf.binding.corba.wsdl.CorbaConstants;\nimport org.apache.cxf.binding.corba.wsdl.CorbaTypeImpl;\nimport org.apache.cxf.binding.corba.wsdl.OperationType;\nimport org.apache.cxf.binding.corba.wsdl.RaisesType;\nimport org.apache.cxf.tools.corba.common.ReferenceConstants;\nimport org.apache.ws.commons.schema.XmlSchema;\nimport org.apache.ws.commons.schema.XmlSchemaComplexType;\nimport org.apache.ws.commons.schema.XmlSchemaElement;\nimport org.apache.ws.commons.schema.XmlSchemaSequence;\nimport org.apache.ws.commons.schema.XmlSchemaType;\n\npublic class OperationVisitor extends VisitorBase {\n\n    private static final String REQUEST_SUFFIX = \"Request\";\n    private static final String RESPONSE_SUFFIX = \"Response\";\n\n    private static final String IN_PARAMETER = \"inparameter\";\n    private static final String OUT_PARAMETER = \"outparameter\";\n    //private static final String INOUT_PARAMETER = \"inoutparameter\";\n    private static final String RETURN_PARAMETER = \"return\";\n\n    private ExtensionRegistry extReg;\n    private PortType portType;\n    private Binding binding;\n\n    private Message inputMsg;\n    private Message outputMsg;\n\n\n    private OperationType corbaOperation;\n\n    public OperationVisitor(Scope scope,\n                            Definition defn,\n                            XmlSchema schemaRef,\n                            WSDLASTVisitor wsdlVisitor,\n                            PortType wsdlPortType,\n                            Binding wsdlBinding) {\n        super(scope, defn, schemaRef, wsdlVisitor);\n        extReg = definition.getExtensionRegistry();\n        portType = wsdlPortType;\n        binding = wsdlBinding;\n    }\n\n    public static boolean accept(Scope scope,\n                                 Definition def,\n                                 XmlSchema schema,\n                                 AST node,\n                                 WSDLASTVisitor wsdlVisitor) {\n        boolean result = false;\n        AST node2 = node.getFirstChild();\n        \n        if (null == node2) {\n           // throw whatever appropriate error \n           // or do nothing and return false\n        } else if (node2.getType() == IDLTokenTypes.LITERAL_oneway) {\n            result = true;\n        } else {\n            int type = node2.getType();\n            result =\n                type == IDLTokenTypes.LITERAL_void\n                || PrimitiveTypesVisitor.accept(node2)\n                || StringVisitor.accept(node2)\n                || ScopedNameVisitor.accept(scope, def, schema, node2, wsdlVisitor)\n                //REVISIT, change this to be def & then schema\n                || ObjectReferenceVisitor.accept(scope, schema, def, node2, wsdlVisitor);\n        }\n        return result;\n    }\n\n    public void visit(AST node) {\n        // <op_dcl> ::= [<op_attribute>] <op_type_spec>\n        //              <identifier> <parameter_dcls>\n        //              [<raises_expr>] [<context_expr>]\n        // <op_attribute> ::= \"oneway\"\n        // <op_type_spec> ::= <param_type_spec>\n        //                  | \"void\"\n        // <parameter_dcls> ::= \"(\" <param_dcl> {\",\" <param_dcl>}* \")\"\n        //                    | \"(\" \")\"\n        // <raises_expr> ::= \"raises\" \"(\" <scoped_name> {\",\" <scoped_name>}* \")\"\n        // <context_expr> ::= \"context\" \"(\" <string_literal> {\",\" <string_literal>}* \")\"\n\n        QName operationQName = new QName(schema.getTargetNamespace(), node.toString());\n        boolean isDuplicate = false;\n        if (schema.getElements().containsKey(operationQName)) {\n            isDuplicate = true;\n        }\n\n        Operation operation = generateOperation(operationQName.getLocalPart(), isDuplicate);\n\n        BindingOperation bindingOperation = null;\n        if (isDuplicate) {\n            bindingOperation = generateBindingOperation(binding, operation, operationQName.getLocalPart());\n        } else {\n            bindingOperation = generateBindingOperation(binding, operation, operation.getName());\n        }\n\n        XmlSchemaSequence inputWrappingSequence = new XmlSchemaSequence();\n        XmlSchemaElement inputElement = generateWrapper(new QName(schema.getTargetNamespace(),\n                                                                  operation.getName()),\n                                                        inputWrappingSequence);\n        inputMsg = generateInputMessage(operation, bindingOperation);\n        generateInputPart(inputMsg, inputElement);\n\n        // <op_attribute>\n        node = node.getFirstChild();\n        XmlSchemaSequence outputWrappingSequence = null;\n        XmlSchemaElement outputElement = null;\n        if (node != null && (node.getType() == IDLTokenTypes.LITERAL_oneway)) {\n            // oneway operations map to operations with only input message\n            // no outputMsg nor outputPart need be created\n            node = node.getNextSibling();\n        } else {\n            // normal operations map to request-response operations\n            // with input and output messages\n            outputWrappingSequence = new XmlSchemaSequence();\n            outputElement = generateWrapper(new QName(schema.getTargetNamespace(),\n                                                      operation.getName() + RESPONSE_SUFFIX),\n                                            outputWrappingSequence);\n            outputMsg = generateOutputMessage(operation, bindingOperation);\n            generateOutputPart(outputMsg, outputElement);\n        }\n\n        // <op_type_spec>\n        visitOpTypeSpec(node, outputWrappingSequence);\n\n        // <parameter_dcls>\n        node = TypesUtils.getCorbaTypeNameNode(node);\n        while (ParamDclVisitor.accept(node)) {\n\n            ParamDclVisitor visitor = new ParamDclVisitor(getScope(),\n                                                          definition,\n                                                          schema,\n                                                          wsdlVisitor,\n                                                          inputWrappingSequence,\n                                                          outputWrappingSequence,\n                                                          corbaOperation);\n            visitor.visit(node);\n\n            node = node.getNextSibling();\n        }\n\n        // <raises_expr>\n        if (node != null\n            && node.getType() == IDLTokenTypes.LITERAL_raises) {\n            node = node.getFirstChild();\n\n            while (node != null) {\n                //\n                ScopedNameVisitor visitor = new ScopedNameVisitor(getScope(),\n                                                                  definition,\n                                                                  schema,\n                                                                  wsdlVisitor);\n                visitor.setExceptionMode(true);\n                visitor.visit(node);\n                CorbaTypeImpl corbaType = visitor.getCorbaType();\n                XmlSchemaType schemaType = visitor.getSchemaType();\n                //REVISIT, schema type ends with Type for exceptions, so strip it to get the element name.\n                int pos = schemaType.getQName().getLocalPart().indexOf(\"Type\");\n                QName elementQName = new QName(schemaType.getQName().getNamespaceURI(),\n                                               schemaType.getQName().getLocalPart().substring(0, pos));\n                createFaultMessage(corbaType, operation, bindingOperation, elementQName);\n                node = node.getNextSibling();\n                visitor.setExceptionMode(false);\n            }\n        }\n\n    }\n\n    private Operation generateOperation(String name, boolean isDuplicate) {\n        Operation op = definition.createOperation();\n        if (isDuplicate) {\n            // Replace '.' in the scoping name with '_'.  This results in the final\n            // operation name being more readable (otherwise generated code removes\n            // the '.' and merges all of the scoping names together)\n            String prefix = getScope().toString().replace('.', '_');\n            name = prefix + \"_\" + name;\n        }\n        op.setName(name);\n        op.setUndefined(false);\n        portType.addOperation(op);\n        return op;\n    }\n\n    private BindingOperation generateBindingOperation(Binding wsdlBinding, Operation op,\n                                                      String corbaOpName) {\n        BindingOperation bindingOperation = definition.createBindingOperation();\n        //OperationType operationType = null;\n        try {\n            corbaOperation = (OperationType)extReg.createExtension(BindingOperation.class,\n                                                                   CorbaConstants.NE_CORBA_OPERATION);\n        } catch (WSDLException ex) {\n            throw new RuntimeException(ex);\n        }\n        corbaOperation.setName(corbaOpName);\n        bindingOperation.addExtensibilityElement(corbaOperation);\n        bindingOperation.setOperation(op);\n        bindingOperation.setName(op.getName());\n        binding.addBindingOperation(bindingOperation);\n        return bindingOperation;\n    }\n\n\n    public Message generateInputMessage(Operation operation, BindingOperation bindingOperation) {\n        Message msg = definition.createMessage();\n        QName msgName;\n        if (!mapper.isDefaultMapping()) {\n            //mangle the message name\n            //REVISIT, do we put in the entire scope for mangling\n            msgName = new QName(definition.getTargetNamespace(),\n                                getScope().tail() + \".\" + operation.getName());\n        } else {\n            msgName = new QName(definition.getTargetNamespace(), operation.getName());\n        }\n        msg.setQName(msgName);\n        msg.setUndefined(false);\n\n        String inputName = operation.getName() + REQUEST_SUFFIX;\n        Input input = definition.createInput();\n        input.setName(inputName);\n        input.setMessage(msg);\n\n        BindingInput bindingInput = definition.createBindingInput();\n        bindingInput.setName(inputName);\n\n        bindingOperation.setBindingInput(bindingInput);\n        operation.setInput(input);\n\n        definition.addMessage(msg);\n\n        return msg;\n    }\n\n    public Message generateOutputMessage(Operation operation, BindingOperation bindingOperation) {\n        Message msg = definition.createMessage();\n        QName msgName;\n        if (!mapper.isDefaultMapping()) {\n            //mangle the message name\n            //REVISIT, do we put in the entire scope for mangling\n            msgName = new QName(definition.getTargetNamespace(),\n                                getScope().tail() + \".\" + operation.getName() + RESPONSE_SUFFIX);\n        } else {\n            msgName = new QName(definition.getTargetNamespace(),\n                                operation.getName() + RESPONSE_SUFFIX);\n        }\n        msg.setQName(msgName);\n        msg.setUndefined(false);\n\n        String outputName = operation.getName() + RESPONSE_SUFFIX;\n        Output output = definition.createOutput();\n        output.setName(outputName);\n        output.setMessage(msg);\n\n        BindingOutput bindingOutput = definition.createBindingOutput();\n        bindingOutput.setName(outputName);\n\n        bindingOperation.setBindingOutput(bindingOutput);\n        operation.setOutput(output);\n\n        definition.addMessage(msg);\n\n        return msg;\n    }\n\n    private Part generateInputPart(Message inputMessage, XmlSchemaElement element) {\n        // message - part\n        Part part = definition.createPart();\n        part.setName(IN_PARAMETER);\n        part.setElementName(element.getQName());\n        inputMessage.addPart(part);\n        return part;\n    }\n\n    private Part generateOutputPart(Message outputMessage, XmlSchemaElement element) {\n        // message - part\n        Part part = definition.createPart();\n        part.setName(OUT_PARAMETER);\n        part.setElementName(element.getQName());\n        outputMessage.addPart(part);\n        return part;\n    }\n\n    /*-\n     * Build the Wrapped Document Style wrapping elements\n     * i.e. <xs:element name=\"...\">\n     *       <xs:complexType>\n     *        <xs:sequence>\n     *         ...\n     *        </xs:sequence>\n     *       </xs:complexType>\n     *      </xs:element>\n     */\n    private XmlSchemaElement generateWrapper(QName el, XmlSchemaSequence wrappingSequence) {\n        XmlSchemaComplexType schemaComplexType = new XmlSchemaComplexType(schema, false);\n        schemaComplexType.setParticle(wrappingSequence);\n\n        XmlSchemaElement wrappingSchemaElement = new XmlSchemaElement(schema, true);\n        wrappingSchemaElement.setName(el.getLocalPart());\n        wrappingSchemaElement.setSchemaType(schemaComplexType);\n\n        return wrappingSchemaElement;\n    }\n\n    private XmlSchemaElement addElement(XmlSchemaSequence schemaSequence,\n                                        XmlSchemaType schemaType,\n                                        Scope fqName,\n                                        String name) {\n        XmlSchemaElement element = new XmlSchemaElement(schema, false);\n        element.setName(name);\n        if (schemaType != null) {\n            element.setSchemaTypeName(schemaType.getQName());\n            if (schemaType.getQName().equals(ReferenceConstants.WSADDRESSING_TYPE)) {\n                element.setNillable(true);\n            }\n        } else {\n            wsdlVisitor.getDeferredActions().\n                add(fqName, new OperationDeferredAction(element));\n        }\n        schemaSequence.getItems().add(element);\n\n        return element;\n    }\n\n    private void visitOpTypeSpec(AST node, XmlSchemaSequence outputWrappingSequence) {\n        if (node.getType() == IDLTokenTypes.LITERAL_void) {\n            // nothing to do here, move along\n            return;\n        } else {\n            ParamTypeSpecVisitor visitor = new ParamTypeSpecVisitor(getScope(),\n                                                                    definition,\n                                                                    schema,\n                                                                    wsdlVisitor);\n\n            visitor.visit(node);\n\n            XmlSchemaType schemaType = visitor.getSchemaType();\n            CorbaTypeImpl corbaType = visitor.getCorbaType();\n            Scope fqName = visitor.getFullyQualifiedName();\n\n            addElement(outputWrappingSequence, schemaType, fqName, RETURN_PARAMETER);\n            addCorbaReturn(corbaType, fqName, RETURN_PARAMETER);\n        }\n    }\n\n    private void addCorbaReturn(CorbaTypeImpl corbaType, Scope fqName, String partName) {\n        ArgType param = new ArgType();\n        param.setName(partName);\n        if (corbaType != null) {\n            param.setIdltype(corbaType.getQName());\n        } else {\n            wsdlVisitor.getDeferredActions().\n                add(fqName, new OperationDeferredAction(param));\n        }\n        corbaOperation.setReturn(param);\n    }\n\n    private void createFaultMessage(CorbaTypeImpl corbaType,\n                                    Operation operation,\n                                    BindingOperation bindingOperation,\n                                    QName elementQName) {\n        String exceptionName = corbaType.getQName().getLocalPart();\n\n        Definition faultDef = manager.getWSDLDefinition(elementQName.getNamespaceURI());\n        if (faultDef == null) {\n            faultDef = definition;\n        }\n        Message faultMsg = faultDef.getMessage(new QName(faultDef.getTargetNamespace(), exceptionName));\n        if (faultMsg == null) {\n            throw new RuntimeException(\"Fault message for exception \" + exceptionName + \" not found\");\n        }\n\n        // porttype - operation - fault\n        Fault fault = definition.createFault();\n        fault.setMessage(faultMsg);\n        fault.setName(faultMsg.getQName().getLocalPart());\n        operation.addFault(fault);\n\n        // binding - operation - corba:operation - corba:raises\n        RaisesType raisesType = new RaisesType();\n        raisesType.setException(new QName(typeMap.getTargetNamespace(),\n                                          exceptionName));\n        corbaOperation.getRaises().add(raisesType);\n\n        // binding - operation - fault\n        BindingFault bindingFault = definition.createBindingFault();\n        bindingFault.setName(faultMsg.getQName().getLocalPart());\n        bindingOperation.addBindingFault(bindingFault);\n\n        //add the fault element namespace to the definition\n        String nsURI = elementQName.getNamespaceURI();\n        manager.addWSDLDefinitionNamespace(definition, mapper.mapNSToPrefix(nsURI), nsURI);\n    }\n}\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T07:54:34.958390"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.5529714822769165,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.015668479725718498,
+      "Adapter": 0.0007027497631497681,
+      "Builder": 0.06676196306943893,
+      "Decorator": 0.0018394599901512265,
+      "Facade": 0.5529714822769165,
+      "FactoryMethod": 0.06038346886634827,
+      "Memento": 0.004589298274368048,
+      "None": 0.005402056500315666,
+      "Observer": 0.08853503316640854,
+      "Prototype": 0.0022193253971636295,
+      "Proxy": 0.0871078297495842,
+      "Singleton": 0.10392709076404572,
+      "Visitor": 0.009891767986118793
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ċ",
+      "Ġor",
+      "Ġmore",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ċ",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ċ",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ċ",
+      "Ġto",
+      "Ġyou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "Ċ",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ċ",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ċ",
+      "Ġsoftware",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "Ċ",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "Ċ",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ċ",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ġlimitations",
+      "Ċ",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "cor",
+      "ba",
+      "process",
+      "ors",
+      "id",
+      "l",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Message",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Part",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Port",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "W",
+      "SD",
+      "LE",
+      "x",
+      "ception",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "ext",
+      "ensions",
+      "Ext",
+      "ension",
+      "Reg",
+      "istry",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "xml",
+      "names",
+      "pace",
+      "Q",
+      "Name",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġant",
+      "lr",
+      "col",
+      "lections",
+      "AST",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Arg",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Cor",
+      "ba",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Cor",
+      "ba",
+      "Type",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Operation",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.062125842738874205
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": -0.33889076425471126
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": -0.007032850764177962
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": -0.01985885997638202
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.033757768773324315
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.06212584273887428
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.14741349243000762
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.09694437437452971
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "AS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.027019828825408397
+      },
+      {
+        "index": 110,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "orgapachecxftoolscorbaprocessorsidl",
+        "type": "identifier",
+        "shap_value": -0.028342940933683163
+      },
+      {
+        "index": 112,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "javaxwsdlBinding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "javaxwsdlBindingFault",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "javaxwsdlBindingInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "javaxwsdlBindingOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "javaxwsdlBindingOutput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "javaxwsdlDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "javaxwsdlFault",
+        "type": "identifier",
+        "shap_value": -0.007032850764177934
+      },
+      {
+        "index": 126,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "javaxwsdlInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "javaxwsdlMessage",
+        "type": "identifier",
+        "shap_value": 0.314461865964465
+      },
+      {
+        "index": 130,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "javaxwsdlOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "javaxwsdlOutput",
+        "type": "identifier",
+        "shap_value": -0.17859275390770868
+      },
+      {
+        "index": 134,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "javaxwsdlPart",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "javaxwsdlPortType",
+        "type": "identifier",
+        "shap_value": -0.028342940933683163
+      },
+      {
+        "index": 138,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "javaxwsdlWSDLException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "javaxwsdlextensionsExtensionRegistry",
+        "type": "identifier",
+        "shap_value": 0.008437345399619151
+      },
+      {
+        "index": 142,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "javaxxmlnamespaceQName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "antlrcollectionsAST",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "orgapachecxfbindingcorbawsdlArgType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "orgapachecxfbindingcorbawsdlCorbaConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "orgapachecxfbindingcorbawsdlCorbaTypeImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "orgapachecxfbindingcorbawsdlOperationType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "org",
+        "type": "identifier",
+        "shap_value": 2.513303186653609e-05
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.062125842738874205
+      ],
+      [
+        "See",
+        "identifier",
+        -0.33889076425471126
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        -0.007032850764177962
+      ],
+      [
+        "for",
+        "syntax",
+        -0.01985885997638202
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.033757768773324315
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.06212584273887428
+      ],
+      [
+        "you",
+        "identifier",
+        0.14741349243000762
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.09694437437452971
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.0
+      ],
+      [
+        "AS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.027019828825408397
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolscorbaprocessorsidl",
+        "identifier",
+        -0.028342940933683163
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBinding",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingFault",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOutput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlFault",
+        "identifier",
+        -0.007032850764177934
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlMessage",
+        "identifier",
+        0.314461865964465
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOutput",
+        "identifier",
+        -0.17859275390770868
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPart",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPortType",
+        "identifier",
+        -0.028342940933683163
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlWSDLException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlextensionsExtensionRegistry",
+        "identifier",
+        0.008437345399619151
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxxmlnamespaceQName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "antlrcollectionsAST",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlArgType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlCorbaConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlCorbaTypeImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlOperationType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "org",
+        "identifier",
+        2.513303186653609e-05
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.16407639271882707,
+    "syntax_shap_sum": -0.01985885997638202,
+    "identifier_count": 131,
+    "syntax_count": 25,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      111,
+      113,
+      115,
+      117,
+      119,
+      121,
+      123,
+      125,
+      127,
+      129,
+      131,
+      133,
+      135,
+      137,
+      139,
+      141,
+      143,
+      145,
+      147,
+      149,
+      151,
+      153,
+      155
+    ],
+    "syntax_indices": [
+      21,
+      99,
+      110,
+      112,
+      114,
+      116,
+      118,
+      120,
+      122,
+      124,
+      126,
+      128,
+      130,
+      132,
+      134,
+      136,
+      138,
+      140,
+      142,
+      144,
+      146,
+      148,
+      150,
+      152,
+      154
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Visitor",
+    "correct": false,
+    "confidence": 0.5529714822769165
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": false
+  }
+}

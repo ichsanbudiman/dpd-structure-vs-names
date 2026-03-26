@@ -1,0 +1,1835 @@
+{
+  "sample_index": 259,
+  "sample_metadata": {
+    "original_text": "package org.jbehave.core.reporters;\n\nimport java.io.File;\nimport java.net.URL;\nimport java.util.ArrayList;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Locale;\nimport java.util.Map;\nimport java.util.Properties;\n\nimport org.jbehave.core.configuration.Keywords;\nimport org.jbehave.core.i18n.LocalizedKeywords;\nimport org.jbehave.core.io.CodeLocations;\nimport org.jbehave.core.io.StoryLocation;\nimport org.jbehave.core.reporters.FilePrintStreamFactory.FileConfiguration;\nimport org.jbehave.core.reporters.FilePrintStreamFactory.FilePathResolver;\n\nimport static java.util.Arrays.asList;\n\n/**\n * <p>\n * A <a href=\"http://en.wikipedia.org/wiki/Builder_pattern\">Builder</a> for\n * {@link StoryReporter}s. It builds a {@link DelegatingStoryReporter} with\n * delegates for a number of formats - mostly file-based ones except\n * {@Format.CONSOLE}. It requires a\n * {@link FilePrintStreamFactory} and provides default delegate instances for\n * each format.\n * </p>\n * <p>\n * To build a reporter for a single story path with default and given formats:\n * \n * <pre>\n * Class&lt;MyStory&gt; storyClass = MyStory.class;\n * StoryPathResolver resolver = new UnderscoredCamelCaseResolver();\n * String storyPath = resolver.resolve(storyClass);\n * StoryReporter reporter = new StoryReporterBuilder().withCodeLocation(CodeLocations.codeLocationFromClass(storyClass))\n *         .withDefaultFormats().withFormats(TXT, HTML, XML).build(storyPath);\n * </pre>\n * \n * </p>\n * <p>\n * The builder is configured to build with the {@link Format#STATS} as default\n * format. To change the default formats the user can override the method:\n * \n * <pre>\n * new StoryReporterBuilder() {\n *     protected StoryReporterBuilder withDefaultFormats() {\n *         return withFormats(STATS);\n *     }\n * }\n * </pre>\n * \n * </p>\n * <p>\n * The builder configures the file-based reporters to output to the default file\n * directory {@link FileConfiguration#DIRECTORY} as relative to the code\n * location. In some case, e.g. with Ant class loader, the code source location\n * from class may not be properly set. In this case, we may specify it from a\n * file:\n * \n * <pre>\n * new StoryReporterBuilder().withCodeLocation(CodeLocations.codeLocationFromFile(new File(&quot;target/classes&quot;)))\n *         .withDefaultFormats().withFormats(TXT, HTML, XML).build(storyPath);\n * </pre>\n * \n * </p>\n * <p>\n * By default, the reporters will output minimal failure information, the single\n * line describing the failure cause and the outcomes if failures occur. To\n * configure the failure trace to be reported as well:\n * \n * <pre>\n * new StoryReporterBuilder().withFailureTrace(true)\n * </pre>\n * \n * </p>\n * <p>\n * If failure trace is reported, it is with the full stack trace. In some cases,\n * it's useful to have it compressed, eliminating unnecessary lines that are not\n * very informative:\n * \n * <pre>\n * new StoryReporterBuilder().withFailureTraceCompression(true)\n * </pre>\n * \n * </p>\n * \n * <p>\n * To specify the use of keywords for a given locale:\n * \n * <pre>\n * new StoryReporterBuilder().withKeywords(new LocalisedKeywords(Locale.IT)\n * </pre>\n * \n * </p>\n * \n * <p>\n * The builder provides default instances for all reporters, using the default\n * output patterns. To change the reporter for a specific instance, e.g. to\n * report format <b>TXT</b> to <b>.text</b> files and to inject other\n * non-default parameters, such as the custom output patterns:\n * \n * <pre>\n * new StoryReporterBuilder(){\n *   public StoryReporter reporterFor(String storyPath, Format format){\n *       FilePrintStreamFactory factory = new FilePrintStreamFactory(new StoryLocation(storyPath, codeLocation));\n *       switch (format) {\n *           case TXT:\n *               factory.useConfiguration(new FileConfiguration(\"text\"));\n *               Properties customPatterns = new Properties();\n *               customPatterns.setProperty(\"successful\", \"{0}(YEAH!!!)\\n\");\n *               return new TxtOutput(factory.createPrintStream(), customPatterns, keywords);\n *            default:\n *               return super.reporterFor(format);\n *   }\n * }\n * </pre>\n * \n * </p>\n */\npublic class StoryReporterBuilder {\n\n    public enum Format {\n        CONSOLE(org.jbehave.core.reporters.Format.CONSOLE),\n        IDE_CONSOLE(org.jbehave.core.reporters.Format.IDE_CONSOLE),\n        TXT(org.jbehave.core.reporters.Format.TXT),\n        HTML(org.jbehave.core.reporters.Format.HTML),\n        XML(org.jbehave.core.reporters.Format.XML),\n        STATS(org.jbehave.core.reporters.Format.STATS);\n\n        private org.jbehave.core.reporters.Format realFormat;\n\n        Format(org.jbehave.core.reporters.Format realFormat) {\n            this.realFormat = realFormat;\n        }\n\n    }\n\n    private List<org.jbehave.core.reporters.Format> formats = new ArrayList<org.jbehave.core.reporters.Format>();\n    private String relativeDirectory = new FileConfiguration().getRelativeDirectory();\n    private FilePathResolver pathResolver = new FileConfiguration().getPathResolver();\n    private URL codeLocation = CodeLocations.codeLocationFromPath(\"target/classes\");\n    private Properties viewResources = new FreemarkerViewGenerator().defaultViewProperties();\n    private boolean reportFailureTrace = false;\n    private boolean compressFailureTrace = false;\n    private Keywords keywords = new LocalizedKeywords();\n    private CrossReference crossReference;\n    private boolean multiThreading;\n\n    public File outputDirectory() {\n        return filePrintStreamFactory(\"\").outputDirectory();\n    }\n\n    public String relativeDirectory() {\n        return relativeDirectory;\n    }\n\n    public FilePathResolver pathResolver() {\n        return pathResolver;\n    }\n\n    public URL codeLocation() {\n        return codeLocation;\n    }\n\n    public List<org.jbehave.core.reporters.Format> formats() {\n        return formats;\n    }\n\n    public List<String> formatNames(boolean toLowerCase) {\n        Locale locale = Locale.getDefault();\n        if (keywords instanceof LocalizedKeywords) {\n            locale = ((LocalizedKeywords) keywords).getLocale();\n        }\n        List<String> names = new ArrayList<String>();\n        for (org.jbehave.core.reporters.Format format : formats) {\n            String name = format.name();\n            if (toLowerCase) {\n                name = name.toLowerCase(locale);\n            }\n            names.add(name);\n        }\n        return names;\n    }\n\n    public Keywords keywords() {\n        return keywords;\n    }\n\n    public boolean multiThreading(){\n        return multiThreading;\n    }\n    \n    public boolean reportFailureTrace() {\n        return reportFailureTrace;\n    }\n\n    public boolean compressFailureTrace() {\n        return compressFailureTrace;\n    }\n\n    public Properties viewResources() {\n        return viewResources;\n    }\n\n    public StoryReporterBuilder withRelativeDirectory(String relativeDirectory) {\n        this.relativeDirectory = relativeDirectory;\n        return this;\n    }\n\n    public StoryReporterBuilder withPathResolver(FilePathResolver pathResolver) {\n        this.pathResolver = pathResolver;\n        return this;\n    }\n\n    public StoryReporterBuilder withCodeLocation(URL codeLocation) {\n        this.codeLocation = codeLocation;\n        return this;\n    }\n\n    public CrossReference crossReference() {\n        return crossReference;\n    }\n\n    public boolean hasCrossReference() {\n        return crossReference != null;\n    }\n\n    public StoryReporterBuilder withCrossReference(CrossReference crossReference) {\n        this.crossReference = crossReference;\n        return this;\n    }\n\n    public StoryReporterBuilder withDefaultFormats() {\n        return withFormats(Format.STATS);\n    }\n\n    /**\n     * @deprecated Use {@link withFormats(org.jbehave.core.reporters.Format... formats)}\n     */\n    @Deprecated\n    public StoryReporterBuilder withFormats(Format... formats) {\n        List<org.jbehave.core.reporters.Format> formatz = new ArrayList<org.jbehave.core.reporters.Format>();\n        for (Format format : formats) {\n            formatz.add(format.realFormat);\n        }\n        this.formats.addAll(formatz);\n        return this;\n    }\n\n    public StoryReporterBuilder withFormats(org.jbehave.core.reporters.Format... formats) {\n        this.formats.addAll(asList(formats));\n        return this;\n    }\n\n    public StoryReporterBuilder withReporters(StoryReporter... reporters) {\n        for (StoryReporter reporter : reporters) {\n            this.formats.add(new ProvidedFormat(reporter));\n        }\n        return this;\n    }\n\n    public StoryReporterBuilder withFailureTrace(boolean reportFailureTrace) {\n        this.reportFailureTrace = reportFailureTrace;\n        return this;\n    }\n\n    public StoryReporterBuilder withFailureTraceCompression(boolean compressFailureTrace) {\n        this.compressFailureTrace = compressFailureTrace;\n        return this;\n    }\n\n    public StoryReporterBuilder withKeywords(Keywords keywords) {\n        this.keywords = keywords;\n        return this;\n    }\n\n    public StoryReporterBuilder withMultiThreading(boolean multiThreading) {\n        this.multiThreading = multiThreading;\n        return this;\n    }\n\n    public StoryReporterBuilder withViewResources(Properties resources) {\n        this.viewResources = resources;\n        return this;\n    }\n\n    public StoryReporter build(String storyPath) {\n        Map<org.jbehave.core.reporters.Format, StoryReporter> delegates = new HashMap<org.jbehave.core.reporters.Format, StoryReporter>();\n        for (org.jbehave.core.reporters.Format format : formats) {\n            delegates.put(format, reporterFor(storyPath, format));\n        }\n\n        DelegatingStoryReporter delegate = new DelegatingStoryReporter(delegates.values());\n        StoryReporter crossReferencing = (crossReference == null ? new NullStoryReporter() : reporterFor(storyPath,\n                crossReference));\n        return new ConcurrentStoryReporter(crossReferencing, delegate, multiThreading);\n    }\n\n    public Map<String, StoryReporter> build(List<String> storyPaths) {\n        Map<String, StoryReporter> reporters = new HashMap<String, StoryReporter>();\n        for (String storyPath : storyPaths) {\n            reporters.put(storyPath, build(storyPath));\n        }\n        reporters.put(\"*\", build(\"*\"));\n        return reporters;\n    }\n\n    public StoryReporter reporterFor(String storyPath, Format format) {\n        return reporterFor(storyPath, format.realFormat);\n    }\n\n    public StoryReporter reporterFor(String storyPath, org.jbehave.core.reporters.Format format) {\n        FilePrintStreamFactory factory = filePrintStreamFactory(storyPath);\n        return format.createStoryReporter(factory, this);\n    }\n\n    protected FilePrintStreamFactory filePrintStreamFactory(String storyPath) {\n        return new FilePrintStreamFactory(new StoryLocation(codeLocation, storyPath), fileConfiguration(\"\"));\n    }\n\n    public FileConfiguration fileConfiguration(String extension) {\n        return new FileConfiguration(relativeDirectory, extension, pathResolver);\n    }\n\n    /**\n     * A Format that wraps a StoryReporter instance provided.\n     */\n    public static class ProvidedFormat extends org.jbehave.core.reporters.Format {\n\n        private final StoryReporter reporter;\n\n        public ProvidedFormat(StoryReporter reporter) {\n            super(reporter.getClass().getSimpleName());\n            this.reporter = reporter;\n        }\n\n        @Override\n        public StoryReporter createStoryReporter(FilePrintStreamFactory factory,\n                StoryReporterBuilder storyReporterBuilder) {\n            return reporter;\n        }\n        \n    }\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-03T10:37:41.982079"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9895864725112915,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.001967810792848468,
+      "Adapter": 0.0004165867285337299,
+      "Builder": 0.9895864725112915,
+      "Decorator": 0.0015969302039593458,
+      "Facade": 0.0007952850428409874,
+      "FactoryMethod": 0.0006311562028713524,
+      "Memento": 0.0007058990886434913,
+      "None": 0.0012172103160992265,
+      "Observer": 0.00048160337610170245,
+      "Prototype": 0.0008944948785938323,
+      "Proxy": 0.0005275487201288342,
+      "Singleton": 0.00017126198508776724,
+      "Visitor": 0.0010076656471937895
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URL",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Loc",
+      "ale",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Pro",
+      "perties",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "config",
+      "uration",
+      "Key",
+      "words",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "i",
+      "18",
+      "n",
+      "Local",
+      "ized",
+      "Key",
+      "words",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "io",
+      "Code",
+      "L",
+      "ocations",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "io",
+      "Story",
+      "Location",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "File",
+      "Print",
+      "Stream",
+      "Factory",
+      "File",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "File",
+      "Print",
+      "Stream",
+      "Factory",
+      "File",
+      "Path",
+      "Res",
+      "olver",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġstatic",
+      "Ġjava",
+      "util",
+      "Ar",
+      "rays",
+      "as",
+      "List",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "p",
+      "Ċ",
+      "ĠA",
+      "a",
+      "Ġhref",
+      "http",
+      "en",
+      "wikipedia",
+      "org",
+      "wiki",
+      "Builder",
+      "pattern",
+      "Builder",
+      "a",
+      "Ġfor",
+      "Ċ",
+      "link",
+      "ĠStory",
+      "Rep",
+      "orter",
+      "s",
+      "ĠIt",
+      "Ġbuilds",
+      "Ġa",
+      "link",
+      "ĠDe",
+      "leg",
+      "ating",
+      "Story",
+      "Rep",
+      "orter",
+      "Ġwith",
+      "Ċ",
+      "Ġdelegates",
+      "Ġfor",
+      "Ġa",
+      "Ġnumber",
+      "Ġof",
+      "Ġformats",
+      "Ġmostly",
+      "Ġfile",
+      "based",
+      "Ġones",
+      "Ġexcept",
+      "Ċ",
+      "Format",
+      "CON",
+      "SO",
+      "LE",
+      "ĠIt",
+      "Ġrequires",
+      "Ġa",
+      "Ċ",
+      "link",
+      "ĠFile",
+      "Print",
+      "Stream",
+      "Factory",
+      "Ġand",
+      "Ġprovides",
+      "Ġdefault",
+      "Ġdelegate",
+      "Ġinstances",
+      "Ġfor",
+      "Ċ",
+      "Ġeach",
+      "Ġformat",
+      "Ċ",
+      "p",
+      "Ċ",
+      "p",
+      "Ċ",
+      "ĠTo",
+      "Ġbuild",
+      "Ġa",
+      "Ġreporter",
+      "Ġfor",
+      "Ġa",
+      "Ġsingle",
+      "Ġstory",
+      "Ġpath",
+      "Ġwith",
+      "Ġdefault",
+      "Ġand",
+      "Ġgiven",
+      "Ġformats",
+      "Ċ",
+      "Ċ",
+      "pre",
+      "Ċ",
+      "ĠClass",
+      "lt",
+      "My",
+      "Story",
+      "gt",
+      "Ġstory",
+      "Class",
+      "ĠMy",
+      "Story",
+      "class",
+      "Ċ",
+      "ĠStory",
+      "Path",
+      "Res",
+      "olver",
+      "Ġres",
+      "olver",
+      "Ġnew",
+      "ĠUnd",
+      "ers",
+      "c",
+      "ored",
+      "C",
+      "amel",
+      "Case",
+      "Res",
+      "olver",
+      "Ċ",
+      "ĠString",
+      "Ġstory",
+      "Path",
+      "Ġres",
+      "olver",
+      "res",
+      "olve",
+      "story",
+      "Class",
+      "Ċ",
+      "ĠStory",
+      "Rep",
+      "orter",
+      "Ġreporter",
+      "Ġnew",
+      "ĠStory",
+      "Rep",
+      "orter",
+      "Builder",
+      "with",
+      "Code",
+      "Location",
+      "Code",
+      "L",
+      "ocations",
+      "code",
+      "Location",
+      "From",
+      "Class",
+      "story",
+      "Class",
+      "Ċ",
+      "with",
+      "Default",
+      "Form",
+      "ats",
+      "with",
+      "Form",
+      "ats",
+      "T",
+      "XT",
+      "ĠHTML",
+      "ĠXML",
+      "build",
+      "story",
+      "Path",
+      "Ċ",
+      "pre",
+      "Ċ",
+      "Ċ",
+      "p",
+      "Ċ",
+      "p",
+      "Ċ",
+      "ĠThe",
+      "Ġbuilder",
+      "Ġis",
+      "Ġconfigured",
+      "Ġto",
+      "Ġbuild",
+      "Ġwith",
+      "Ġthe",
+      "link",
+      "ĠFormat",
+      "ST",
+      "ATS",
+      "Ġas",
+      "Ġdefault",
+      "Ċ",
+      "Ġformat",
+      "ĠTo",
+      "Ġchange",
+      "Ġthe"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgjbehavecorereporters",
+        "type": "identifier",
+        "shap_value": 0.846763285449589
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javanetURL",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilLocale",
+        "type": "syntax",
+        "shap_value": -2.833661837378568
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.1334612011176775
+      },
+      {
+        "index": 15,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgjbehavecoreconfigurationKeywords",
+        "type": "identifier",
+        "shap_value": 0.8467632854495849
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgjbehavecorei18nLocalizedKeywords",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgjbehavecoreioCodeLocations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgjbehavecoreioStoryLocation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgjbehavecorereportersFilePrintStreamFactoryFileConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgjbehavecorereportersFilePrintStreamFactoryFilePathResolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "javautilArraysasList",
+        "type": "syntax",
+        "shap_value": -0.007203225295569766
+      },
+      {
+        "index": 33,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "Aa",
+        "type": "identifier",
+        "shap_value": 0.051617530381421806
+      },
+      {
+        "index": 35,
+        "token": "hrefhttpenwikipediaorgwikiBuilderpatternBuildera",
+        "type": "identifier",
+        "shap_value": 0.7312371919396622
+      },
+      {
+        "index": 36,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "link",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "StoryReporters",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "It",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "builds",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "alink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "DelegatingStoryReporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "delegates",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "number",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "formats",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "mostly",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "filebased",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "ones",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "FormatCONSOLE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "It",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "requires",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "link",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "FilePrintStreamFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "provides",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "default",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "delegate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "instances",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "each",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "format",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "To",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "build",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "reporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "single",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "story",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "path",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "default",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "given",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "formats",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "pre",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "ClassltMyStorygt",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "storyClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "MyStoryclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "StoryPathResolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "resolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "UnderscoredCamelCaseResolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "storyPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "resolverresolvestoryClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "StoryReporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "reporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "StoryReporterBuilderwithCodeLocationCodeLocationscodeLocationFromClassstoryClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "withDefaultFormatswithFormatsTXT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "HTML",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "XMLbuildstoryPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "pre",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "builder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "configured",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "build",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "thelink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "FormatSTATS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "default",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "format",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "To",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "change",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereporters",
+        "identifier",
+        0.846763285449589
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURL",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilLocale",
+        "syntax",
+        -2.833661837378568
+      ],
+      [
+        "import",
+        "syntax",
+        1.1334612011176775
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreconfigurationKeywords",
+        "identifier",
+        0.8467632854495849
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorei18nLocalizedKeywords",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreioCodeLocations",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreioStoryLocation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersFilePrintStreamFactoryFileConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersFilePrintStreamFactoryFilePathResolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArraysasList",
+        "syntax",
+        -0.007203225295569766
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "Aa",
+        "identifier",
+        0.051617530381421806
+      ],
+      [
+        "hrefhttpenwikipediaorgwikiBuilderpatternBuildera",
+        "identifier",
+        0.7312371919396622
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "link",
+        "identifier",
+        0.0
+      ],
+      [
+        "StoryReporters",
+        "identifier",
+        0.0
+      ],
+      [
+        "It",
+        "identifier",
+        0.0
+      ],
+      [
+        "builds",
+        "identifier",
+        0.0
+      ],
+      [
+        "alink",
+        "identifier",
+        0.0
+      ],
+      [
+        "DelegatingStoryReporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "delegates",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "number",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "formats",
+        "identifier",
+        0.0
+      ],
+      [
+        "mostly",
+        "identifier",
+        0.0
+      ],
+      [
+        "filebased",
+        "identifier",
+        0.0
+      ],
+      [
+        "ones",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "FormatCONSOLE",
+        "identifier",
+        0.0
+      ],
+      [
+        "It",
+        "identifier",
+        0.0
+      ],
+      [
+        "requires",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "link",
+        "identifier",
+        0.0
+      ],
+      [
+        "FilePrintStreamFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "provides",
+        "identifier",
+        0.0
+      ],
+      [
+        "default",
+        "identifier",
+        0.0
+      ],
+      [
+        "delegate",
+        "identifier",
+        0.0
+      ],
+      [
+        "instances",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "each",
+        "identifier",
+        0.0
+      ],
+      [
+        "format",
+        "identifier",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "To",
+        "identifier",
+        0.0
+      ],
+      [
+        "build",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "reporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "single",
+        "identifier",
+        0.0
+      ],
+      [
+        "story",
+        "identifier",
+        0.0
+      ],
+      [
+        "path",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "default",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "given",
+        "identifier",
+        0.0
+      ],
+      [
+        "formats",
+        "identifier",
+        0.0
+      ],
+      [
+        "pre",
+        "identifier",
+        0.0
+      ],
+      [
+        "ClassltMyStorygt",
+        "identifier",
+        0.0
+      ],
+      [
+        "storyClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "MyStoryclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "StoryPathResolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "resolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "UnderscoredCamelCaseResolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "storyPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "resolverresolvestoryClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "StoryReporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "reporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "StoryReporterBuilderwithCodeLocationCodeLocationscodeLocationFromClassstoryClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "withDefaultFormatswithFormatsTXT",
+        "identifier",
+        0.0
+      ],
+      [
+        "HTML",
+        "identifier",
+        0.0
+      ],
+      [
+        "XMLbuildstoryPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "pre",
+        "identifier",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "builder",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "configured",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "build",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "thelink",
+        "identifier",
+        0.0
+      ],
+      [
+        "FormatSTATS",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "default",
+        "identifier",
+        0.0
+      ],
+      [
+        "format",
+        "identifier",
+        0.0
+      ],
+      [
+        "To",
+        "identifier",
+        0.0
+      ],
+      [
+        "change",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.476381293220258,
+    "syntax_shap_sum": -1.7074038615564604,
+    "identifier_count": 87,
+    "syntax_count": 33,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      33,
+      34,
+      35,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      91,
+      93,
+      94,
+      95,
+      96,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      31,
+      32,
+      36,
+      45,
+      65,
+      74,
+      90,
+      92,
+      97
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9895864725112915
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

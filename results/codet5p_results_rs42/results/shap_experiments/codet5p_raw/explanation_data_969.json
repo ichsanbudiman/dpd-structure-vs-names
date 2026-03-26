@@ -1,0 +1,2934 @@
+{
+  "sample_index": 969,
+  "sample_metadata": {
+    "original_text": "/*\n Copyright (c) 2010, 2011, Oracle and/or its affiliates. All rights reserved.\n \n\n  The MySQL Connector/J is licensed under the terms of the GPLv2\n  <http://www.gnu.org/licenses/old-licenses/gpl-2.0.html>, like most MySQL Connectors.\n  There are special exceptions to the terms and conditions of the GPLv2 as it is applied to\n  this software, see the FLOSS License Exception\n  <http://www.mysql.com/about/legal/licensing/foss-exception.html>.\n\n  This program is free software; you can redistribute it and/or modify it under the terms\n  of the GNU General Public License as published by the Free Software Foundation; version 2\n  of the License.\n\n  This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;\n  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n  See the GNU General Public License for more details.\n\n  You should have received a copy of the GNU General Public License along with this\n  program; if not, write to the Free Software Foundation, Inc., 51 Franklin St, Fifth\n  Floor, Boston, MA 02110-1301  USA\n \n */\n\npackage com.mysql.jdbc;\n\nimport java.lang.reflect.InvocationTargetException;\nimport java.lang.reflect.Method;\nimport java.sql.SQLException;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\n\npublic class FailoverConnectionProxy extends LoadBalancingConnectionProxy {\n\tclass FailoverInvocationHandler extends\n\t\t\tConnectionErrorFiringInvocationHandler {\n\n\t\tpublic FailoverInvocationHandler(Object toInvokeOn) {\n\t\t\tsuper(toInvokeOn);\n\t\t}\n\n\t\tpublic Object invoke(Object proxy, Method method, Object[] args)\n\t\t\t\tthrows Throwable {\n\t\t\tString methodName = method.getName();\n\n\t\t\tif (failedOver && methodName.indexOf(\"execute\") != -1) {\n\t\t\t\tqueriesIssuedFailedOver++;\n\t\t\t}\n\n\t\t\treturn super.invoke(proxy, method, args);\n\t\t}\n\n\t}\n\n\tboolean failedOver;\n\tboolean hasTriedMaster;\n\tprivate long masterFailTimeMillis;\n\tboolean preferSlaveDuringFailover;\n\tprivate String primaryHostPortSpec;\n\tprivate long queriesBeforeRetryMaster;\n\tlong queriesIssuedFailedOver;\n\tprivate int secondsBeforeRetryMaster;\n\t\n\tFailoverConnectionProxy(List<String> hosts, Properties props) throws SQLException {\n\t\tsuper(hosts, props);\n\t\tConnectionPropertiesImpl connectionProps = new ConnectionPropertiesImpl();\n\t\tconnectionProps.initializeProperties(props);\n\t\t\n\t\tthis.queriesBeforeRetryMaster = connectionProps.getQueriesBeforeRetryMaster();\n\t\tthis.secondsBeforeRetryMaster = connectionProps.getSecondsBeforeRetryMaster();\n\t\tthis.preferSlaveDuringFailover = false;\n\t}\n\t\n\tprotected ConnectionErrorFiringInvocationHandler createConnectionProxy(\n\t\t\tObject toProxy) {\n\t\treturn new FailoverInvocationHandler(toProxy);\n\t}\n\n\t// slightly different behavior than load balancing, we only pick a new\n\t// connection if we've issued enough queries or enough time has passed\n\t// since we failed over, and that's all handled in pickNewConnection().\n\tsynchronized void dealWithInvocationException(InvocationTargetException e)\n\t\t\tthrows SQLException, Throwable, InvocationTargetException {\n\t\tThrowable t = e.getTargetException();\n\n\t\tif (t != null) {\n\t\t\tif (failedOver) { // try and fall back\n\t\t\t\tcreatePrimaryConnection();\n\t\t\t\t\n\t\t\t\tif (this.currentConn != null) {\n\t\t\t\t\tthrow t;\n\t\t\t\t}\n\t\t\t}\n\t\t\t\n\t\t\tfailOver();\n\t\t\t\n\t\t\tthrow t;\n\t\t}\n\n\t\tthrow e;\n\t}\n\n\tpublic Object invoke(Object proxy, Method method, Object[] args)\n\t\t\tthrows Throwable {\n\t\tString methodName = method.getName();\n\t\t\n\t\tif (\"setPreferSlaveDuringFailover\".equals(methodName)) {\n\t\t\tpreferSlaveDuringFailover = ((Boolean) args[0]).booleanValue();\n\t\t} else if (\"clearHasTriedMaster\".equals(methodName)) {\n\t\t\thasTriedMaster = false;\n\t\t} else if (\"hasTriedMaster\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(hasTriedMaster);\n\t\t} else if (\"isMasterConnection\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(!failedOver);\n\t\t} else if (\"isSlaveConnection\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(failedOver);\n\t\t} else if (\"setReadOnly\".equals(methodName)) {\n\t\t\tif (failedOver) {\n\t\t\t\treturn null; // no-op when failed over\n\t\t\t}\n\t\t} else if (\"setAutoCommit\".equals(methodName) && failedOver && \n\t\t\t\tshouldFallBack() && Boolean.TRUE.equals(args[0]) && failedOver) {\n\t\t\tcreatePrimaryConnection();\n\t\t\t\n\t\t\treturn super.invoke(proxy, method, args, failedOver);\n\t\t}\n\n\t\treturn super.invoke(proxy, method, args, failedOver);\n\t}\n\n\tprivate synchronized void createPrimaryConnection() throws SQLException {\n\t\ttry {\n\t\t\tthis.currentConn = createConnectionForHost(this.primaryHostPortSpec);\n\t\t\tthis.failedOver = false;\n\t\t\tthis.hasTriedMaster = true;\n\t\t\t\n\t\t\t// reset failed-over state\n\t\t\tthis.queriesIssuedFailedOver = 0;\n\t\t} catch (SQLException sqlEx) {\n\t\t\tthis.failedOver = true;\n\n\t\t\tif (this.currentConn != null) {\n\t\t\t\tthis.currentConn.getLog().logWarn(\"Connection to primary host failed\", sqlEx);\n\t\t\t}\n\t\t}\n\t}\n\n\tsynchronized void invalidateCurrentConnection() throws SQLException {\n\t\tif (!this.failedOver) {\n\t\t\tthis.failedOver = true;\n\t\t\tthis.queriesIssuedFailedOver = 0;\n\t\t\tthis.masterFailTimeMillis = System.currentTimeMillis();\n\t\t}\n\t\tsuper.invalidateCurrentConnection();\n\t}\n\n\tprotected synchronized void pickNewConnection() throws SQLException {\n\t\tif (this.primaryHostPortSpec == null) {\n\t\t\tthis.primaryHostPortSpec = (String)this.hostList.remove(0); // first connect\n\t\t}\n\n\t\tif (this.currentConn == null || (this.failedOver && shouldFallBack())) {\n\t\t\tcreatePrimaryConnection();\n\t\t\t\n\t\t\tif (this.currentConn != null) {\n\t\t\t\treturn;\n\t\t\t}\n\t\t}\n\t\t\n\t\tfailOver();\n\t}\n\n\tprivate synchronized void failOver() throws SQLException {\n\t\tif (failedOver) {\n\t\t\tIterator<Map.Entry<String,ConnectionImpl>> iter = liveConnections.entrySet().iterator();\n\t\t\t\n\t\t\twhile (iter.hasNext()) {\n\t\t\t\tMap.Entry<String,ConnectionImpl> entry = iter.next();\n\t\t\t\t\tentry.getValue().close();\n\t\t\t}\n\t\t\t\n\t\t\tliveConnections.clear();\n\t\t}\n\t\t\n\t\tsuper.pickNewConnection();\n\t\t\n\t\tif (this.currentConn.getFailOverReadOnly()) {\n\t\t\tthis.currentConn.setReadOnly(true);\n\t\t} else {\n\t\t\tthis.currentConn.setReadOnly(false);\n\t\t}\n\t\t\n\t\tthis.failedOver = true;\n\t}\n\n\t/**\n\t * Should we try to connect back to the master? We try when we've been\n\t * failed over >= this.secondsBeforeRetryMaster _or_ we've issued >\n\t * this.queriesIssuedFailedOver\n\t * \n\t * @return DOCUMENT ME!\n\t */\n\tprivate boolean shouldFallBack() {\n\t\tlong secondsSinceFailedOver = (System.currentTimeMillis() - this.masterFailTimeMillis) / 1000;\n\n\t\tif (secondsSinceFailedOver >= this.secondsBeforeRetryMaster) {\n\t\t\t// reset the timer\n\t\t\tthis.masterFailTimeMillis = System.currentTimeMillis();\n\t\t\t\n\t\t\treturn true;\n\t\t} else if (this.queriesBeforeRetryMaster != 0 && this.queriesIssuedFailedOver >= this.queriesBeforeRetryMaster) {\n\t\t\treturn true;\n\t\t}\n\t\t\n\t\treturn false;\n\t}\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T01:40:36.358074"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.9929531216621399,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.00019994756439700723,
+      "Adapter": 0.0006942309555597603,
+      "Builder": 0.00026528057060204446,
+      "Decorator": 0.0002544809540268034,
+      "Facade": 0.0004479764320421964,
+      "FactoryMethod": 0.00031650648452341557,
+      "Memento": 3.859149001073092e-05,
+      "None": 0.0032422905787825584,
+      "Observer": 3.931884202756919e-05,
+      "Prototype": 0.0011939824325963855,
+      "Proxy": 0.9929531216621399,
+      "Singleton": 0.0001226812892127782,
+      "Visitor": 0.00023169208725448698
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2010",
+      "Ġ2011",
+      "ĠOracle",
+      "Ġand",
+      "or",
+      "Ġits",
+      "Ġaff",
+      "ili",
+      "ates",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "Ċ",
+      "ĠĊ",
+      "Ċ",
+      "ĠThe",
+      "ĠMySQL",
+      "ĠConnector",
+      "J",
+      "Ġis",
+      "Ġl",
+      "ic",
+      "ensed",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠGP",
+      "L",
+      "v",
+      "2",
+      "Ċ",
+      "http",
+      "www",
+      "gn",
+      "u",
+      "org",
+      "l",
+      "icenses",
+      "old",
+      "l",
+      "icenses",
+      "g",
+      "pl",
+      "2",
+      "0",
+      "html",
+      "Ġlike",
+      "Ġmost",
+      "ĠMySQL",
+      "ĠConnector",
+      "s",
+      "Ċ",
+      "ĠThere",
+      "Ġare",
+      "Ġspecial",
+      "Ġexceptions",
+      "Ġto",
+      "Ġthe",
+      "Ġterms",
+      "Ġand",
+      "Ġconditions",
+      "Ġof",
+      "Ġthe",
+      "ĠGP",
+      "L",
+      "v",
+      "2",
+      "Ġas",
+      "Ġit",
+      "Ġis",
+      "Ġapplied",
+      "Ġto",
+      "Ċ",
+      "Ġthis",
+      "Ġsoftware",
+      "Ġsee",
+      "Ġthe",
+      "ĠF",
+      "LO",
+      "SS",
+      "ĠLicense",
+      "ĠException",
+      "Ċ",
+      "http",
+      "www",
+      "mysql",
+      "com",
+      "about",
+      "legal",
+      "l",
+      "ic",
+      "ens",
+      "ing",
+      "fos",
+      "s",
+      "exception",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠThis",
+      "Ġprogram",
+      "Ġis",
+      "Ġfree",
+      "Ġsoftware",
+      "Ġyou",
+      "Ġcan",
+      "Ġredis",
+      "tribute",
+      "Ġit",
+      "Ġand",
+      "or",
+      "Ġmodify",
+      "Ġit",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ċ",
+      "Ġof",
+      "Ġthe",
+      "ĠG",
+      "N",
+      "U",
+      "ĠGeneral",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġas",
+      "Ġpublished",
+      "Ġby",
+      "Ġthe",
+      "ĠFree",
+      "ĠSoftware",
+      "ĠFoundation",
+      "Ġversion",
+      "Ġ2",
+      "Ċ",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "ĠThis",
+      "Ġprogram",
+      "Ġis",
+      "Ġdistributed",
+      "Ġin",
+      "Ġthe",
+      "Ġhope",
+      "Ġthat",
+      "Ġit",
+      "Ġwill",
+      "Ġbe",
+      "Ġuseful",
+      "Ġbut",
+      "ĠWITH",
+      "OUT",
+      "ĠANY",
+      "ĠW",
+      "AR",
+      "R",
+      "AN",
+      "TY",
+      "Ċ",
+      "Ġwithout",
+      "Ġeven",
+      "Ġthe",
+      "Ġimplied",
+      "Ġw",
+      "arr",
+      "ant",
+      "y",
+      "Ġof",
+      "ĠM",
+      "ER",
+      "CH",
+      "ANT",
+      "ABILITY",
+      "Ġor",
+      "ĠF",
+      "IT",
+      "NE",
+      "SS",
+      "ĠFOR",
+      "ĠA",
+      "ĠPART",
+      "IC",
+      "ULAR",
+      "ĠPURPOSE",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠG",
+      "N",
+      "U",
+      "ĠGeneral",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġfor",
+      "Ġmore",
+      "Ġdetails",
+      "Ċ",
+      "Ċ",
+      "ĠYou",
+      "Ġshould",
+      "Ġhave",
+      "Ġreceived",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠG",
+      "N",
+      "U",
+      "ĠGeneral",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġalong",
+      "Ġwith",
+      "Ġthis",
+      "Ċ",
+      "Ġprogram",
+      "Ġif",
+      "Ġnot",
+      "Ġwrite",
+      "Ġto",
+      "Ġthe",
+      "ĠFree",
+      "ĠSoftware",
+      "ĠFoundation",
+      "ĠInc",
+      "Ġ51",
+      "ĠF",
+      "rank",
+      "lin",
+      "ĠSt",
+      "ĠF",
+      "if",
+      "th",
+      "Ċ",
+      "ĠF",
+      "loor",
+      "ĠB",
+      "ost",
+      "on",
+      "ĠMA",
+      "Ġ0",
+      "21",
+      "10",
+      "13",
+      "01",
+      "ĠU",
+      "SA",
+      "Ċ",
+      "ĠĊ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġcom",
+      "mysql",
+      "jdbc",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "ref",
+      "lect",
+      "Invocation",
+      "TargetException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "ref",
+      "lect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "sql",
+      "SQLException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Properties",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠFail",
+      "over",
+      "Connection",
+      "Proxy",
+      "Ġextends",
+      "ĠLoad",
+      "B",
+      "alancing",
+      "Connection",
+      "Proxy",
+      "Ċ",
+      "ĉ",
+      "class",
+      "ĠFail",
+      "over",
+      "Invocation",
+      "Handler",
+      "Ġextends",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "ConnectionError",
+      "F",
+      "iring",
+      "Invocation",
+      "Handler",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "public",
+      "ĠFail",
+      "over",
+      "Invocation",
+      "Handler",
+      "Object",
+      "Ġto",
+      "Invoke",
+      "On",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "super",
+      "to",
+      "Invoke",
+      "On",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "public",
+      "ĠObject",
+      "Ġinvoke",
+      "Object",
+      "Ġproxy",
+      "ĠMethod",
+      "Ġmethod",
+      "ĠObject",
+      "Ġargs",
+      "Ċ",
+      "ĉĉĉ",
+      "ĉ",
+      "throws",
+      "ĠThrowable",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "String",
+      "ĠmethodName",
+      "Ġmethod",
+      "getName",
+      "Ċ",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "if",
+      "failed",
+      "Over",
+      "ĠmethodName",
+      "indexOf",
+      "execute",
+      "1"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.908964912093824
+      },
+      {
+        "index": 1,
+        "token": "2010",
+        "type": "identifier",
+        "shap_value": 1.0536375138143559
+      },
+      {
+        "index": 2,
+        "token": "2011",
+        "type": "identifier",
+        "shap_value": 0.8463113839884182
+      },
+      {
+        "index": 3,
+        "token": "Oracle",
+        "type": "identifier",
+        "shap_value": -0.1473691885269155
+      },
+      {
+        "index": 4,
+        "token": "andor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "its",
+        "type": "identifier",
+        "shap_value": 0.3628812832650125
+      },
+      {
+        "index": 6,
+        "token": "affiliates",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.570207413090952
+      },
+      {
+        "index": 11,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "MySQL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "ConnectorJ",
+        "type": "identifier",
+        "shap_value": 0.3628812832650121
+      },
+      {
+        "index": 14,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "licensed",
+        "type": "identifier",
+        "shap_value": 0.570207413090952
+      },
+      {
+        "index": 16,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "GPLv2",
+        "type": "identifier",
+        "shap_value": -0.031344425028895374
+      },
+      {
+        "index": 22,
+        "token": "httpwwwgnuorglicensesoldlicensesgpl20html",
+        "type": "identifier",
+        "shap_value": 0.543159833874182
+      },
+      {
+        "index": 23,
+        "token": "like",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "most",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "MySQL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "Connectors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "There",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "special",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "exceptions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "conditions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "GPLv2",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "it",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "applied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "see",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "FLOSS",
+        "type": "identifier",
+        "shap_value": 0.04618156274151819
+      },
+      {
+        "index": 49,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "Exception",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "httpwwwmysqlcomaboutlegallicensingfossexceptionhtml",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "free",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "can",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "redistribute",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "it",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "andor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "modify",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "it",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": -0.18050575875741626
+      },
+      {
+        "index": 69,
+        "token": "GNU",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "General",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "published",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "Free",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "Foundation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "2",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "hope",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "it",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "will",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "be",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "useful",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "but",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "WARRANTY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "without",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "even",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "warranty",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "MERCHANTABILITY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "FITNESS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "FOR",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "A",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "PARTICULAR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "PURPOSE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "GNU",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "General",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "details",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "should",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "have",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "received",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "GNU",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "General",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "along",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": -0.0533712353926159
+      },
+      {
+        "index": 138,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "if",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "write",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "Free",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "Foundation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "Inc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "51",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "Franklin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "St",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "Fifth",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "Floor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "Boston",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "MA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "021101301",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "USA",
+        "type": "identifier",
+        "shap_value": 0.08275704898762726
+      },
+      {
+        "index": 157,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "commysqljdbc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "javalangreflectInvocationTargetException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "javasqlSQLException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 166,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 169,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 173,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 176,
+        "token": "FailoverConnectionProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 177,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 178,
+        "token": "LoadBalancingConnectionProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 179,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 180,
+        "token": "FailoverInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 181,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 182,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 183,
+        "token": "ConnectionErrorFiringInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 184,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 185,
+        "token": "FailoverInvocationHandlerObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 186,
+        "token": "toInvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 187,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 188,
+        "token": "supertoInvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 189,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 190,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 191,
+        "token": "invokeObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 192,
+        "token": "proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 193,
+        "token": "Method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 194,
+        "token": "method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 195,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 196,
+        "token": "args",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 197,
+        "token": "ĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 198,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 199,
+        "token": "Throwable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 200,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 201,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": -0.031344425028895374
+      },
+      {
+        "index": 202,
+        "token": "methodName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 203,
+        "token": "methodgetName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 204,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 205,
+        "token": "iffailedOver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 206,
+        "token": "methodNameindexOfexecute1",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.908964912093824
+      ],
+      [
+        "2010",
+        "identifier",
+        1.0536375138143559
+      ],
+      [
+        "2011",
+        "identifier",
+        0.8463113839884182
+      ],
+      [
+        "Oracle",
+        "identifier",
+        -0.1473691885269155
+      ],
+      [
+        "andor",
+        "identifier",
+        0.0
+      ],
+      [
+        "its",
+        "identifier",
+        0.3628812832650125
+      ],
+      [
+        "affiliates",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.570207413090952
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "MySQL",
+        "identifier",
+        0.0
+      ],
+      [
+        "ConnectorJ",
+        "identifier",
+        0.3628812832650121
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "licensed",
+        "identifier",
+        0.570207413090952
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "GPLv2",
+        "identifier",
+        -0.031344425028895374
+      ],
+      [
+        "httpwwwgnuorglicensesoldlicensesgpl20html",
+        "identifier",
+        0.543159833874182
+      ],
+      [
+        "like",
+        "identifier",
+        0.0
+      ],
+      [
+        "most",
+        "identifier",
+        0.0
+      ],
+      [
+        "MySQL",
+        "identifier",
+        0.0
+      ],
+      [
+        "Connectors",
+        "identifier",
+        0.0
+      ],
+      [
+        "There",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "special",
+        "identifier",
+        0.0
+      ],
+      [
+        "exceptions",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "conditions",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "GPLv2",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "it",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "applied",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "see",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "FLOSS",
+        "identifier",
+        0.04618156274151819
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Exception",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwmysqlcomaboutlegallicensingfossexceptionhtml",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "free",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "can",
+        "identifier",
+        0.0
+      ],
+      [
+        "redistribute",
+        "identifier",
+        0.0
+      ],
+      [
+        "it",
+        "identifier",
+        0.0
+      ],
+      [
+        "andor",
+        "identifier",
+        0.0
+      ],
+      [
+        "modify",
+        "identifier",
+        0.0
+      ],
+      [
+        "it",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        -0.18050575875741626
+      ],
+      [
+        "GNU",
+        "identifier",
+        0.0
+      ],
+      [
+        "General",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "published",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Free",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "Foundation",
+        "identifier",
+        0.0
+      ],
+      [
+        "version",
+        "identifier",
+        0.0
+      ],
+      [
+        "2",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "hope",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "it",
+        "identifier",
+        0.0
+      ],
+      [
+        "will",
+        "identifier",
+        0.0
+      ],
+      [
+        "be",
+        "identifier",
+        0.0
+      ],
+      [
+        "useful",
+        "identifier",
+        0.0
+      ],
+      [
+        "but",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTY",
+        "identifier",
+        0.0
+      ],
+      [
+        "without",
+        "identifier",
+        0.0
+      ],
+      [
+        "even",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "warranty",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "MERCHANTABILITY",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "FITNESS",
+        "identifier",
+        0.0
+      ],
+      [
+        "FOR",
+        "syntax",
+        0.0
+      ],
+      [
+        "A",
+        "identifier",
+        0.0
+      ],
+      [
+        "PARTICULAR",
+        "identifier",
+        0.0
+      ],
+      [
+        "PURPOSE",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "GNU",
+        "identifier",
+        0.0
+      ],
+      [
+        "General",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "details",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "should",
+        "identifier",
+        0.0
+      ],
+      [
+        "have",
+        "identifier",
+        0.0
+      ],
+      [
+        "received",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "GNU",
+        "identifier",
+        0.0
+      ],
+      [
+        "General",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "along",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        -0.0533712353926159
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "if",
+        "syntax",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "write",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Free",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "Foundation",
+        "identifier",
+        0.0
+      ],
+      [
+        "Inc",
+        "identifier",
+        0.0
+      ],
+      [
+        "51",
+        "identifier",
+        0.0
+      ],
+      [
+        "Franklin",
+        "identifier",
+        0.0
+      ],
+      [
+        "St",
+        "identifier",
+        0.0
+      ],
+      [
+        "Fifth",
+        "identifier",
+        0.0
+      ],
+      [
+        "Floor",
+        "identifier",
+        0.0
+      ],
+      [
+        "Boston",
+        "identifier",
+        0.0
+      ],
+      [
+        "MA",
+        "identifier",
+        0.0
+      ],
+      [
+        "021101301",
+        "identifier",
+        0.0
+      ],
+      [
+        "USA",
+        "identifier",
+        0.08275704898762726
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "commysqljdbc",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectInvocationTargetException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javasqlSQLException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "FailoverConnectionProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "LoadBalancingConnectionProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "FailoverInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "ConnectionErrorFiringInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "FailoverInvocationHandlerObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "toInvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "supertoInvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "invokeObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "Method",
+        "identifier",
+        0.0
+      ],
+      [
+        "method",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "args",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "Throwable",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        -0.031344425028895374
+      ],
+      [
+        "methodName",
+        "identifier",
+        0.0
+      ],
+      [
+        "methodgetName",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "iffailedOver",
+        "identifier",
+        0.0
+      ],
+      [
+        "methodNameindexOfexecute1",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 4.934599040506011,
+    "syntax_shap_sum": -0.031344425028895374,
+    "identifier_count": 177,
+    "syntax_count": 30,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      119,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      134,
+      135,
+      136,
+      137,
+      138,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      159,
+      176,
+      178,
+      180,
+      182,
+      183,
+      185,
+      186,
+      187,
+      188,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      199,
+      200,
+      202,
+      203,
+      204,
+      205,
+      206
+    ],
+    "syntax_indices": [
+      71,
+      110,
+      118,
+      120,
+      133,
+      139,
+      158,
+      160,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      177,
+      179,
+      181,
+      184,
+      189,
+      198,
+      201
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.9929531216621399
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

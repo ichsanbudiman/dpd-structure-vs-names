@@ -1,0 +1,2192 @@
+{
+  "sample_index": 1078,
+  "sample_metadata": {
+    "original_text": "/*\n * Licensed to the Apache Software Foundation (ASF) under one or more\n * contributor license agreements.  See the NOTICE file distributed with\n * this work for additional information regarding copyright ownership.\n * The ASF licenses this file to You under the Apache License, Version 2.0\n * (the \"License\"); you may not use this file except in compliance with\n * the License.  You may obtain a copy of the License at\n *\n *     http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n */\n\n\npackage org.apache.openejb.cdi;\n\nimport java.util.concurrent.ConcurrentHashMap;\nimport org.apache.openejb.AppContext;\nimport org.apache.openejb.OpenEJBRuntimeException;\nimport org.apache.openejb.assembler.classic.AppInfo;\nimport org.apache.openejb.assembler.classic.EjbJarInfo;\nimport org.apache.openejb.core.WebContext;\nimport org.apache.openejb.loader.SystemInstance;\nimport org.apache.openejb.spi.ContainerSystem;\nimport org.apache.openejb.util.LogCategory;\nimport org.apache.openejb.util.Logger;\nimport org.apache.openejb.util.classloader.MultipleClassLoader;\nimport org.apache.webbeans.config.OpenWebBeansConfiguration;\nimport org.apache.webbeans.config.WebBeansContext;\nimport org.apache.webbeans.intercept.ApplicationScopedBeanInterceptorHandler;\nimport org.apache.webbeans.intercept.NormalScopedBeanInterceptorHandler;\nimport org.apache.webbeans.proxy.Factory;\nimport org.apache.webbeans.proxy.ProxyFactory;\nimport org.apache.webbeans.proxy.javassist.JavassistFactory;\nimport org.apache.webbeans.spi.ContainerLifecycle;\nimport org.apache.webbeans.spi.ContextsService;\nimport org.apache.webbeans.spi.ConversationService;\nimport org.apache.webbeans.spi.LoaderService;\nimport org.apache.webbeans.spi.ResourceInjectionService;\nimport org.apache.webbeans.spi.ScannerService;\nimport org.apache.webbeans.spi.SecurityService;\nimport org.apache.webbeans.spi.TransactionService;\nimport org.apache.webbeans.spi.adaptor.ELAdaptor;\n\nimport java.util.Collections;\nimport java.util.Comparator;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\nimport org.apache.webbeans.web.intercept.RequestScopedBeanInterceptorHandler;\n\n/**\n * @version $Rev:$ $Date:$\n */\npublic class ThreadSingletonServiceImpl implements ThreadSingletonService {\n\n    public static final Logger logger = Logger.getInstance(LogCategory.OPENEJB_STARTUP, ThreadSingletonServiceImpl.class);\n\n    public static final String OPENEJB_OWB_PROXY_FACTORY = \"openejb.owb.proxy-factory\";\n\n    //this needs to be static because OWB won't tell us what the existing SingletonService is and you can't set it twice.\n    private static final ThreadLocal<WebBeansContext> contexts = new ThreadLocal<WebBeansContext>();\n    private static final Map<ClassLoader, WebBeansContext> contextByClassLoader = new ConcurrentHashMap<ClassLoader, WebBeansContext>();\n    private static final String WEBBEANS_FAILOVER_ISSUPPORTFAILOVER = \"org.apache.webbeans.web.failover.issupportfailover\";\n\n    public ThreadSingletonServiceImpl() {\n        // no-op\n    }\n\n    public static Factory owbProxyFactory() {\n        if (\"asm\".equals(SystemInstance.get().getProperty(OPENEJB_OWB_PROXY_FACTORY))) {\n            return new AsmFactory();\n        }\n        return new JavassistFactory();\n    }\n\n    @Override\n    public void initialize(StartupObject startupObject) {\n        AppContext appContext = startupObject.getAppContext();\n\n        appContext.setCdiEnabled(hasBeans(startupObject.getAppInfo()));\n\n        //initialize owb context, cf geronimo's OpenWebBeansGBean\n        Properties properties = new Properties();\n        Map<Class<?>, Object> services = new HashMap<Class<?>, Object>();\n        properties.setProperty(OpenWebBeansConfiguration.APPLICATION_IS_JSP, \"true\");\n        properties.setProperty(OpenWebBeansConfiguration.USE_EJB_DISCOVERY, \"true\");\n        //from CDI builder\n        properties.setProperty(OpenWebBeansConfiguration.INTERCEPTOR_FORCE_NO_CHECKED_EXCEPTIONS, \"false\");\n        properties.setProperty(SecurityService.class.getName(), ManagedSecurityService.class.getName());\n        properties.setProperty(OpenWebBeansConfiguration.CONVERSATION_PERIODIC_DELAY, \"1800000\");\n        properties.setProperty(OpenWebBeansConfiguration.APPLICATION_SUPPORTS_CONVERSATION, \"true\");\n        properties.setProperty(OpenWebBeansConfiguration.IGNORED_INTERFACES, \"org.apache.aries.proxy.weaving.WovenProxy\");\n\n        properties.setProperty(\"org.apache.webbeans.proxy.mapping.javax.enterprise.context.ApplicationScoped\", ApplicationScopedBeanInterceptorHandler.class.getName());\n        if (SystemInstance.get().getProperty(\"openejb.loader\", \"foo\").startsWith(\"tomcat\")) {\n            properties.setProperty(\"org.apache.webbeans.proxy.mapping.javax.enterprise.context.RequestScoped\", RequestScopedBeanInterceptorHandler.class.getName());\n        } else {\n            properties.setProperty(\"org.apache.webbeans.proxy.mapping.javax.enterprise.context.RequestScoped\", NormalScopedBeanInterceptorHandler.class.getName());\n        }\n\n        if (SystemInstance.get().getOptions().get(WEBBEANS_FAILOVER_ISSUPPORTFAILOVER, false)) {\n            properties.setProperty(WEBBEANS_FAILOVER_ISSUPPORTFAILOVER, \"true\");\n        }\n\n        services.put(AppContext.class, appContext);\n        services.put(TransactionService.class, new OpenEJBTransactionService());\n        if (startupObject.getWebContext() == null) {\n            services.put(ELAdaptor.class,new CustomELAdapter(appContext));\n        } else {\n            services.put(ELAdaptor.class,new CustomELAdapter(appContext, startupObject.getWebContext()));\n        }\n        services.put(ResourceInjectionService.class, new CdiResourceInjectionService());\n        services.put(ScannerService.class, new CdiScanner());\n        services.put(LoaderService.class, new OptimizedLoaderService());\n        services.put(org.apache.webbeans.proxy.ProxyFactory.class, new ProxyFactory(owbProxyFactory()));\n\n        optional(services, ConversationService.class, \"org.apache.webbeans.jsf.DefaultConversationService\");\n\n        ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();\n        ClassLoader cl;\n        if (oldClassLoader != ThreadSingletonServiceImpl.class.getClassLoader() && ThreadSingletonServiceImpl.class.getClassLoader() != oldClassLoader.getParent()) {\n            cl = new MultipleClassLoader(oldClassLoader, ThreadSingletonServiceImpl.class.getClassLoader());\n        } else {\n            cl = oldClassLoader;\n        }\n        Thread.currentThread().setContextClassLoader(cl);\n        WebBeansContext webBeansContext;\n        Object old = null;\n        try {\n            if (startupObject.getWebContext() == null) {\n                webBeansContext = new WebBeansContext(services, properties);\n                appContext.set(WebBeansContext.class, webBeansContext);\n            } else {\n                webBeansContext = new WebappWebBeansContext(services, properties, appContext.getWebBeansContext());\n                startupObject.getWebContext().setWebbeansContext(webBeansContext);\n            }\n\n            // do it only here to get the webbeanscontext\n            services.put(ContextsService.class, new CdiAppContextsService(webBeansContext, true));\n\n            old = contextEntered(webBeansContext);\n            setConfiguration(webBeansContext.getOpenWebBeansConfiguration());\n            try {\n                webBeansContext.getService(ContainerLifecycle.class).startApplication(startupObject);\n            } catch (Exception e) {\n                throw new OpenEJBRuntimeException(\"couldn't start owb context\", e);\n            }\n        } finally {\n            contextExited(old);\n            Thread.currentThread().setContextClassLoader(oldClassLoader);\n        }\n    }\n\n    private boolean hasBeans(AppInfo appInfo) {\n        for (EjbJarInfo ejbJar : appInfo.ejbJars) {\n            if (ejbJar.beans != null) return true;\n        }\n        return false;\n    }\n\n    private <T> void optional(Map<Class<?>, Object> services, Class<T> type, String implementation) {\n        try {\n            Class clazz = this.getClass().getClassLoader().loadClass(implementation);\n            services.put(type, type.cast(clazz.newInstance()));\n\n            logger.debug(String.format(\"CDI Service Installed: %s = %s\", type.getName(), implementation));\n        } catch (ClassNotFoundException e) {\n            logger.debug(String.format(\"CDI Service not installed: %s\", type.getName()));\n        } catch (Exception e) {\n            throw new IllegalStateException(e);\n        }\n    }\n\n    //not sure what openejb will need\n\n    private void setConfiguration(OpenWebBeansConfiguration configuration) {\n        //from CDI builder\n        configuration.setProperty(SecurityService.class.getName(), ManagedSecurityService.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.INTERCEPTOR_FORCE_NO_CHECKED_EXCEPTIONS, \"false\");\n//        configuration.setProperty(OpenWebBeansConfiguration.APPLICATION_IS_JSP, \"true\");\n\n        configuration.setProperty(OpenWebBeansConfiguration.CONTAINER_LIFECYCLE, OpenEJBLifecycle.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.TRANSACTION_SERVICE, OpenEJBTransactionService.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.SCANNER_SERVICE, CdiScanner.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.CONTEXTS_SERVICE, CdiAppContextsService.class.getName());\n        configuration.setProperty(OpenWebBeansConfiguration.VALIDATOR_SERVICE, OpenEJBValidatorService.class.getName());\n        configuration.setProperty(ResourceInjectionService.class.getName(), CdiResourceInjectionService.class.getName());\n    }\n\n    @Override\n    public Object contextEntered(WebBeansContext newOWBContext) {\n        return enter(newOWBContext);\n    }\n\n    public static WebBeansContext enter(WebBeansContext newOWBContext) {\n        WebBeansContext oldContext = contexts.get();\n        contexts.set(newOWBContext);\n        contextMessage(newOWBContext, \"Enter:\");\n        return oldContext;\n    }\n\n    private static void contextMessage(WebBeansContext newOWBContext, String prefix) {\n        if (logger.isDebugEnabled()) {\n            logger.debug(prefix + \"'\" + newOWBContext + \"'\");\n        }\n    }\n\n    @Override\n    public void contextExited(Object oldContext) {\n        exit(oldContext);\n    }\n\n    public static void exit(Object oldContext) {\n        if (oldContext != null && !(oldContext instanceof WebBeansContext)) throw new IllegalArgumentException(\"ThreadSingletonServiceImpl can only be used with WebBeansContext, not \" + oldContext.getClass().getName());\n        contexts.set((WebBeansContext) oldContext);\n    }\n\n    private WebBeansContext getContext(final ClassLoader cl) {\n        return get(cl);\n    }\n\n    /**\n     * Generally contexts.get() is enough since we set the current context from a request (see webbeanslistener)\n     * but sometimes matching the classloader is better (manager webapps of tomcat deploys for instance)\n     * so here the algorithm:\n     * 1) try to match with the classloader\n     * 2) if not matched try to use the threadlocal\n     * 3) (shouldn't happen) simply return the biggest webbeancontext\n     *\n     * @param cl the key (generally TCCL)\n     * @return the webbeancontext matching the current context\n     */\n    public static WebBeansContext get(final ClassLoader cl) {\n        WebBeansContext context = contextByClassLoader.get(cl);\n        if (context != null) {\n            return context;\n        }\n\n        final ContainerSystem containerSystem = SystemInstance.get().getComponent(ContainerSystem.class);\n        for (AppContext appContext : containerSystem.getAppContexts()) {\n            if (appContext.getClassLoader().equals(cl)) {\n                context = appContext.getWebBeansContext();\n                break;\n            }\n            for (WebContext web : appContext.getWebContexts()) {\n                if (web.getClassLoader().equals(cl)) {\n                    if (web.getWebbeansContext() != null) { // ear\n                        context = web.getWebbeansContext();\n                        break;\n                    } else { // war\n                        context = appContext.getWebBeansContext();\n                        break;\n                    }\n                }\n            }\n            if (context != null) {\n                break;\n            }\n        }\n\n        if (context == null) {\n            context = contexts.get();\n            if (context == null) {\n                // Fallback strategy is to just grab the first AppContext and assume it is the right one\n                // This kind of algorithm could be greatly improved\n                final List<AppContext> appContexts = containerSystem.getAppContexts();\n                if (appContexts.size() > 0) {\n                    return getWebBeansContext(appContexts);\n                }\n\n                throw new IllegalStateException(\"On a thread without an initialized context nor a classloader mapping a deployed app\");\n            }\n        } else { // some cache to avoid to browse each app each time\n            contextByClassLoader.put(cl, context);\n        }\n\n        return context;\n    }\n\n    private static WebBeansContext getWebBeansContext(List<AppContext> appContexts) {\n        Collections.sort(appContexts, new Comparator<AppContext>() {\n            @Override\n            public int compare(AppContext appContext, AppContext appContext1) {\n                return appContext1.getWebBeansContext().getBeanManagerImpl().getBeans().size() - appContext.getWebBeansContext().getBeanManagerImpl().getBeans().size();\n            }\n        });\n        return appContexts.get(0).getWebBeansContext();\n    }\n\n    @Override\n    public WebBeansContext get(Object key) {\n        return getContext((ClassLoader) key);\n    }\n\n    @Override\n    public void clear(Object key) {\n        final WebBeansContext ctx = getContext((ClassLoader) key);\n        contextMessage(ctx, \"clearing \");\n        contextByClassLoader.remove(key);\n        ctx.clear();\n    }\n\n}\n",
+    "training_variant": "marked",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T01:58:22.724446"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.6168179512023926,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.010455308482050896,
+      "Adapter": 0.0038129775784909725,
+      "Builder": 0.028901617974042892,
+      "Decorator": 0.002165414160117507,
+      "Facade": 0.6168179512023926,
+      "FactoryMethod": 0.0057006278075277805,
+      "Memento": 0.002825595671311021,
+      "None": 0.29410725831985474,
+      "Observer": 0.0017805451061576605,
+      "Prototype": 0.002987217390909791,
+      "Proxy": 0.019082874059677124,
+      "Singleton": 0.007474908605217934,
+      "Visitor": 0.0038877329789102077
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ġor",
+      "Ġmore",
+      "Ċ",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ġdistributed",
+      "Ġwith",
+      "Ċ",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "Ċ",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ġto",
+      "ĠYou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "Ċ",
+      "the",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ċ",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "Ċ",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "ĊĊ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "cd",
+      "i",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Con",
+      "current",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "App",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "Open",
+      "E",
+      "JB",
+      "Runtime",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "assemb",
+      "ler",
+      "classic",
+      "App",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "assemb",
+      "ler",
+      "classic",
+      "E",
+      "j",
+      "b",
+      "Jar",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "core",
+      "Web",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "loader",
+      "System",
+      "Instance",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "sp",
+      "i",
+      "Container",
+      "System",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "util",
+      "Log",
+      "Category",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "util",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "op",
+      "ene",
+      "j",
+      "b",
+      "util",
+      "class",
+      "loader",
+      "Multiple",
+      "Class",
+      "Loader",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "config",
+      "Open",
+      "Web",
+      "Be",
+      "ans",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "config",
+      "Web",
+      "Be",
+      "ans",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "inter",
+      "cept",
+      "Application",
+      "Sc",
+      "oped",
+      "Be",
+      "an",
+      "Inter",
+      "ceptor",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "inter",
+      "cept",
+      "Normal",
+      "Sc",
+      "oped",
+      "Be",
+      "an",
+      "Inter",
+      "ceptor",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "proxy",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "proxy",
+      "Proxy",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "web",
+      "beans",
+      "proxy",
+      "j",
+      "av",
+      "ass",
+      "ist"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": -0.06464055929830492
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.12354583197627904
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "theLicense",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": -0.02146546483297768
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.2025267337851207
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0585086265226476
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": -0.014688707765710105
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": -0.006776757067267579
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "orgapacheopenejbcdi",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "javautilconcurrentConcurrentHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.12008999512588664
+      },
+      {
+        "index": 114,
+        "token": "orgapacheopenejbAppContext",
+        "type": "identifier",
+        "shap_value": 0.09911145873695694
+      },
+      {
+        "index": 115,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "orgapacheopenejbOpenEJBRuntimeException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "orgapacheopenejbassemblerclassicAppInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "orgapacheopenejbassemblerclassicEjbJarInfo",
+        "type": "identifier",
+        "shap_value": 0.06053655660691831
+      },
+      {
+        "index": 121,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "orgapacheopenejbcoreWebContext",
+        "type": "identifier",
+        "shap_value": 0.09928788410525266
+      },
+      {
+        "index": 123,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "orgapacheopenejbloaderSystemInstance",
+        "type": "identifier",
+        "shap_value": 0.21365847872332192
+      },
+      {
+        "index": 125,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "orgapacheopenejbspiContainerSystem",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "orgapacheopenejbutilLogCategory",
+        "type": "identifier",
+        "shap_value": -0.15192618621302814
+      },
+      {
+        "index": 129,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "orgapacheopenejbutilLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "orgapacheopenejbutilclassloaderMultipleClassLoader",
+        "type": "identifier",
+        "shap_value": 0.2700760293340294
+      },
+      {
+        "index": 133,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "orgapachewebbeansconfigOpenWebBeansConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "orgapachewebbeansconfigWebBeansContext",
+        "type": "identifier",
+        "shap_value": 0.033209725523481406
+      },
+      {
+        "index": 137,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "orgapachewebbeansinterceptApplicationScopedBeanInterceptorHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "orgapachewebbeansinterceptNormalScopedBeanInterceptorHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "orgapachewebbeansproxyFactory",
+        "type": "identifier",
+        "shap_value": -0.005707595245876291
+      },
+      {
+        "index": 143,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.009745665473611914
+      },
+      {
+        "index": 144,
+        "token": "orgapachewebbeansproxyProxyFactory",
+        "type": "identifier",
+        "shap_value": 0.08631859224971976
+      },
+      {
+        "index": 145,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "orgapachewebbeansproxyjavassist",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        -0.06464055929830492
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.12354583197627904
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20",
+        "identifier",
+        0.0
+      ],
+      [
+        "theLicense",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        -0.02146546483297768
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.2025267337851207
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0585086265226476
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        -0.014688707765710105
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        -0.006776757067267579
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcdi",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentConcurrentHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.12008999512588664
+      ],
+      [
+        "orgapacheopenejbAppContext",
+        "identifier",
+        0.09911145873695694
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbOpenEJBRuntimeException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbassemblerclassicAppInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbassemblerclassicEjbJarInfo",
+        "identifier",
+        0.06053655660691831
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreWebContext",
+        "identifier",
+        0.09928788410525266
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbloaderSystemInstance",
+        "identifier",
+        0.21365847872332192
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbspiContainerSystem",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilLogCategory",
+        "identifier",
+        -0.15192618621302814
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilclassloaderMultipleClassLoader",
+        "identifier",
+        0.2700760293340294
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansconfigOpenWebBeansConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansconfigWebBeansContext",
+        "identifier",
+        0.033209725523481406
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansinterceptApplicationScopedBeanInterceptorHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansinterceptNormalScopedBeanInterceptorHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansproxyFactory",
+        "identifier",
+        -0.005707595245876291
+      ],
+      [
+        "import",
+        "syntax",
+        0.009745665473611914
+      ],
+      [
+        "orgapachewebbeansproxyProxyFactory",
+        "identifier",
+        0.08631859224971976
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewebbeansproxyjavassist",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.981574647140563,
+    "syntax_shap_sum": 0.12983566059949855,
+    "identifier_count": 125,
+    "syntax_count": 22,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      110,
+      114,
+      116,
+      118,
+      120,
+      122,
+      124,
+      126,
+      128,
+      130,
+      132,
+      134,
+      136,
+      138,
+      140,
+      142,
+      144,
+      146
+    ],
+    "syntax_indices": [
+      21,
+      98,
+      109,
+      111,
+      112,
+      113,
+      115,
+      117,
+      119,
+      121,
+      123,
+      125,
+      127,
+      129,
+      131,
+      133,
+      135,
+      137,
+      139,
+      141,
+      143,
+      145
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Singleton",
+    "correct": false,
+    "confidence": 0.6168179512023926
+  },
+  "ground_truth": {
+    "true_pattern": "Singleton",
+    "correct": false
+  }
+}

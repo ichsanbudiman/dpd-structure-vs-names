@@ -1,0 +1,1621 @@
+{
+  "sample_index": 1091,
+  "sample_metadata": {
+    "original_text": "package ccw.builder;\n\nimport java.util.ArrayList;\nimport java.util.Collection;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IFolder;\nimport org.eclipse.core.resources.IMarker;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.IResourceVisitor;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.ui.WorkbenchException;\nimport org.eclipse.ui.texteditor.MarkerUtilities;\n\nimport ccw.CCWPlugin;\nimport ccw.ClojureCore;\nimport ccw.editors.clojure.CompileLibAction;\nimport clojure.tools.nrepl.Connection;\nimport clojure.tools.nrepl.Connection.Response;\n\n\n[CLASS] public class ClojureVisitor implements IResourceVisitor {\n[VAR] \tprivate Map.Entry<IFolder, IFolder> currentSrcFolder;\n\t\n[VAR] \tprivate Map<IFolder, IFolder> srcFolders;\n\t\n[VAR] \tprivate final List<String> clojureLibs = new ArrayList<String>();\n[VAR] \tprivate final Connection repl;\n\t\n[METH] \tpublic ClojureVisitor() {\n\t\trepl = null;\n\t}\n\t\n[METH] \tpublic ClojureVisitor (Connection repl) {\n\t\tthis.repl = repl;\n\t}\n[METH] \tpublic void visit (Map<IFolder, IFolder> srcFolders) throws CoreException {\n\t\tthis.srcFolders = new HashMap<IFolder, IFolder>(srcFolders);\n[INVOKE]         for(Map.Entry<IFolder, IFolder> srcFolderEntry : srcFolders.entrySet()){\n[INVOKE]         \tsetSrcFolder(srcFolderEntry);\n[INVOKE]             srcFolderEntry.getKey().accept(this);\n        }\n\t\tif (repl != null) {\n\t\t    try {\n    \t\t\tfor (String maybeLibName: clojureLibs) {\n\n[INVOKE] [VAR]     \t\t\t\tString compileLibCommand = CompileLibAction.compileLibCommand(maybeLibName);\n\n[INVOKE] [VAR] \t\t\t\t\tResponse res = repl.send(\"op\", \"eval\", \"code\", compileLibCommand);\n\n[INVOKE] \t\t\t\t\tif (res.values().isEmpty()) {\n\n\t\t\t\t\t} else {\n[INVOKE] [VAR] \t    \t\t\t\tObject result = res.values().get(0);\n\n\t                    if (result instanceof Map) {\n[VAR] \t                    \tMap resultMap = (Map) result;\n[INVOKE] [VAR] \t                        Collection<Map> response = (Collection<Map>)resultMap.get(\"response\");\n\t                        if (response != null) {\n[INVOKE] [VAR] \t                            Map<?,?> errorMap = (Map<?,?>) response.iterator().next();\n\t                            if (errorMap != null) {\n[INVOKE] [VAR] \t                                String message = (String) errorMap.get(\"message\");\n\t                                if (message != null) {\n\n[INVOKE] [VAR] \t                                    Matcher matcher = ERROR_MESSAGE_PATTERN.matcher(message);\n[INVOKE] \t                                    if (matcher.matches()) {\n\n[INVOKE] [VAR] \t                                        String messageBody = matcher.group(MESSAGE_GROUP);\n[INVOKE] [VAR] \t                                        String filename = matcher.group(FILENAME_GROUP);\n[INVOKE] [VAR] \t                                        String lineStr = matcher.group(LINE_GROUP);\n\n\n\n[INVOKE] \t                                        if (!NO_SOURCE_FILE.equals(filename)) {\n[INVOKE] \t                                            createMarker(filename, Integer.parseInt(lineStr), messageBody);\n\t                                        }\n\t                                    } else {\n\n\t                                    }\n\t                                }\n\t                            }\n\t                        }\n\t                    }\n\t\t\t\t\t}\n    \t\t\t}\n\t\t    } catch (Exception e) {\n\t\t        throw new WorkbenchException(\n[INVOKE] \t\t        \t\tString.format(\"Could not visit: %s.\\nDid you kill the project's JVM during the build?\", clojureLibs), e);\n\t\t    }\n\t\t}\n\t}\n\t\n\t\n[INVOKE] [VAR] \tprivate static final Pattern ERROR_MESSAGE_PATTERN = Pattern.compile(\"^(java.lang.Exception: )?(.*)\\\\((.+):(\\\\d+)\\\\)$\");\n[VAR] \tprivate static final int MESSAGE_GROUP = 2;\n[VAR] \tprivate static final int FILENAME_GROUP = 3;\n[VAR] \tprivate static final int LINE_GROUP = 4;\n[VAR] \tprivate static final String NO_SOURCE_FILE = \"NO_SOURCE_FILE\";\n\t\n[METH] \tpublic boolean visit(IResource resource) throws CoreException {\n\t\tif (resource instanceof IFile) {\n[INVOKE] [VAR] \t\t\tString maybeLibName = ClojureCore.findMaybeLibNamespace(\n[INVOKE] \t\t\t\t\t(IFile) resource, currentSrcFolder.getKey().getFullPath());\n\t\t\tif (maybeLibName != null) {\n[INVOKE] \t\t\t\tclojureLibs.add(maybeLibName);\n\n\t\t\t} else {\n\n\t\t\t}\n\t\t}\n\t\treturn true;\n\t}\n\t\n[METH] \tprivate void createMarker(final String filename, final int line, final String message) {\n\t\ttry {\n\n[INVOKE] \t\t\tfor (IFolder srcFolder: srcFolders.keySet()) {\n[INVOKE] \t\t\t\tsrcFolder.accept(new IResourceVisitor() {\n[METH] \t\t\t\t\tpublic boolean visit(IResource resource) throws CoreException {\n[INVOKE] \t\t\t\t\t\tif (resource.getType() == IResource.FILE) {\n\n[INVOKE] \t\t\t\t\t\t\tif (resource.getName().equals(filename)) {\n[VAR] \t\t\t\t\t\t\t\tMap attrs = new HashMap();\n[INVOKE] \t\t\t\t\t\t\t\tMarkerUtilities.setLineNumber(attrs, line);\n[INVOKE] \t\t\t\t\t\t\t\tMarkerUtilities.setMessage(attrs, message);\n[INVOKE] \t\t\t\t\t\t\t\tattrs.put(IMarker.SEVERITY, IMarker.SEVERITY_ERROR);\n[INVOKE] \t\t\t\t\t\t\t\tMarkerUtilities.createMarker(resource, attrs, ClojureBuilder.CLOJURE_COMPILER_PROBLEM_MARKER_TYPE);\n\t\t\t\t\t\t\t\t\n\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t\treturn true;\n\t\t\t\t\t}\n\t\t\t\t});\n\t\t\t}\n\t\t} catch (CoreException e) {\n[INVOKE] \t\t\tCCWPlugin.logError(\"error while creating marker for file : \" + filename + \" at line \" + line \n\t\t\t\t\t+ \" with message :'\" + message + \"'\", e);\n\t\t}\n\t}\n\t\n[METH] \tpublic String[] getClojureLibs() {\n[INVOKE] \t\treturn clojureLibs.toArray(new String[clojureLibs.size()]);\n\t}\n\n\t\n[METH] \tpublic void setSrcFolder(Map.Entry<IFolder, IFolder> srcFolder) {\n\t\tthis.currentSrcFolder = srcFolder;\n\t}\n\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-31T17:57:35.905660"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9129616022109985,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.00514620915055275,
+      "Adapter": 0.0022694591898471117,
+      "Builder": 0.9129616022109985,
+      "Decorator": 0.001141347805969417,
+      "Facade": 0.009067189879715443,
+      "FactoryMethod": 0.0008278713212348521,
+      "Memento": 0.0015800697728991508,
+      "None": 0.003920727409422398,
+      "Observer": 0.0007354467525146902,
+      "Prototype": 0.001892284955829382,
+      "Proxy": 0.0027853366918861866,
+      "Singleton": 0.0011185716139152646,
+      "Visitor": 0.056553930044174194
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcc",
+      "w",
+      "builder",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "re",
+      "gex",
+      "Mat",
+      "cher",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "re",
+      "gex",
+      "Pattern",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "older",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IM",
+      "ark",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Vis",
+      "itor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "ui",
+      "Work",
+      "bench",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "ui",
+      "text",
+      "editor",
+      "Mark",
+      "er",
+      "Ut",
+      "ilities",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcc",
+      "w",
+      "CC",
+      "W",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġcc",
+      "w",
+      "Cl",
+      "ojure",
+      "Core",
+      "Ċ",
+      "import",
+      "Ġcc",
+      "w",
+      "ed",
+      "itors",
+      "cl",
+      "ojure",
+      "Comp",
+      "ile",
+      "Lib",
+      "Action",
+      "Ċ",
+      "import",
+      "Ġcl",
+      "ojure",
+      "tools",
+      "n",
+      "repl",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġcl",
+      "ojure",
+      "tools",
+      "n",
+      "repl",
+      "Connection",
+      "Response",
+      "ĊĊ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠClojure",
+      "Vis",
+      "itor",
+      "Ġimplements",
+      "ĠI",
+      "Resource",
+      "Vis",
+      "itor",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠMap",
+      "Entry",
+      "IF",
+      "older",
+      "ĠIF",
+      "older",
+      "Ġcurrent",
+      "S",
+      "rc",
+      "Folder",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "ĠMap",
+      "IF",
+      "older",
+      "ĠIF",
+      "older",
+      "Ġsrc",
+      "F",
+      "old",
+      "ers",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "Ġfinal",
+      "ĠList",
+      "String",
+      "Ġcl",
+      "ojure",
+      "Lib",
+      "s",
+      "Ġnew",
+      "ĠArray",
+      "List",
+      "String",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "Ġfinal",
+      "ĠConnection",
+      "Ġrepl",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "[METH]",
+      "ĉ",
+      "public",
+      "ĠClojure",
+      "Vis",
+      "itor",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "repl",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "[METH]",
+      "ĉ",
+      "public",
+      "ĠClojure",
+      "Vis",
+      "itor",
+      "Connection",
+      "Ġrepl",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "repl",
+      "Ġrepl",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "[METH]",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġvisit",
+      "Map",
+      "IF",
+      "older",
+      "ĠIF",
+      "older",
+      "Ġsrc",
+      "F",
+      "old",
+      "ers",
+      "Ġthrows",
+      "ĠCore",
+      "Exception",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "src",
+      "F",
+      "old",
+      "ers",
+      "Ġnew",
+      "ĠHash",
+      "Map",
+      "IF",
+      "older",
+      "ĠIF",
+      "older",
+      "src",
+      "F",
+      "old",
+      "ers",
+      "Ċ",
+      "[INVOKE]",
+      "Ġfor",
+      "Map",
+      "Entry",
+      "IF",
+      "older",
+      "ĠIF",
+      "older",
+      "Ġsrc",
+      "Folder",
+      "Entry",
+      "Ġsrc",
+      "F",
+      "old",
+      "ers",
+      "entry",
+      "Set",
+      "Ċ",
+      "[INVOKE]",
+      "ĉ",
+      "set",
+      "S",
+      "rc",
+      "Folder",
+      "src",
+      "Folder",
+      "Entry",
+      "Ċ",
+      "[INVOKE]",
+      "Ġsrc",
+      "Folder",
+      "Entry"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "ccwbuilder",
+        "type": "identifier",
+        "shap_value": 1.2235534785024287
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.525494444929435
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilregexMatcher",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilregexPattern",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": -0.2922528762020836
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecoreresourcesIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecoreresourcesIMarker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": -0.29316420277991784
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecoreresourcesIResourceVisitor",
+        "type": "identifier",
+        "shap_value": 0.44680362079154434
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.09185946779020161
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipseuiWorkbenchException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipseuitexteditorMarkerUtilities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "ccwCCWPlugin",
+        "type": "identifier",
+        "shap_value": 1.8048453532362045
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "ccwClojureCore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "ccweditorsclojureCompileLibAction",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "clojuretoolsnreplConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "clojuretoolsnreplConnectionResponse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "ClojureVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "IResourceVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "MapEntryIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "IFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "currentSrcFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "MapIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "IFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "srcFolders",
+        "type": "identifier",
+        "shap_value": 0.09185946779020161
+      },
+      {
+        "index": 58,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "ListString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "clojureLibs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "ArrayListString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "Connection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "repl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "ClojureVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "repl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "ClojureVisitorConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "repl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "thisrepl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "repl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "visitMapIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "IFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "srcFolders",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "CoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "thissrcFolders",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "HashMapIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "IFoldersrcFolders",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "forMapEntryIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "IFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "srcFolderEntry",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "srcFoldersentrySet",
+        "type": "identifier",
+        "shap_value": 0.09185946779020161
+      },
+      {
+        "index": 98,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "setSrcFoldersrcFolderEntry",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "srcFolderEntry",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwbuilder",
+        "identifier",
+        1.2235534785024287
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.525494444929435
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilregexMatcher",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilregexPattern",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        -0.2922528762020836
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIMarker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        -0.29316420277991784
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceVisitor",
+        "identifier",
+        0.44680362079154434
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.09185946779020161
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseuiWorkbenchException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseuitexteditorMarkerUtilities",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwCCWPlugin",
+        "identifier",
+        1.8048453532362045
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwClojureCore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccweditorsclojureCompileLibAction",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "clojuretoolsnreplConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "clojuretoolsnreplConnectionResponse",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClojureVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IResourceVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapEntryIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "IFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "currentSrcFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "IFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "srcFolders",
+        "identifier",
+        0.09185946779020161
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListString",
+        "identifier",
+        0.0
+      ],
+      [
+        "clojureLibs",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListString",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Connection",
+        "identifier",
+        0.0
+      ],
+      [
+        "repl",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClojureVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "repl",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClojureVisitorConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "repl",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisrepl",
+        "identifier",
+        0.0
+      ],
+      [
+        "repl",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "visitMapIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "IFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "srcFolders",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "CoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "thissrcFolders",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashMapIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "IFoldersrcFolders",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "forMapEntryIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "IFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "srcFolderEntry",
+        "identifier",
+        0.0
+      ],
+      [
+        "srcFoldersentrySet",
+        "identifier",
+        0.09185946779020161
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "setSrcFoldersrcFolderEntry",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "srcFolderEntry",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 3.165363776918781,
+    "syntax_shap_sum": 0.525494444929435,
+    "identifier_count": 47,
+    "syntax_count": 55,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      45,
+      47,
+      50,
+      51,
+      52,
+      55,
+      56,
+      57,
+      61,
+      62,
+      64,
+      68,
+      69,
+      72,
+      73,
+      74,
+      77,
+      78,
+      79,
+      80,
+      84,
+      85,
+      86,
+      88,
+      89,
+      91,
+      92,
+      94,
+      95,
+      96,
+      97,
+      99,
+      101
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      43,
+      44,
+      46,
+      48,
+      49,
+      53,
+      54,
+      58,
+      59,
+      60,
+      63,
+      65,
+      66,
+      67,
+      70,
+      71,
+      75,
+      76,
+      81,
+      82,
+      83,
+      87,
+      90,
+      93,
+      98,
+      100
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Visitor",
+    "correct": false,
+    "confidence": 0.9129616022109985
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": false
+  }
+}

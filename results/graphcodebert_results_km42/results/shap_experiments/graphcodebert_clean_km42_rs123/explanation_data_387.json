@@ -1,0 +1,1554 @@
+{
+  "sample_index": 387,
+  "sample_metadata": {
+    "original_text": "package com.cloudera.flume.handlers.batch;\n\nimport java.io.ByteArrayOutputStream;\nimport java.io.DataOutput;\nimport java.io.DataOutputStream;\nimport java.io.IOException;\nimport java.nio.ByteBuffer;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.concurrent.CountDownLatch;\nimport java.util.concurrent.TimeUnit;\nimport java.util.concurrent.atomic.AtomicLong;\n\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\n\nimport com.cloudera.flume.conf.Context;\nimport com.cloudera.flume.conf.SinkFactory.SinkDecoBuilder;\nimport com.cloudera.flume.core.Event;\nimport com.cloudera.flume.core.EventImpl;\nimport com.cloudera.flume.core.EventSink;\nimport com.cloudera.flume.core.EventSinkDecorator;\nimport com.cloudera.flume.handlers.hdfs.WriteableEvent;\nimport com.cloudera.flume.reporter.ReportEvent;\nimport com.cloudera.util.Clock;\nimport com.google.common.base.Preconditions;\n\n\npublic class BatchingDecorator<S extends EventSink> extends\n    EventSinkDecorator<S> {\n  protected static final Logger LOG = LoggerFactory\n      .getLogger(BatchingDecorator.class);\n\n  public static final String BATCH_SIZE = \"batchSize\";\n  public static final String BATCH_DATA = \"batchData\";\n\n  \n  public static final String R_TIMEOUTS = \"timeoutBatches\";\n  public static final String R_FILLED = \"filledBatches\";\n  public static final String R_TRIGGERS = \"triggeredBatches\";\n  public static final String R_EMPTY = \"emptyBatches\";\n\n  AtomicLong timeoutCount = new AtomicLong(0);\n  AtomicLong filledCount = new AtomicLong(0);\n  AtomicLong totalCount = new AtomicLong(0);\n  AtomicLong emptyCount = new AtomicLong(0);\n\n  final int maxSize;\n  final int maxLatency;\n\n  List<Event> events;\n  protected long lastBatchTime = 0;\n\n  public BatchingDecorator(S s, int maxSize, int maxLatency) {\n    super(s);\n    this.maxSize = maxSize;\n    this.maxLatency = maxLatency;\n    events = new ArrayList<Event>(maxSize);\n  }\n\n  Event batchevent(List<Event> evts) throws IOException {\n    ByteArrayOutputStream baos = new ByteArrayOutputStream(2 >> 15);\n    DataOutput out = new DataOutputStream(baos);\n    for (Event evt : events) {\n      WriteableEvent we = new WriteableEvent(evt);\n      we.write(out);\n    }\n\n    Event be = new EventImpl(new byte[0]);\n    ByteBuffer b = ByteBuffer.allocate(4);\n    b.putInt(events.size());\n    be.set(BATCH_SIZE, b.array());\n    be.set(BATCH_DATA, baos.toByteArray());\n    return be;\n  }\n\n  public static boolean isBatch(Event e) {\n    return e.get(BATCH_SIZE) != null && e.get(BATCH_DATA) != null;\n  }\n\n  \n  protected void endBatchTimeout() throws IOException, InterruptedException {\n    endBatch();\n    timeoutCount.incrementAndGet();\n\n  }\n\n  protected synchronized void endBatch() throws IOException,\n      InterruptedException {\n    if (events.size() > 0) {\n      Event be = batchevent(events);\n      super.append(be);\n      events.clear();\n    } else {\n      emptyCount.incrementAndGet();\n    }\n    lastBatchTime = Clock.unixTime();\n    totalCount.incrementAndGet();\n  }\n\n  \n  class TimeoutThread extends Thread {\n    final CountDownLatch doneLatch = new CountDownLatch(1);\n    final CountDownLatch startedLatch = new CountDownLatch(1);\n    volatile boolean timeoutThreadDone = false;\n\n    TimeoutThread() {\n      super(\"BatchingDecorator-TimeoutThread\");\n    }\n\n    public synchronized void doShutdown() {\n      timeoutThreadDone = true;\n      interrupt();\n      try {\n        if (!doneLatch.await(maxLatency * 2L, TimeUnit.MILLISECONDS)) {\n          LOG.warn(\"Batch timeout thread did not exit in a timely fashion\");\n        }\n      } catch (InterruptedException e) {\n        LOG.warn(\"Interrupted while waiting for batch timeout thread to finish\");\n      }\n    }\n\n    public synchronized void doStart() {\n      timeoutThreadDone = false;\n      this.start();\n      try {\n        if (!startedLatch.await(maxLatency * 2L, TimeUnit.MILLISECONDS)) {\n          LOG.warn(\"Batch timeout thread did not start in a timely fashion\");\n        }\n      } catch (InterruptedException e) {\n        LOG.warn(\"Interrupted while waiting for batch timeout thread to start\");\n      }\n    }\n\n    public void run() {\n      startedLatch.countDown();\n      lastBatchTime = Clock.unixTime();\n      while (!timeoutThreadDone) {\n        long now = Clock.unixTime();\n        long msUntilTimeout = 0;\n        synchronized (this) {\n          msUntilTimeout = lastBatchTime + maxLatency - now;\n        }\n        if (msUntilTimeout > 0) {\n          try {\n            LOG.debug(\"Batching timeout sleeping for \" + msUntilTimeout + \"ms\");\n            Clock.sleep(msUntilTimeout);\n          } catch (InterruptedException e) {\n            LOG.warn(\"TimeoutThread interrupted\", e);\n          }\n          continue;\n        }\n        try {\n          endBatchTimeout();\n        } catch (IOException e) {\n          LOG.error(\"IOException when ending batch!\", e);\n          timeoutThreadDone = true;\n        } catch (InterruptedException e) {\n          \n          LOG.error(\"Interrupted exception when ending batch\", e);\n          timeoutThreadDone = true;\n        }\n      }\n      doneLatch.countDown();\n    }\n  }\n\n  protected TimeoutThread timeoutThread = null;\n\n  @Override\n  public void open() throws IOException, InterruptedException {\n    \n    super.open();\n    if (maxLatency > 0) {\n      timeoutThread = new TimeoutThread();\n      timeoutThread.doStart();\n    }\n  }\n\n  \n  @Override\n  public synchronized void append(Event e) throws IOException,\n      InterruptedException {\n    events.add(e);\n    if (events.size() >= maxSize) {\n      \n      endBatch();\n      filledCount.incrementAndGet();\n    }\n  }\n\n  @Override\n  public void close() throws IOException, InterruptedException {\n    \n\n    \n    endBatch();\n    if (timeoutThread != null) {\n      timeoutThread.doShutdown();\n    }\n    super.close();\n  }\n\n  @Override\n  public ReportEvent getMetrics() {\n    ReportEvent rpt = super.getMetrics();\n    rpt.setLongMetric(R_TIMEOUTS, timeoutCount.get());\n    rpt.setLongMetric(R_FILLED, filledCount.get());\n    rpt.setLongMetric(R_TRIGGERS, totalCount.get());\n    rpt.setLongMetric(R_EMPTY, emptyCount.get());\n    return rpt;\n  }\n\n  public static SinkDecoBuilder builder() {\n    return new SinkDecoBuilder() {\n      @Override\n      public EventSinkDecorator<EventSink> build(Context context,\n          String... argv) {\n        Preconditions.checkArgument(argv.length >= 1 && argv.length < 3,\n            \"usage: batch(factor [,maxlatencymillis])\");\n        int factor = Integer.parseInt(argv[0]);\n        int latency = 0;\n        if (argv.length >= 2)\n          latency = Integer.parseInt(argv[1]);\n        return new BatchingDecorator<EventSink>(null, factor, latency);\n      }\n    };\n  }\n\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-29T19:44:59.054340"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.44691377878189087,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.03440936654806137,
+      "Adapter": 0.007944140583276749,
+      "Builder": 0.09986002743244171,
+      "Decorator": 0.015602738596498966,
+      "Facade": 0.44691377878189087,
+      "FactoryMethod": 0.1458757519721985,
+      "Memento": 0.006439422257244587,
+      "None": 0.15049508213996887,
+      "Observer": 0.005976723041385412,
+      "Prototype": 0.011504784226417542,
+      "Proxy": 0.028275545686483383,
+      "Singleton": 0.034180186688899994,
+      "Visitor": 0.012522494420409203
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "hand",
+      "lers",
+      "batch",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Byte",
+      "Array",
+      "Output",
+      "Stream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Data",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Data",
+      "Output",
+      "Stream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "n",
+      "io",
+      "Byte",
+      "Buffer",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Count",
+      "Down",
+      "L",
+      "atch",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Time",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "atomic",
+      "At",
+      "omic",
+      "Long",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "s",
+      "lf",
+      "4",
+      "j",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "s",
+      "lf",
+      "4",
+      "j",
+      "Log",
+      "ger",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "conf",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "conf",
+      "S",
+      "ink",
+      "Factory",
+      "S",
+      "ink",
+      "Dec",
+      "o",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "S",
+      "ink",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "core",
+      "Event",
+      "S",
+      "ink",
+      "Dec",
+      "or",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "hand",
+      "lers",
+      "h",
+      "df",
+      "s",
+      "Write",
+      "able",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "fl",
+      "ume",
+      "re",
+      "porter",
+      "Report",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "cl",
+      "ou",
+      "der",
+      "a",
+      "util",
+      "Clock",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "base",
+      "Pre",
+      "cond",
+      "itions",
+      "ĊĊ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠB",
+      "atching",
+      "Dec",
+      "or",
+      "ator",
+      "S",
+      "Ġextends",
+      "ĠEvent",
+      "S",
+      "ink",
+      "Ġextends",
+      "Ċ",
+      "ĠEvent",
+      "S",
+      "ink",
+      "Dec",
+      "or",
+      "ator",
+      "S",
+      "Ċ",
+      "Ġprotected",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLog",
+      "ger",
+      "ĠLOG",
+      "ĠLog",
+      "ger",
+      "Factory",
+      "Ċ",
+      "get",
+      "Log",
+      "ger",
+      "B",
+      "atching",
+      "Dec",
+      "or",
+      "ator",
+      "class",
+      "ĊĊ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠB",
+      "ATCH",
+      "SIZE",
+      "batch",
+      "Size",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠB",
+      "ATCH",
+      "DATA",
+      "batch",
+      "Data",
+      "ĊĊ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "TIME",
+      "OU",
+      "TS",
+      "timeout",
+      "B",
+      "atches",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "F",
+      "ILL",
+      "ED",
+      "filled",
+      "B",
+      "atches",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "TR",
+      "IG",
+      "G",
+      "ERS",
+      "tr",
+      "ig",
+      "gered",
+      "B",
+      "atches",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠR",
+      "EMP",
+      "TY",
+      "empty",
+      "B",
+      "atches",
+      "ĊĊ",
+      "ĠAtomic",
+      "Long",
+      "Ġtimeout",
+      "Count",
+      "Ġnew",
+      "ĠAtomic",
+      "Long",
+      "0",
+      "Ċ",
+      "ĠAtomic"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "comclouderaflumehandlersbatch",
+        "type": "identifier",
+        "shap_value": -0.05975248315026197
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioByteArrayOutputStream",
+        "type": "syntax",
+        "shap_value": 0.19115905770834588
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioDataOutput",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javaioDataOutputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javanioByteBuffer",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilconcurrentCountDownLatch",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javautilconcurrentTimeUnit",
+        "type": "syntax",
+        "shap_value": -0.047499262807299956
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javautilconcurrentatomicAtomicLong",
+        "type": "syntax",
+        "shap_value": -0.07258415233471284
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgslf4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgslf4jLoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.014180101374094214
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "comclouderaflumeconfContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "comclouderaflumeconfSinkFactorySinkDecoBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "comclouderaflumecoreEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "comclouderaflumecoreEventImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "comclouderaflumecoreEventSink",
+        "type": "identifier",
+        "shap_value": -0.04749926280729994
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "comclouderaflumecoreEventSinkDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "comclouderaflumehandlershdfsWriteableEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "comclouderaflumereporterReportEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "comclouderautilClock",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "comgooglecommonbasePreconditions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "BatchingDecoratorS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "EventSink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "EventSinkDecoratorS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "LoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "getLoggerBatchingDecoratorclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "BATCHSIZEbatchSize",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.005610592362393498
+      },
+      {
+        "index": 66,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "BATCHDATAbatchData",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "RTIMEOUTStimeoutBatches",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "RFILLEDfilledBatches",
+        "type": "identifier",
+        "shap_value": -0.05357949112495428
+      },
+      {
+        "index": 80,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "RTRIGGERStriggeredBatches",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "REMPTYemptyBatches",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "AtomicLong",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "timeoutCount",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "AtomicLong0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "Atomic",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumehandlersbatch",
+        "identifier",
+        -0.05975248315026197
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioByteArrayOutputStream",
+        "syntax",
+        0.19115905770834588
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioDataOutput",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioDataOutputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanioByteBuffer",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentCountDownLatch",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentTimeUnit",
+        "syntax",
+        -0.047499262807299956
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentatomicAtomicLong",
+        "syntax",
+        -0.07258415233471284
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLoggerFactory",
+        "identifier",
+        0.014180101374094214
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumeconfContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumeconfSinkFactorySinkDecoBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEventImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEventSink",
+        "identifier",
+        -0.04749926280729994
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumecoreEventSinkDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumehandlershdfsWriteableEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderaflumereporterReportEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comclouderautilClock",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommonbasePreconditions",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "BatchingDecoratorS",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "EventSink",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "EventSinkDecoratorS",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggerFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "getLoggerBatchingDecoratorclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BATCHSIZEbatchSize",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.005610592362393498
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BATCHDATAbatchData",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RTIMEOUTStimeoutBatches",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RFILLEDfilledBatches",
+        "identifier",
+        -0.05357949112495428
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RTRIGGERStriggeredBatches",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "REMPTYemptyBatches",
+        "identifier",
+        0.0
+      ],
+      [
+        "AtomicLong",
+        "identifier",
+        0.0
+      ],
+      [
+        "timeoutCount",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "AtomicLong0",
+        "identifier",
+        0.0
+      ],
+      [
+        "Atomic",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.14665113570842198,
+    "syntax_shap_sum": 0.07668623492872657,
+    "identifier_count": 30,
+    "syntax_count": 65,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      48,
+      50,
+      52,
+      56,
+      57,
+      58,
+      59,
+      64,
+      69,
+      74,
+      79,
+      84,
+      89,
+      90,
+      91,
+      93,
+      94
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      47,
+      49,
+      51,
+      53,
+      54,
+      55,
+      60,
+      61,
+      62,
+      63,
+      65,
+      66,
+      67,
+      68,
+      70,
+      71,
+      72,
+      73,
+      75,
+      76,
+      77,
+      78,
+      80,
+      81,
+      82,
+      83,
+      85,
+      86,
+      87,
+      88,
+      92
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Decorator",
+    "correct": false,
+    "confidence": 0.44691377878189087
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": false
+  }
+}

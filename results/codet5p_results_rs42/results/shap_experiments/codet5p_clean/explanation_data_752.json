@@ -1,0 +1,1502 @@
+{
+  "sample_index": 752,
+  "sample_metadata": {
+    "original_text": "package org.apache.cxf.binding.coloc;\n\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.SortedSet;\nimport java.util.TreeSet;\nimport java.util.logging.Level;\nimport java.util.logging.Logger;\n\nimport javax.xml.namespace.QName;\nimport javax.xml.transform.Source;\n\nimport org.apache.cxf.Bus;\nimport org.apache.cxf.BusFactory;\nimport org.apache.cxf.binding.Binding;\nimport org.apache.cxf.common.classloader.ClassLoaderUtils;\nimport org.apache.cxf.common.classloader.ClassLoaderUtils.ClassLoaderHolder;\nimport org.apache.cxf.common.logging.LogUtils;\nimport org.apache.cxf.endpoint.Endpoint;\nimport org.apache.cxf.interceptor.Interceptor;\nimport org.apache.cxf.interceptor.InterceptorChain;\nimport org.apache.cxf.message.Exchange;\nimport org.apache.cxf.message.ExchangeImpl;\nimport org.apache.cxf.message.Message;\nimport org.apache.cxf.message.MessageImpl;\nimport org.apache.cxf.phase.Phase;\nimport org.apache.cxf.phase.PhaseManager;\nimport org.apache.cxf.service.Service;\nimport org.apache.cxf.service.model.BindingInfo;\nimport org.apache.cxf.service.model.BindingOperationInfo;\nimport org.apache.cxf.service.model.MessageInfo;\nimport org.apache.cxf.service.model.OperationInfo;\nimport org.apache.cxf.transport.ChainInitiationObserver;\n\npublic class ColocMessageObserver extends ChainInitiationObserver {\n    private static final Logger LOG = LogUtils.getL7dLogger(ColocMessageObserver.class);\n    private static final String COLOCATED = Message.class.getName() + \".COLOCATED\";\n    private ClassLoader loader;\n    public ColocMessageObserver(Endpoint endpoint, Bus bus) {\n        super(endpoint, bus);\n        loader = bus.getExtension(ClassLoader.class);\n    }\n\n    public void onMessage(Message m) {\n        Bus origBus = BusFactory.getAndSetThreadDefaultBus(bus);\n        ClassLoaderHolder origLoader = null;\n        try {\n            if (loader != null) {\n                origLoader = ClassLoaderUtils.setThreadContextClassloader(loader);\n            }\n            if (LOG.isLoggable(Level.FINER)) {\n                LOG.finer(\"Processing Message at collocated endpoint.  Request message: \" + m);\n            }\n            Exchange ex = new ExchangeImpl();\n            setExchangeProperties(ex, m);\n            \n            Message inMsg = endpoint.getBinding().createMessage();\n            MessageImpl.copyContent(m, inMsg);\n            \n            \n            \n            inMsg.putAll(m);\n    \n            inMsg.put(COLOCATED, Boolean.TRUE);\n            inMsg.put(Message.REQUESTOR_ROLE, Boolean.FALSE);\n            inMsg.put(Message.INBOUND_MESSAGE, Boolean.TRUE);\n            OperationInfo oi = ex.get(OperationInfo.class);\n            if (oi != null) {\n                inMsg.put(MessageInfo.class, oi.getInput());\n            }\n            ex.setInMessage(inMsg);\n            inMsg.setExchange(ex);\n            \n            if (LOG.isLoggable(Level.FINEST)) {\n                LOG.finest(\"Build inbound interceptor chain.\");\n            }\n    \n            \n            SortedSet<Phase> phases = new TreeSet<Phase>(bus.getExtension(PhaseManager.class).getInPhases());\n            ColocUtil.setPhases(phases, Phase.USER_LOGICAL, Phase.INVOKE);\n            InterceptorChain chain = ColocUtil.getInInterceptorChain(ex, phases);\n            chain.add(addColocInterceptors());\n            inMsg.setInterceptorChain(chain);\n    \n            \n            OperationInfo soi = m.getExchange().get(OperationInfo.class);\n            if (soi != null && oi != null) {\n                if (ColocUtil.isAssignableOperationInfo(soi, Source.class) \n                    && !ColocUtil.isAssignableOperationInfo(oi, Source.class)) {\n                    \n                    ColocUtil.convertSourceToObject(inMsg);\n                } else if (ColocUtil.isAssignableOperationInfo(oi, Source.class) \n                    && !ColocUtil.isAssignableOperationInfo(soi, Source.class)) {\n                    \n                    ColocUtil.convertObjectToSource(inMsg);\n                }\n            }\n            chain.doIntercept(inMsg);\n            if (soi != null && oi != null) {\n                if (ColocUtil.isAssignableOperationInfo(soi, Source.class) \n                    && !ColocUtil.isAssignableOperationInfo(oi, Source.class)\n                    && ex.getOutMessage() != null) {\n                    \n                    ColocUtil.convertObjectToSource(ex.getOutMessage());\n                } else if (ColocUtil.isAssignableOperationInfo(oi, Source.class) \n                    && !ColocUtil.isAssignableOperationInfo(soi, Source.class)\n                    && ex.getOutMessage() != null) {\n                    \n                    ColocUtil.convertSourceToObject(ex.getOutMessage());\n                }\n            }\n            \n            setOutBoundMessage(ex, m.getExchange());\n        } finally {\n            if (origBus != bus) {\n                BusFactory.setThreadDefaultBus(origBus);\n            }\n            if (origLoader != null) {\n                origLoader.reset();\n            }\n        }\n    }\n    \n    protected void setOutBoundMessage(Exchange from, Exchange to) {\n        if (from.getOutFaultMessage() != null) {\n            to.setInFaultMessage(from.getOutFaultMessage());\n        } else {\n            to.setInMessage(from.getOutMessage());\n        }\n    }\n    \n    protected void setExchangeProperties(Exchange exchange, Message m) {\n        exchange.put(Bus.class, bus);\n        exchange.put(Endpoint.class, endpoint);\n        exchange.put(Service.class, endpoint.getService());\n        exchange.put(Binding.class, endpoint.getBinding());\n\n        \n        QName opName = (QName) m.get(Message.WSDL_OPERATION);\n        BindingInfo bi = endpoint.getEndpointInfo().getBinding();\n        BindingOperationInfo boi = bi.getOperation(opName);\n        if (boi != null && boi.isUnwrapped()) {\n            boi = boi.getWrappedOperation();\n        }\n        \n        exchange.put(BindingInfo.class, bi);\n        exchange.put(BindingOperationInfo.class, boi);\n        exchange.put(OperationInfo.class, boi.getOperationInfo());\n    }\n    \n    protected List<Interceptor<? extends Message>> addColocInterceptors() {\n        List<Interceptor<? extends Message>> list = new ArrayList<Interceptor<? extends Message>>();\n        list.add(new ColocInInterceptor());\n        return list;\n    }\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T03:38:02.169959"
+  },
+  "prediction": {
+    "predicted_pattern": "Observer",
+    "confidence": 0.9872881174087524,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.00026047343271784484,
+      "Adapter": 0.0006306864670477808,
+      "Builder": 0.000433967390563339,
+      "Decorator": 0.0008910829201340675,
+      "Facade": 0.002672947011888027,
+      "FactoryMethod": 0.0004488179984036833,
+      "Memento": 0.0006675892509520054,
+      "None": 0.00031825853511691093,
+      "Observer": 0.9872881174087524,
+      "Prototype": 0.0023608915507793427,
+      "Proxy": 0.002345896093174815,
+      "Singleton": 0.00125882588326931,
+      "Visitor": 0.0004223645955789834
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "col",
+      "oc",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Sorted",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Tree",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "logging",
+      "Level",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "logging",
+      "Logger",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "xml",
+      "namespace",
+      "QName",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "xml",
+      "transform",
+      "Source",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "Bus",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "Bus",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "Binding",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "common",
+      "class",
+      "loader",
+      "ClassLoader",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "common",
+      "class",
+      "loader",
+      "ClassLoader",
+      "Utils",
+      "ClassLoader",
+      "Holder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "common",
+      "logging",
+      "Log",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "endpoint",
+      "Endpoint",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "inter",
+      "ceptor",
+      "Interceptor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "inter",
+      "ceptor",
+      "Interceptor",
+      "Chain",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "message",
+      "Exchange",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "message",
+      "Exchange",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "message",
+      "Message",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "message",
+      "Message",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "phase",
+      "Phase",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "phase",
+      "Phase",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "service",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "service",
+      "model",
+      "Binding",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "service",
+      "model",
+      "Binding",
+      "Operation",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "service",
+      "model",
+      "Message",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "service",
+      "model",
+      "Operation",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "transport",
+      "Chain",
+      "Init",
+      "iation",
+      "Observer",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠCol",
+      "oc",
+      "Message",
+      "Observer",
+      "Ġextends",
+      "ĠChain",
+      "Init",
+      "iation",
+      "Observer",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLogger",
+      "ĠLOG",
+      "ĠLog",
+      "Utils",
+      "get",
+      "L",
+      "7",
+      "d",
+      "Logger",
+      "Col",
+      "oc",
+      "Message",
+      "Observer",
+      "class",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠCO",
+      "LO",
+      "CATED",
+      "ĠMessage",
+      "class",
+      "getName",
+      "CO",
+      "LO",
+      "CATED",
+      "Ċ",
+      "Ġprivate",
+      "ĠClassLoader",
+      "Ġloader",
+      "Ċ",
+      "Ġpublic",
+      "ĠCol",
+      "oc",
+      "Message",
+      "Observer",
+      "Endpoint",
+      "Ġendpoint",
+      "ĠBus",
+      "Ġbus",
+      "Ċ",
+      "Ġsuper",
+      "endpoint",
+      "Ġbus",
+      "Ċ",
+      "Ġloader",
+      "Ġbus",
+      "get",
+      "Extension",
+      "ClassLoader",
+      "class",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "ĠonMessage",
+      "Message",
+      "Ġm"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachecxfbindingcoloc",
+        "type": "identifier",
+        "shap_value": 2.309310883004806
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilSortedSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilTreeSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilloggingLevel",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilloggingLogger",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javaxxmlnamespaceQName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javaxxmltransformSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachecxfBus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachecxfBusFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachecxfbindingBinding",
+        "type": "identifier",
+        "shap_value": 0.5904389250783793
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachecxfcommonclassloaderClassLoaderUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgapachecxfcommonclassloaderClassLoaderUtilsClassLoaderHolder",
+        "type": "identifier",
+        "shap_value": 0.5904389250783803
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachecxfcommonloggingLogUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgapachecxfendpointEndpoint",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapachecxfinterceptorInterceptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachecxfinterceptorInterceptorChain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachecxfmessageExchange",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachecxfmessageExchangeImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachecxfmessageMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachecxfmessageMessageImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgapachecxfphasePhase",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgapachecxfphasePhaseManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgapachecxfserviceService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgapachecxfservicemodelBindingInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgapachecxfservicemodelBindingOperationInfo",
+        "type": "identifier",
+        "shap_value": 1.3194196864379295
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgapachecxfservicemodelMessageInfo",
+        "type": "identifier",
+        "shap_value": 0.3423871721151268
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgapachecxfservicemodelOperationInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgapachecxftransportChainInitiationObserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "ColocMessageObserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "ChainInitiationObserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "LogUtilsgetL7dLoggerColocMessageObserverclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "COLOCATED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "MessageclassgetNameCOLOCATED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "ClassLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "loader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "ColocMessageObserverEndpoint",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "endpoint",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "Bus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "bus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "superendpoint",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "bus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "loader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "busgetExtensionClassLoaderclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "onMessageMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "m",
+        "type": "identifier",
+        "shap_value": 1.348963524085653
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcoloc",
+        "identifier",
+        2.309310883004806
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSortedSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilTreeSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilloggingLevel",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilloggingLogger",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxxmlnamespaceQName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxxmltransformSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfBus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfBusFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingBinding",
+        "identifier",
+        0.5904389250783793
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcommonclassloaderClassLoaderUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcommonclassloaderClassLoaderUtilsClassLoaderHolder",
+        "identifier",
+        0.5904389250783803
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcommonloggingLogUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfendpointEndpoint",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfinterceptorInterceptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfinterceptorInterceptorChain",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfmessageExchange",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfmessageExchangeImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfmessageMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfmessageMessageImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfphasePhase",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfphasePhaseManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfserviceService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfservicemodelBindingInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfservicemodelBindingOperationInfo",
+        "identifier",
+        1.3194196864379295
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfservicemodelMessageInfo",
+        "identifier",
+        0.3423871721151268
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfservicemodelOperationInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftransportChainInitiationObserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ColocMessageObserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "ChainInitiationObserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LogUtilsgetL7dLoggerColocMessageObserverclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "COLOCATED",
+        "identifier",
+        0.0
+      ],
+      [
+        "MessageclassgetNameCOLOCATED",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClassLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "loader",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "ColocMessageObserverEndpoint",
+        "identifier",
+        0.0
+      ],
+      [
+        "endpoint",
+        "identifier",
+        0.0
+      ],
+      [
+        "Bus",
+        "identifier",
+        0.0
+      ],
+      [
+        "bus",
+        "identifier",
+        0.0
+      ],
+      [
+        "superendpoint",
+        "identifier",
+        0.0
+      ],
+      [
+        "bus",
+        "identifier",
+        0.0
+      ],
+      [
+        "loader",
+        "identifier",
+        0.0
+      ],
+      [
+        "busgetExtensionClassLoaderclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "onMessageMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "m",
+        "identifier",
+        1.348963524085653
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 6.500959115800274,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 43,
+    "syntax_count": 50,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      62,
+      64,
+      68,
+      69,
+      70,
+      75,
+      76,
+      78,
+      79,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      91,
+      92
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      61,
+      63,
+      65,
+      66,
+      67,
+      71,
+      72,
+      73,
+      74,
+      77,
+      80,
+      89,
+      90
+    ],
+    "predicted_pattern": "Observer",
+    "true_pattern": "Observer",
+    "correct": true,
+    "confidence": 0.9872881174087524
+  },
+  "ground_truth": {
+    "true_pattern": "Observer",
+    "correct": true
+  }
+}

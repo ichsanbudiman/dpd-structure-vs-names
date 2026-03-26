@@ -1,0 +1,1920 @@
+{
+  "sample_index": 241,
+  "sample_metadata": {
+    "original_text": "package net.sourceforge.cruisecontrol.builders;\n\nimport java.io.File;\nimport java.io.FileInputStream;\nimport java.io.FileOutputStream;\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map;\n\nimport net.sourceforge.cruisecontrol.Builder;\nimport net.sourceforge.cruisecontrol.CruiseControlException;\nimport net.sourceforge.cruisecontrol.Progress;\nimport net.sourceforge.cruisecontrol.util.EmptyElementFilter;\nimport net.sourceforge.cruisecontrol.util.Util;\nimport net.sourceforge.cruisecontrol.util.ValidationHelper;\n\nimport org.apache.log4j.Logger;\nimport org.jdom.Element;\nimport org.jdom.input.SAXBuilder;\nimport org.xml.sax.SAXException;\nimport org.xml.sax.XMLFilter;\nimport org.xml.sax.helpers.XMLFilterImpl;\n\n[CLASS] public class PhingBuilder extends Builder {\n\n[VAR]     protected static final String DEFAULT_LOGGER = \"phing.listener.XmlLogger\";\n[INVOKE] [VAR]     private static final Logger LOG = Logger.getLogger(PhingBuilder.class);\n\n[VAR]     private String phingWorkingDir = null;\n[VAR]     private String buildFile = \"build.xml\";\n[VAR]     private String target = \"\";\n[VAR]     private String tempFileName = \"log.xml\";\n[VAR]     private String phingScript = \"phing\";\n[VAR]     private String phingHome;\n[VAR]     private boolean useLogger;\n[VAR]     private final List<Property> properties = new ArrayList<Property>();\n[VAR]     private boolean useDebug = false;\n[VAR]     private boolean useQuiet = false;\n[VAR]     private String loggerClassName = DEFAULT_LOGGER;\n[VAR]     private File saveLogDir = null;\n[VAR]     private long timeout = ScriptRunner.NO_TIMEOUT;\n[VAR]     private boolean wasValidated = false;\n\n[METH]     public void validate() throws CruiseControlException {\n        super.validate();\n\n[INVOKE]         ValidationHelper.assertIsSet(buildFile, \"buildfile\", this.getClass());\n[INVOKE]         ValidationHelper.assertIsSet(target, \"target\", this.getClass());\n[INVOKE]         ValidationHelper.assertFalse(useDebug && useQuiet,\n            \"'useDebug' and 'useQuiet' can't be used together\");\n\n        if (!useLogger && (useDebug || useQuiet)) {\n[INVOKE]             LOG.warn(\"usedebug and usequiet are ignored if uselogger is not set to 'true'!\");\n        }\n\n        if (saveLogDir != null) {\n[INVOKE]             ValidationHelper.assertTrue(saveLogDir.isDirectory(), \"'saveLogDir' must exist and be a directory\");\n        }\n\n        if (phingHome != null) {\n[VAR]             final File phingHomeFile = new File(phingHome);\n[INVOKE]             ValidationHelper.assertTrue(phingHomeFile.exists() && phingHomeFile.isDirectory(),\n                \"'phingHome' must exist and be a directory. Expected to find \"\n[INVOKE]                 + phingHomeFile.getAbsolutePath());\n\n[INVOKE] [VAR]             final File phingScriptInPhingHome = new File(findPhingScript(Util.isWindows()));\n[INVOKE]             ValidationHelper.assertTrue(phingScriptInPhingHome.exists() && phingScriptInPhingHome.isFile(),\n                \"'phingHome' must contain an ant execution script. Expected to find \"\n[INVOKE]                 + phingScriptInPhingHome.getAbsolutePath());\n\n[INVOKE]             phingScript = phingScriptInPhingHome.getAbsolutePath();\n        }\n\n        wasValidated = true;\n    }\n\n    \n[METH]     public Element build(final Map<String, String> buildProperties, final Progress progressIn)\n            throws CruiseControlException {\n        \n        if (!wasValidated) {\n            throw new IllegalStateException(\"This builder was never validated.\"\n                 + \" The build method should not be getting called.\");\n        }\n\n[INVOKE]         validateBuildFileExists();\n\n[INVOKE] [VAR]         final Progress progress = getShowProgress() ? progressIn : null;\n        \n        \n\n[VAR]         final PhingScript script = new PhingScript();\n[INVOKE]         script.setBuildProperties(buildProperties);\n[INVOKE]         script.setProperties(properties);\n[INVOKE]         script.setUseLogger(useLogger);\n[INVOKE]         script.setPhingScript(phingScript);\n[INVOKE]         script.setBuildFile(buildFile);\n[INVOKE]         script.setTarget(target);\n[INVOKE]         script.setLoggerClassName(loggerClassName);\n[INVOKE]         script.setTempFileName(tempFileName);\n[INVOKE]         script.setUseDebug(useDebug);\n[INVOKE]         script.setUseQuiet(useQuiet);\n\n[VAR]         final File workingDir = phingWorkingDir != null ? new File(phingWorkingDir) : null;\n\n[INVOKE] [VAR]         final boolean scriptCompleted = new ScriptRunner().runScript(workingDir, script, timeout,\n[INVOKE]                 getBuildOutputConsumer(buildProperties.get(Builder.BUILD_PROP_PROJECTNAME), workingDir, null));\n\n[VAR]         final File logFile = new File(phingWorkingDir, tempFileName);\n[VAR]         final Element buildLogElement;\n        if (!scriptCompleted) {\n[INVOKE]             LOG.warn(\"Build timeout timer of \" + timeout + \" seconds has expired\");\n            buildLogElement = new Element(\"build\");\n[INVOKE]             buildLogElement.setAttribute(\"error\", \"build timeout\");\n            \n            \n[INVOKE]             if (logFile.exists()) {\n                try {\n[INVOKE]                     buildLogElement.setText(Util.readFileToString(logFile));\n                } catch (IOException likely) {\n                }\n            }\n        } else {\n            \n[INVOKE]             buildLogElement = getPhingLogAsElement(logFile);\n[INVOKE]             savePhingLog(logFile);\n[INVOKE]             logFile.delete();\n        }\n        return buildLogElement;\n    }\n    \n[METH]     public Element buildWithTarget(final Map<String, String> properties, final String buildTarget,\n                                   final Progress progress)\n            throws CruiseControlException {\n        \n[VAR]         final String origTarget = target;\n        try {\n            target = buildTarget;\n[INVOKE]             return build(properties, progress);\n        } finally {\n            target = origTarget;\n        }\n    }\n\n[METH]     void validateBuildFileExists() throws CruiseControlException {\n[VAR]         File build = new File(buildFile);\n[INVOKE]         if (!build.isAbsolute() && phingWorkingDir != null) {\n            build = new File(phingWorkingDir, buildFile);\n        }\n[INVOKE]         ValidationHelper.assertExists(build, \"buildfile\", this.getClass());\n    }\n\n\n    \n[METH]     public void setSaveLogDir(String dir) {\n        saveLogDir = null;\n\n[INVOKE]         if (dir != null && !dir.trim().equals(\"\")) {\n[INVOKE]             saveLogDir = new File(dir.trim());\n        }\n    }\n\n[METH]     void savePhingLog(File logFile) {\n        if (saveLogDir == null) {\n            return;\n        }\n\n        try {\n[VAR]             final File newPhingLogFile = new File(saveLogDir, tempFileName);\n[INVOKE]             newPhingLogFile.createNewFile();\n\n[VAR]             final FileInputStream in = new FileInputStream(logFile);\n            try {\n[VAR]                 final FileOutputStream out = new FileOutputStream(newPhingLogFile);\n                try {\n[VAR]                     byte[] buf = new byte[1024];\n[VAR]                     int len;\n[INVOKE]                     while ((len = in.read(buf)) > 0) {\n[INVOKE]                         out.write(buf, 0, len);\n                    }\n\n                } finally {\n[INVOKE]                     out.close();\n                }\n            } finally {\n[INVOKE]                 in.close();\n            }\n        } catch (IOException ioe) {\n[INVOKE]             LOG.error(ioe);\n[INVOKE]             LOG.error(\"Unable to create file: \" + new File(saveLogDir, tempFileName));\n        }\n  }\n\n    \n[METH]     public void setPhingWorkingDir(String dir) {\n        phingWorkingDir = dir;\n    }\n\n    \n[METH]     public void setPhingScript(String phingScript) {\n        this.phingScript = phingScript;\n    }\n\n    \n[METH]     public void setPhingHome(String antHome) {\n        this.phingHome = antHome;\n    }\n\n    \n[METH]     protected String findPhingScript(boolean isWindows) throws CruiseControlException {\n        if (phingHome == null) {\n            throw new CruiseControlException(\"phinghome attribute not set.\");\n        }\n\n        if (isWindows) {\n            return phingHome + \"\\\\bin\\\\phing.bat\";\n        } else {\n            return phingHome + \"/bin/phing\";\n        }\n    }\n\n    \n[METH]     public void setTempFile(String tempFileName) {\n        this.tempFileName = tempFileName;\n    }\n\n    \n[METH]     public void setTarget(String target) {\n        this.target = target;\n    }\n\n    \n[METH]     public void setBuildFile(String buildFile) {\n        this.buildFile = buildFile;\n    }\n\n    \n[METH]     public void setUseLogger(boolean useLogger) {\n        this.useLogger = useLogger;\n    }\n\n[METH]     public Property createProperty() {\n[VAR]         Property property = new Property();\n[INVOKE]         properties.add(property);\n        return property;\n    }\n\n[METH]     protected static Element getPhingLogAsElement(File file) throws CruiseControlException {\n[INVOKE]         if (!file.exists()) {\n[INVOKE]             throw new CruiseControlException(\"phing logfile \" + file.getAbsolutePath() + \" does not exist.\");\n[INVOKE]         } else if (file.length() == 0) {\n[INVOKE]             throw new CruiseControlException(\"phing logfile \" + file.getAbsolutePath()\n                    + \" is empty. Your build probably failed. Check your CruiseControl logs.\");\n        }\n\n        try {\n[VAR]             SAXBuilder builder = new SAXBuilder(\"org.apache.xerces.parsers.SAXParser\");\n\n            \n            \n            \n            \n            \n[VAR]             XMLFilter piFilter = new XMLFilterImpl() {\n[METH]                 public void processingInstruction(String target, String data) throws SAXException {\n[INVOKE]                     if (target.equals(\"xml:stylesheet\")) { target = \"xml-stylesheet\"; }\n                    super.processingInstruction(target, data);\n                }\n            };\n\n            \n[VAR]             XMLFilter emptyTaskFilter = new EmptyElementFilter(\"task\");\n[INVOKE]             emptyTaskFilter.setParent(piFilter);\n[VAR]             XMLFilter emptyMessageFilter = new EmptyElementFilter(\"message\");\n[INVOKE]             emptyMessageFilter.setParent(emptyTaskFilter);\n[INVOKE]             builder.setXMLFilter(emptyMessageFilter);\n[INVOKE]             return builder.build(file).getRootElement();\n        } catch (Exception ee) {\n            if (ee instanceof CruiseControlException) {\n                throw (CruiseControlException) ee;\n            }\n[INVOKE] [VAR]             File saveFile = new File(file.getParentFile(), System.currentTimeMillis() + file.getName());\n[INVOKE]             file.renameTo(saveFile);\n[INVOKE]             throw new CruiseControlException(\"Error reading : \" + file.getAbsolutePath()\n[INVOKE]                     + \".  Saved as : \" + saveFile.getAbsolutePath(), ee);\n        }\n    }\n\n[METH]     public void setUseDebug(boolean debug) {\n        useDebug = debug;\n    }\n\n[METH]     public void setUseQuiet(boolean quiet) {\n        useQuiet = quiet;\n    }\n\n[METH]     public String getLoggerClassName() {\n        return loggerClassName;\n    }\n\n[METH]     public void setLoggerClassName(String string) {\n        loggerClassName = string;\n    }\n\n    \n[METH]     public void setTimeout(long timeout) {\n        this.timeout = timeout;\n    }\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T04:30:04.046246"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.8276470899581909,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0009153178543783724,
+      "Adapter": 0.0021406912710517645,
+      "Builder": 0.8276470899581909,
+      "Decorator": 0.0017260531894862652,
+      "Facade": 0.006882022600620985,
+      "FactoryMethod": 0.0038680676370859146,
+      "Memento": 0.039062969386577606,
+      "None": 0.0035714597906917334,
+      "Observer": 0.06643571704626083,
+      "Prototype": 0.005598783493041992,
+      "Proxy": 0.0042192391119897366,
+      "Singleton": 0.03179504722356796,
+      "Visitor": 0.0061375717632472515
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "builders",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "InputStream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Output",
+      "Stream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "C",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "Progress",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Empty",
+      "Element",
+      "Filter",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Util",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Validation",
+      "Helper",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "log",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "dom",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "dom",
+      "input",
+      "SA",
+      "X",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "xml",
+      "sax",
+      "SA",
+      "X",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "xml",
+      "sax",
+      "XML",
+      "Filter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "xml",
+      "sax",
+      "helpers",
+      "XML",
+      "Filter",
+      "Impl",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠP",
+      "hing",
+      "Builder",
+      "Ġextends",
+      "ĠBuilder",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "Ġprotected",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠDEFAULT",
+      "LOGGER",
+      "ph",
+      "ing",
+      "listener",
+      "Xml",
+      "Logger",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLogger",
+      "ĠLOG",
+      "ĠLogger",
+      "getLogger",
+      "Ph",
+      "ing",
+      "Builder",
+      "class",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġph",
+      "ing",
+      "Working",
+      "Dir",
+      "Ġnull",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġbuild",
+      "File",
+      "build",
+      "xml",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġtarget",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġtemp",
+      "FileName",
+      "log",
+      "xml",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġph",
+      "ing",
+      "Script",
+      "ph",
+      "ing",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġph",
+      "ing",
+      "Home",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġuse",
+      "Logger",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġfinal",
+      "ĠList",
+      "Property",
+      "Ġproperties",
+      "Ġnew",
+      "ĠArray",
+      "List",
+      "Property",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġuse",
+      "Debug",
+      "Ġfalse",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġuse",
+      "Q",
+      "uiet",
+      "Ġfalse",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġlogger",
+      "ClassName",
+      "ĠDEFAULT",
+      "LOGGER",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠFile",
+      "Ġsave",
+      "Log",
+      "Dir",
+      "Ġnull",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġlong",
+      "Ġtimeout",
+      "ĠScript",
+      "Runner",
+      "NO",
+      "TIMEOUT",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġwas",
+      "Validated",
+      "Ġfalse",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "Ġvoid"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "netsourceforgecruisecontrolbuilders",
+        "type": "identifier",
+        "shap_value": 0.1228583710804455
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.33919103538165596
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioFileInputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javaioFileOutputStream",
+        "type": "syntax",
+        "shap_value": 1.3988420277720368
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.08138154194738938
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.21277805947959755
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "netsourceforgecruisecontrolBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "netsourceforgecruisecontrolCruiseControlException",
+        "type": "identifier",
+        "shap_value": 0.08138154194738938
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "netsourceforgecruisecontrolProgress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "netsourceforgecruisecontrolutilEmptyElementFilter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "netsourceforgecruisecontrolutilUtil",
+        "type": "identifier",
+        "shap_value": -0.13019759708785666
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "netsourceforgecruisecontrolutilValidationHelper",
+        "type": "identifier",
+        "shap_value": 0.08138154194738938
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachelog4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgjdomElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgjdominputSAXBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgxmlsaxSAXException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgxmlsaxXMLFilter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgxmlsaxhelpersXMLFilterImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "PhingBuilder",
+        "type": "identifier",
+        "shap_value": -0.04147682913305614
+      },
+      {
+        "index": 44,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "Builder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "DEFAULTLOGGERphinglistenerXmlLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "LoggergetLoggerPhingBuilderclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "phingWorkingDir",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": -0.04147682913305614
+      },
+      {
+        "index": 67,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "buildFilebuildxml",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "target",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "tempFileNamelogxml",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": -0.04147682913305614
+      },
+      {
+        "index": 79,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "phingScriptphing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "phingHome",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "useLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "ListProperty",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "ArrayListProperty",
+        "type": "identifier",
+        "shap_value": 0.08138154194738938
+      },
+      {
+        "index": 96,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "useDebug",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "useQuiet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "loggerClassName",
+        "type": "identifier",
+        "shap_value": -0.04147682913305614
+      },
+      {
+        "index": 110,
+        "token": "DEFAULTLOGGER",
+        "type": "identifier",
+        "shap_value": 0.03155668124510986
+      },
+      {
+        "index": 111,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "File",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "saveLogDir",
+        "type": "identifier",
+        "shap_value": 0.3787271164184984
+      },
+      {
+        "index": 115,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "timeout",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "ScriptRunnerNOTIMEOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "wasValidated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolbuilders",
+        "identifier",
+        0.1228583710804455
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.33919103538165596
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFileInputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFileOutputStream",
+        "syntax",
+        1.3988420277720368
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.08138154194738938
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.21277805947959755
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolCruiseControlException",
+        "identifier",
+        0.08138154194738938
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolProgress",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilEmptyElementFilter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilUtil",
+        "identifier",
+        -0.13019759708785666
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilValidationHelper",
+        "identifier",
+        0.08138154194738938
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachelog4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdomElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdominputSAXBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgxmlsaxSAXException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgxmlsaxXMLFilter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgxmlsaxhelpersXMLFilterImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "PhingBuilder",
+        "identifier",
+        -0.04147682913305614
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "Builder",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "DEFAULTLOGGERphinglistenerXmlLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggergetLoggerPhingBuilderclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "phingWorkingDir",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        -0.04147682913305614
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "buildFilebuildxml",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "target",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "tempFileNamelogxml",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        -0.04147682913305614
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "phingScriptphing",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "phingHome",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "useLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListProperty",
+        "identifier",
+        0.0
+      ],
+      [
+        "properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListProperty",
+        "identifier",
+        0.08138154194738938
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "useDebug",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "useQuiet",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "loggerClassName",
+        "identifier",
+        -0.04147682913305614
+      ],
+      [
+        "DEFAULTLOGGER",
+        "identifier",
+        0.03155668124510986
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "File",
+        "identifier",
+        0.0
+      ],
+      [
+        "saveLogDir",
+        "identifier",
+        0.3787271164184984
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "timeout",
+        "identifier",
+        0.0
+      ],
+      [
+        "ScriptRunnerNOTIMEOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "wasValidated",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.5641355392322529,
+    "syntax_shap_sum": 1.9492390063145675,
+    "identifier_count": 43,
+    "syntax_count": 86,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      43,
+      45,
+      51,
+      57,
+      58,
+      59,
+      63,
+      64,
+      68,
+      72,
+      76,
+      80,
+      84,
+      88,
+      92,
+      93,
+      95,
+      99,
+      100,
+      104,
+      105,
+      109,
+      110,
+      113,
+      114,
+      115,
+      119,
+      120,
+      124,
+      125
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      41,
+      42,
+      44,
+      46,
+      47,
+      48,
+      49,
+      50,
+      52,
+      53,
+      54,
+      55,
+      56,
+      60,
+      61,
+      62,
+      65,
+      66,
+      67,
+      69,
+      70,
+      71,
+      73,
+      74,
+      75,
+      77,
+      78,
+      79,
+      81,
+      82,
+      83,
+      85,
+      86,
+      87,
+      89,
+      90,
+      91,
+      94,
+      96,
+      97,
+      98,
+      101,
+      102,
+      103,
+      106,
+      107,
+      108,
+      111,
+      112,
+      116,
+      117,
+      118,
+      121,
+      122,
+      123,
+      126,
+      127,
+      128
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.8276470899581909
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

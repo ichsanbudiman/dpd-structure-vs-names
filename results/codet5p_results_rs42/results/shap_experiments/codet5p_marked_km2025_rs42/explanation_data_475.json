@@ -1,0 +1,1939 @@
+{
+  "sample_index": 475,
+  "sample_metadata": {
+    "original_text": "package org.apache.activemq.web;\n\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.Collection;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Set;\n\nimport javax.management.MBeanServerConnection;\nimport javax.management.MBeanServerInvocationHandler;\nimport javax.management.MalformedObjectNameException;\nimport javax.management.ObjectName;\nimport javax.management.QueryExp;\nimport javax.management.remote.JMXConnector;\nimport javax.management.remote.JMXConnectorFactory;\nimport javax.management.remote.JMXServiceURL;\n\nimport org.apache.activemq.broker.jmx.BrokerViewMBean;\nimport org.apache.activemq.broker.jmx.ManagementContext;\nimport org.apache.activemq.broker.jmx.QueueViewMBean;\nimport org.apache.activemq.command.ActiveMQDestination;\nimport org.apache.activemq.web.config.WebConsoleConfiguration;\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\n\n\n[CLASS] public class RemoteJMXBrokerFacade extends BrokerFacadeSupport {\n    \n[INVOKE] [VAR]     private static final transient Logger LOG = LoggerFactory.getLogger(RemoteJMXBrokerFacade.class);\n    \n[VAR]     private String brokerName;\n[VAR]     private JMXConnector connector;\n[VAR]     private WebConsoleConfiguration configuration;\n\n[METH]     public void setBrokerName(String brokerName) {\n        this.brokerName = brokerName;\n    }\n\n[METH]     public WebConsoleConfiguration getConfiguration() {\n\t\treturn configuration;\n\t}\n\n[METH] \tpublic void setConfiguration(WebConsoleConfiguration configuration) {\n\t\tthis.configuration = configuration;\n\t}\n\n\t\n[METH]     public void shutdown() {\n[INVOKE]         closeConnection();\n    }\n    \n[METH]     private ObjectName getBrokerObjectName(MBeanServerConnection connection)\n\t\t\tthrows IOException, MalformedObjectNameException {\n[INVOKE] [VAR] \t\tSet<ObjectName> brokers = findBrokers(connection);\n[INVOKE] \t\tif (brokers.size() == 0) {\n\t\t\tthrow new IOException(\"No broker could be found in the JMX.\");\n\t\t}\n[INVOKE] [VAR] \t\tObjectName name = brokers.iterator().next();\n\t\treturn name;\n\t}\n\n[METH]     public BrokerViewMBean getBrokerAdmin() throws Exception {\n[INVOKE] [VAR]         MBeanServerConnection connection = getMBeanServerConnection();\n\n[INVOKE] [VAR]         Set brokers = findBrokers(connection);\n[INVOKE]         if (brokers.size() == 0) {\n            throw new IOException(\"No broker could be found in the JMX.\");\n        }\n[INVOKE] [VAR]         ObjectName name = (ObjectName)brokers.iterator().next();\n[INVOKE] [VAR]         BrokerViewMBean mbean = (BrokerViewMBean)MBeanServerInvocationHandler.newProxyInstance(connection, name, BrokerViewMBean.class, true);\n        return mbean;\n    }\n\n[METH]     public String getBrokerName() throws Exception,\n\t\t\tMalformedObjectNameException {\n[INVOKE]         return getBrokerAdmin().getBrokerName();\n    }\n    \n[METH]     protected MBeanServerConnection getMBeanServerConnection() throws Exception {\n[VAR]         JMXConnector connector = this.connector;\n[INVOKE]         if (isConnectionActive(connector)) {\n[INVOKE]             return connector.getMBeanServerConnection();\n        }\n\n        synchronized (this) {\n[INVOKE]             closeConnection();\n\n[INVOKE]             LOG.debug(\"Creating a new JMX-Connection to the broker\");\n[INVOKE]             this.connector = createConnection();\n[INVOKE]             return this.connector.getMBeanServerConnection();\n        }\n    }\n\n[METH]     protected boolean isConnectionActive(JMXConnector connector) {\n        if (connector == null) {\n            return false;\n        }\n\n        try {\n[INVOKE] [VAR]             MBeanServerConnection connection = connector.getMBeanServerConnection();\n[INVOKE] [VAR]             int brokerCount = findBrokers(connection).size();\n            return brokerCount > 0;\n        } catch (Exception e) {\n            return false;\n        }\n    }\n\n[METH]     protected JMXConnector createConnection() {\n\n[VAR]         Map<String, Object> env = new HashMap<String, Object>();\n[INVOKE] \t\tif (this.configuration.getJmxUser() != null) {\n[INVOKE] \t\t\tenv.put(\"jmx.remote.credentials\", new String[] {\n[INVOKE] \t\t\t\t\tthis.configuration.getJmxUser(),\n[INVOKE] \t\t\t\t\tthis.configuration.getJmxPassword() });\n\t\t}\n[INVOKE] [VAR]         Collection<JMXServiceURL> jmxUrls = this.configuration.getJmxUrls();\n\n[VAR]         Exception exception = null;\n\t\tfor (JMXServiceURL url : jmxUrls) {\n\t\t\ttry {\n[INVOKE] [VAR] \t\t\t\tJMXConnector connector = JMXConnectorFactory.connect(url, env);\n[INVOKE] \t\t\t\tconnector.connect();\n[INVOKE] [VAR] \t\t\t\tMBeanServerConnection connection = connector\n\t\t\t\t\t\t.getMBeanServerConnection();\n\n[INVOKE] [VAR] \t\t\t\tSet<ObjectName> brokers = findBrokers(connection);\n[INVOKE] \t\t\t\tif (brokers.size() > 0) {\n[INVOKE] \t\t\t\t\tLOG.info(\"Connected via JMX to the broker at \" + url);\n\t\t\t\t\treturn connector;\n\t\t\t\t}\n\t\t\t} catch (Exception e) {\n\t\t\t\t\n\t\t\t\texception = e;\n\t\t\t}\n\t\t}\n\t\tif (exception != null) {\n\t\t\tif (exception instanceof RuntimeException) {\n\t\t\t\tthrow (RuntimeException) exception;\n\t\t\t} else {\n\t\t\t\tthrow new RuntimeException(exception);\n\t\t\t}\n\t\t}\n\t\tthrow new IllegalStateException(\"No broker is found at any of the \"\n[INVOKE] \t\t\t\t+ jmxUrls.size() + \" configured urls\");\n\t}\n\n[METH]     protected synchronized void closeConnection() {\n        if (connector != null) {\n            try {\n[INVOKE]                 LOG.debug(\"Closing a connection to a broker (\" + connector.getConnectionId() + \")\");\n\n[INVOKE]                 connector.close();\n            } catch (IOException e) {\n                \n                \n            }\n        }\n    }\n\n\t\n\t@SuppressWarnings(\"unchecked\")\n[METH] \tprotected Set<ObjectName> findBrokers(MBeanServerConnection connection)\n\t\t\tthrows IOException, MalformedObjectNameException {\n[VAR] \t\tObjectName name;\n\t\tif (this.brokerName == null) {\n\t\t\tname = new ObjectName(\"org.apache.activemq:Type=Broker,*\");\n\t\t} else {\n\t\t\tname = new ObjectName(\"org.apache.activemq:BrokerName=\"\n\t\t\t\t\t+ this.brokerName + \",Type=Broker\");\n\t\t}\n\n[INVOKE] [VAR] \t\tSet<ObjectName> brokers = connection.queryNames(name, null);\n\t\treturn brokers;\n\t}\n\t\n[METH] \tpublic void purgeQueue(ActiveMQDestination destination) throws Exception {\n[INVOKE] [VAR] \t\tQueueViewMBean queue = getQueue(destination.getPhysicalName());\n[INVOKE] \t\tqueue.purge();\n\t}\n\t\n[METH] \tpublic ManagementContext getManagementContext() {\n\t\tthrow new IllegalStateException(\"not supported\");\n\t}\n\n\t\n\t@SuppressWarnings(\"unchecked\")\n[METH] \tprotected <T> Collection<T> getManagedObjects(ObjectName[] names,\n\t\t\tClass<T> type) {\n[VAR] \t\tMBeanServerConnection connection;\n\t\ttry {\n[INVOKE] \t\t\tconnection = getMBeanServerConnection();\n\t\t} catch (Exception e) {\n\t\t\tthrow new RuntimeException(e);\n\t\t}\n\n[VAR] \t\tList<T> answer = new ArrayList<T>();\n\t\tif (connection != null) {\n\t\t\tfor (int i = 0; i < names.length; i++) {\n[VAR] \t\t\t\tObjectName name = names[i];\n[INVOKE] [VAR] \t\t\t\tT value = (T) MBeanServerInvocationHandler.newProxyInstance(\n\t\t\t\t\t\tconnection, name, type, true);\n\t\t\t\tif (value != null) {\n[INVOKE] \t\t\t\t\tanswer.add(value);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn answer;\n    }\n\n    @Override\n[METH]     public Set queryNames(ObjectName name, QueryExp query) throws Exception {\n[INVOKE]         return getMBeanServerConnection().queryNames(name, query);\n    }\n\n    @Override\n[METH]     public Object newProxyInstance(ObjectName objectName, Class interfaceClass,boolean notificationBroadcaster) throws Exception {\n[INVOKE]         return MBeanServerInvocationHandler.newProxyInstance(getMBeanServerConnection(), objectName, interfaceClass, notificationBroadcaster);\n    }\n\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T08:48:59.802469"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.999393105506897,
+    "all_class_probabilities": {
+      "AbstractFactory": 8.492170309182256e-05,
+      "Adapter": 9.066534403245896e-06,
+      "Builder": 5.0749757065204903e-05,
+      "Decorator": 9.41877588047646e-05,
+      "Facade": 0.999393105506897,
+      "FactoryMethod": 7.421335612889379e-05,
+      "Memento": 1.1329936569381971e-05,
+      "None": 3.4660479286685586e-05,
+      "Observer": 3.235041003790684e-05,
+      "Prototype": 2.6711179089033976e-05,
+      "Proxy": 0.00012376083759590983,
+      "Singleton": 4.7097448259592056e-05,
+      "Visitor": 1.7828164345701225e-05
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "activ",
+      "em",
+      "q",
+      "web",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "HashMap",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "MBean",
+      "Server",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "MBean",
+      "Server",
+      "Invocation",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "Malformed",
+      "ObjectName",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "ObjectName",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "Query",
+      "Exp",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "remote",
+      "J",
+      "MX",
+      "Connector",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "remote",
+      "J",
+      "MX",
+      "Connector",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "management",
+      "remote",
+      "J",
+      "MX",
+      "Service",
+      "URL",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "activ",
+      "em",
+      "q",
+      "broker",
+      "j",
+      "mx",
+      "Broker",
+      "View",
+      "MBean",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "activ",
+      "em",
+      "q",
+      "broker",
+      "j",
+      "mx",
+      "Management",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "activ",
+      "em",
+      "q",
+      "broker",
+      "j",
+      "mx",
+      "Queue",
+      "View",
+      "MBean",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "activ",
+      "em",
+      "q",
+      "command",
+      "Active",
+      "MQ",
+      "Destination",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "activ",
+      "em",
+      "q",
+      "web",
+      "config",
+      "Web",
+      "Console",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "sl",
+      "f",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "sl",
+      "f",
+      "4",
+      "j",
+      "Logger",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠRemote",
+      "J",
+      "MX",
+      "Broker",
+      "Facade",
+      "Ġextends",
+      "ĠBroker",
+      "Facade",
+      "Support",
+      "Ċ",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġtransient",
+      "ĠLogger",
+      "ĠLOG",
+      "ĠLogger",
+      "Factory",
+      "get",
+      "Logger",
+      "Remote",
+      "J",
+      "MX",
+      "Broker",
+      "Facade",
+      "class",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠString",
+      "Ġbroker",
+      "Name",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠJMX",
+      "Connector",
+      "Ġconnector",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠWeb",
+      "Console",
+      "Configuration",
+      "Ġconfiguration",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "Broker",
+      "Name",
+      "String",
+      "Ġbroker",
+      "Name",
+      "Ċ",
+      "Ġthis",
+      "broker",
+      "Name",
+      "Ġbroker",
+      "Name",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "ĠWeb",
+      "Console",
+      "Configuration",
+      "ĠgetConfiguration",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "return",
+      "Ġconfiguration",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġset",
+      "Configuration",
+      "Web",
+      "Console",
+      "Configuration",
+      "Ġconfiguration",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "configuration",
+      "Ġconfiguration",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġshutdown",
+      "Ċ",
+      "[INVOKE]",
+      "Ġclose",
+      "Connection",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġprivate",
+      "ĠObjectName",
+      "ĠgetB",
+      "roker",
+      "ObjectName",
+      "MBean",
+      "Server",
+      "Connection",
+      "Ġconnection",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "throws",
+      "ĠIOException",
+      "ĠMalformed",
+      "ObjectName",
+      "Exception",
+      "Ċ",
+      "[INVOKE]",
+      "[VAR]",
+      "Ġĉ",
+      "ĉ",
+      "Set",
+      "ObjectName",
+      "Ġbrokers",
+      "Ġfind",
+      "B",
+      "rok",
+      "ers",
+      "connection",
+      "Ċ",
+      "[INVOKE]",
+      "Ġĉ",
+      "ĉ",
+      "if",
+      "brok",
+      "ers",
+      "size",
+      "Ġ0",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "throw",
+      "Ġnew",
+      "ĠIOException",
+      "No",
+      "Ġbroker",
+      "Ġcould",
+      "Ġbe",
+      "Ġfound",
+      "Ġin",
+      "Ġthe",
+      "ĠJMX"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapacheactivemqweb",
+        "type": "identifier",
+        "shap_value": 1.3934731408860104
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.28884083158836016
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.1428370357257702
+      },
+      {
+        "index": 7,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 1.14283703572577
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javaxmanagementMBeanServerConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javaxmanagementMBeanServerInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javaxmanagementMalformedObjectNameException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "javaxmanagementObjectName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javaxmanagementQueryExp",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "javaxmanagementremoteJMXConnector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "javaxmanagementremoteJMXConnectorFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "javaxmanagementremoteJMXServiceURL",
+        "type": "identifier",
+        "shap_value": 1.9242283061670138
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapacheactivemqbrokerjmxBrokerViewMBean",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapacheactivemqbrokerjmxManagementContext",
+        "type": "identifier",
+        "shap_value": 0.28884083158836016
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapacheactivemqbrokerjmxQueueViewMBean",
+        "type": "identifier",
+        "shap_value": 0.03820472642812069
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapacheactivemqcommandActiveMQDestination",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapacheactivemqwebconfigWebConsoleConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgslf4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgslf4jLoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "RemoteJMXBrokerFacade",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "BrokerFacadeSupport",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "transient",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "LoggerFactorygetLoggerRemoteJMXBrokerFacadeclass",
+        "type": "identifier",
+        "shap_value": 0.1447126849284717
+      },
+      {
+        "index": 61,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "brokerName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "JMXConnector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "connector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "WebConsoleConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "configuration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "setBrokerNameString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "brokerName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "thisbrokerName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "brokerName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "WebConsoleConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "getConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "configuration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "setConfigurationWebConsoleConfiguration",
+        "type": "identifier",
+        "shap_value": 0.28884083158836016
+      },
+      {
+        "index": 90,
+        "token": "configuration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "thisconfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "configuration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "shutdown",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "closeConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "ObjectName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "getBrokerObjectNameMBeanServerConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "connection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "IOException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "MalformedObjectNameException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "SetObjectName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "brokers",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "findBrokersconnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "ifbrokerssize",
+        "type": "identifier",
+        "shap_value": 0.28884083158836016
+      },
+      {
+        "index": 115,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "throw",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "IOExceptionNo",
+        "type": "identifier",
+        "shap_value": 0.055052314719425656
+      },
+      {
+        "index": 120,
+        "token": "broker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "could",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "be",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "found",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "JMX",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheactivemqweb",
+        "identifier",
+        1.3934731408860104
+      ],
+      [
+        "import",
+        "syntax",
+        0.28884083158836016
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        1.1428370357257702
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        1.14283703572577
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementMBeanServerConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementMBeanServerInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementMalformedObjectNameException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementObjectName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementQueryExp",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementremoteJMXConnector",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementremoteJMXConnectorFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmanagementremoteJMXServiceURL",
+        "identifier",
+        1.9242283061670138
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheactivemqbrokerjmxBrokerViewMBean",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheactivemqbrokerjmxManagementContext",
+        "identifier",
+        0.28884083158836016
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheactivemqbrokerjmxQueueViewMBean",
+        "identifier",
+        0.03820472642812069
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheactivemqcommandActiveMQDestination",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheactivemqwebconfigWebConsoleConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLoggerFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "RemoteJMXBrokerFacade",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "BrokerFacadeSupport",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "transient",
+        "identifier",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggerFactorygetLoggerRemoteJMXBrokerFacadeclass",
+        "identifier",
+        0.1447126849284717
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "brokerName",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "JMXConnector",
+        "identifier",
+        0.0
+      ],
+      [
+        "connector",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "WebConsoleConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "configuration",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setBrokerNameString",
+        "identifier",
+        0.0
+      ],
+      [
+        "brokerName",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisbrokerName",
+        "identifier",
+        0.0
+      ],
+      [
+        "brokerName",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "WebConsoleConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "getConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "configuration",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setConfigurationWebConsoleConfiguration",
+        "identifier",
+        0.28884083158836016
+      ],
+      [
+        "configuration",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisconfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "configuration",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "shutdown",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "closeConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ObjectName",
+        "identifier",
+        0.0
+      ],
+      [
+        "getBrokerObjectNameMBeanServerConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "connection",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "IOException",
+        "identifier",
+        0.0
+      ],
+      [
+        "MalformedObjectNameException",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "SetObjectName",
+        "identifier",
+        0.0
+      ],
+      [
+        "brokers",
+        "identifier",
+        0.0
+      ],
+      [
+        "findBrokersconnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "ifbrokerssize",
+        "identifier",
+        0.28884083158836016
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "throw",
+        "syntax",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "IOExceptionNo",
+        "identifier",
+        0.055052314719425656
+      ],
+      [
+        "broker",
+        "identifier",
+        0.0
+      ],
+      [
+        "could",
+        "identifier",
+        0.0
+      ],
+      [
+        "be",
+        "identifier",
+        0.0
+      ],
+      [
+        "found",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "JMX",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 4.422193667894122,
+    "syntax_shap_sum": 2.5745149030399004,
+    "identifier_count": 60,
+    "syntax_count": 67,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      49,
+      51,
+      57,
+      58,
+      59,
+      60,
+      64,
+      67,
+      68,
+      71,
+      72,
+      76,
+      77,
+      78,
+      79,
+      82,
+      83,
+      85,
+      89,
+      90,
+      91,
+      92,
+      96,
+      98,
+      101,
+      102,
+      103,
+      104,
+      106,
+      107,
+      110,
+      111,
+      112,
+      114,
+      115,
+      116,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      47,
+      48,
+      50,
+      52,
+      53,
+      54,
+      55,
+      56,
+      61,
+      62,
+      63,
+      65,
+      66,
+      69,
+      70,
+      73,
+      74,
+      75,
+      80,
+      81,
+      84,
+      86,
+      87,
+      88,
+      93,
+      94,
+      95,
+      97,
+      99,
+      100,
+      105,
+      108,
+      109,
+      113,
+      117,
+      118
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Facade",
+    "correct": true,
+    "confidence": 0.999393105506897
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": true
+  }
+}

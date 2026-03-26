@@ -1,0 +1,1702 @@
+{
+  "sample_index": 252,
+  "sample_metadata": {
+    "original_text": "package net.sourceforge.cruisecontrol;\n\nimport java.io.File;\nimport java.io.IOException;\nimport java.util.Calendar;\nimport java.util.Date;\nimport java.util.LinkedList;\nimport java.util.Map;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Cardinality;\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Default;\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Description;\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Optional;\nimport net.sourceforge.cruisecontrol.gendoc.annotations.Required;\nimport net.sourceforge.cruisecontrol.util.BuildOutputLogger;\nimport net.sourceforge.cruisecontrol.util.OSEnvironment;\nimport net.sourceforge.cruisecontrol.util.PerDayScheduleItem;\nimport net.sourceforge.cruisecontrol.util.ValidationHelper;\n\nimport org.jdom.Element;\n\npublic abstract class Builder extends PerDayScheduleItem implements Comparable {\n\n    private int time = NOT_SET;\n    private int multiple = 1;\n    private boolean multipleSet = false;\n    private boolean showProgress = true;\n    private boolean isLiveOutput = true;\n    private BuildOutputLogger buildOutputLogger;\n    private final LinkedList<EnvConf> env = new LinkedList<EnvConf>();\n\n    \n    public static final String BUILD_PROP_PROJECTNAME = \"projectname\";\n\n    \n    public abstract Element build(Map<String, String> properties, Progress progress) throws CruiseControlException;\n    \n    public abstract Element buildWithTarget(Map<String, String> properties, String target, Progress progress)\n            throws CruiseControlException;\n\n    public void validate() throws CruiseControlException {\n        boolean timeSet = time != NOT_SET;\n        \n        if (timeSet) {\n          ValidationHelper.assertFalse(time < 0, \"negative values for time are not allowed\");\n        }\n\n        ValidationHelper.assertFalse(timeSet && multipleSet,\n            \"Only one of 'time' or 'multiple' are allowed on builders.\");\n    }\n\n    public int getTime() {\n        return time;\n    }\n\n    \n    @Description(\"Time in the form HHmm. Can't be set if multiple is set.\")\n    @Optional\n    public void setTime(String timeString) {\n        time = Integer.parseInt(timeString);\n    }\n\n    \n    @Description(\"Build index used to run different builders. For example, if this is set to 3, \"\n            + \"the builder will be run every 3 builds. Default value is 1. Can't be set if time \"\n            + \"is set.\")\n    @Optional\n    public void setMultiple(int multiple) {\n        multipleSet = multiple != NOT_SET;\n        this.multiple = multiple;\n    }\n\n    public int getMultiple() {\n        boolean timeSet = time != NOT_SET;\n        if (timeSet && !multipleSet) {\n            return NOT_SET;\n        }\n        return multiple;\n    }\n\n    @Description(\"If true, the builder will provide short progress messages, visible in the JSP \"\n            + \"reporting application. If parent builders exist (eg: composite), and any parent's \"\n            + \"showProgress=false, then no progress messages will be shown, regardless of this \"\n            + \"builder's showProgress setting.\")\n    @Optional\n    @Default(\"true\")\n    public void setShowProgress(final boolean showProgress) {\n        this.showProgress = showProgress;\n    }\n    public boolean getShowProgress() {\n        return showProgress;\n    }\n\n    @Description(\"If true, the builder will write all output to a file that can be read by the \"\n            + \"Dashboard reporting application while the builder is executing.\")\n    @Optional\n    @Default(\"true\")\n    public void setLiveOutput(final boolean isLiveOutputEnabled) {\n        isLiveOutput = isLiveOutputEnabled;\n    }\n    public boolean isLiveOutput() {\n        return isLiveOutput;\n    }\n\n    protected BuildOutputLogger getBuildOutputConsumer(final String projectName,\n                                                       final File workingDir, final String logFilename) {\n\n        if (isLiveOutput && buildOutputLogger == null) {\n\n            final File outputFile;\n            if (logFilename != null) {\n                outputFile = new File(workingDir, logFilename);\n            } else {\n                try {\n                    outputFile = File.createTempFile(\n                            \"ccLiveOutput-\" + getFileSystemSafeProjectName(projectName)\n                                    + \"-\" + getClass().getSimpleName() + \"-\",\n                            \".tmp\",\n                            workingDir);\n                } catch (IOException e) {\n                    throw new RuntimeException(e);\n                }\n            }\n            outputFile.deleteOnExit();\n\n            final BuildOutputLogger buildOutputConsumer\n                = BuildOutputLoggerManager.INSTANCE.lookupOrCreate(projectName, outputFile);\n            buildOutputConsumer.clear();\n\n            buildOutputLogger = buildOutputConsumer;\n        }\n\n        return buildOutputLogger;\n    }\n\n    \n    public static String getFileSystemSafeProjectName(final String projectName) {\n        final String safeProjectName;\n        if (projectName != null) {\n            safeProjectName = projectName.replaceAll(\"/\", \"_\"); \n        } else {\n            safeProjectName = null;\n        }\n        return safeProjectName;\n    }\n\n    \n    public boolean isValidDay(final Date now) {\n        if (getDay() < 0) {\n            return true;\n        }\n\n        final Calendar cal = Calendar.getInstance();\n        cal.setTime(now);\n        return cal.get(Calendar.DAY_OF_WEEK) == getDay();\n    }\n\n    \n    public int compareTo(final Object o) {\n        final Builder builder = (Builder) o;\n        final Integer integer = multiple;\n        final Integer integer2 = builder.getMultiple();\n        return integer2.compareTo(integer); \n    }\n\n    public boolean isTimeBuilder() {\n        return time != NOT_SET;\n    }\n\n    \n    @Description(\"Used to define environment variables for the builder. The element has two \"\n            + \"required attributes: \\\"name\\\" and either \\\"value\\\" or \\\"delete\\\".\")\n    @Cardinality(min = 0, max = -1)\n    public EnvConf createEnv() {\n        env.add(new EnvConf());\n        return env.getLast();\n    } \n\n    \n    protected void mergeEnv(final OSEnvironment env) {\n        for (final EnvConf e : this.env) {\n            e.merge(env);\n        }\n    } \n\n    \n    \n    @Description(\"Provides environment variable configuration.\")\n    public static final class EnvConf {\n\n        private String name;\n        private String value;\n        \n        private final Pattern prop = Pattern.compile(\"\\\\$\\\\{([^}]+)\\\\}\");\n\n\n        \n        private EnvConf() {\n            name = \"\";\n            value = null;\n        }\n\n        \n        @Description(\"The name of the environment variable.\")\n        @Required\n        public void setName(final String name) {\n            this.name = name;\n        } \n\n        \n        @Description(\"The (new) value of the environment variable.\")\n        @Required(\"Either a 'value' or 'delete' attribute must be set.\")\n        public void setValue(final String val) {\n            this.value = val;\n        } \n        \n        @Description(\"Marks the environment variable for removal.\")\n        @Required(\"Either a 'value' or 'delete' attribute must be set.\")\n        @SuppressWarnings({\"UnusedParameters\" })\n        public void setDelete(final boolean thisParameterIsIgnored) {\n            this.value = null;\n        } \n\n        \n        void merge(final OSEnvironment env) {\n            if (this.value == null) {\n                env.del(this.name);\n            } else {\n                String  v = this.value;\n                Matcher m = prop.matcher(v);\n                \n                \n                while (m.find()) {\n                     v = m.replaceFirst(Matcher.quoteReplacement(env.getVariable(m.group(1), m.group(0))));\n                     m = prop.matcher(v);\n                }\n                \n                env.add(name, v);\n            }\n        }\n\n    } \n    \n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T01:57:28.718738"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.39181795716285706,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.002841590205207467,
+      "Adapter": 0.01395999826490879,
+      "Builder": 0.39181795716285706,
+      "Decorator": 0.018589923158288002,
+      "Facade": 0.12922053039073944,
+      "FactoryMethod": 0.005889824125915766,
+      "Memento": 0.05530533939599991,
+      "None": 0.010657243430614471,
+      "Observer": 0.008976662531495094,
+      "Prototype": 0.016977744176983833,
+      "Proxy": 0.17078815400600433,
+      "Singleton": 0.14048652350902557,
+      "Visitor": 0.034488506615161896
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Calendar",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Date",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Linked",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "regex",
+      "Matcher",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "regex",
+      "Pattern",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Card",
+      "inality",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Default",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Optional",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "g",
+      "end",
+      "oc",
+      "annotations",
+      "Required",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Build",
+      "Output",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "O",
+      "SE",
+      "n",
+      "vironment",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Per",
+      "Day",
+      "Schedule",
+      "Item",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "sourceforge",
+      "c",
+      "ru",
+      "ise",
+      "control",
+      "util",
+      "Validation",
+      "Helper",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "dom",
+      "Element",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġabstract",
+      "Ġclass",
+      "ĠBuilder",
+      "Ġextends",
+      "ĠPer",
+      "Day",
+      "Schedule",
+      "Item",
+      "Ġimplements",
+      "ĠComp",
+      "arable",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġint",
+      "Ġtime",
+      "ĠNOT",
+      "SET",
+      "Ċ",
+      "Ġprivate",
+      "Ġint",
+      "Ġmultiple",
+      "Ġ1",
+      "Ċ",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġmultiple",
+      "Set",
+      "Ġfalse",
+      "Ċ",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġshow",
+      "Progress",
+      "Ġtrue",
+      "Ċ",
+      "Ġprivate",
+      "Ġboolean",
+      "Ġis",
+      "Live",
+      "Output",
+      "Ġtrue",
+      "Ċ",
+      "Ġprivate",
+      "ĠBuild",
+      "Output",
+      "Logger",
+      "Ġbuild",
+      "Output",
+      "Logger",
+      "Ċ",
+      "Ġprivate",
+      "Ġfinal",
+      "ĠLinked",
+      "List",
+      "Env",
+      "Conf",
+      "Ġenv",
+      "Ġnew",
+      "ĠLinked",
+      "List",
+      "Env",
+      "Conf",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠBUILD",
+      "PROP",
+      "PROJECT",
+      "NAME",
+      "projectname",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġabstract",
+      "ĠElement",
+      "Ġbuild",
+      "Map",
+      "String",
+      "ĠString",
+      "Ġproperties",
+      "ĠProgress",
+      "Ġprogress",
+      "Ġthrows",
+      "ĠC",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġabstract",
+      "ĠElement",
+      "Ġbuild",
+      "With",
+      "Target",
+      "Map",
+      "String",
+      "ĠString",
+      "Ġproperties",
+      "ĠString",
+      "Ġtarget",
+      "ĠProgress",
+      "Ġprogress",
+      "Ċ",
+      "Ġthrows",
+      "ĠC",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġvalidate",
+      "Ġthrows",
+      "ĠC",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "Ġboolean",
+      "Ġtime",
+      "Set",
+      "Ġtime",
+      "ĠNOT",
+      "SET",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "netsourceforgecruisecontrol",
+        "type": "identifier",
+        "shap_value": 0.9233839382238038
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilCalendar",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilDate",
+        "type": "syntax",
+        "shap_value": 2.9968460337468072
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilLinkedList",
+        "type": "syntax",
+        "shap_value": 0.5400888516850533
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilregexMatcher",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilregexPattern",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.33471606722713654
+      },
+      {
+        "index": 19,
+        "token": "netsourceforgecruisecontrolgendocannotationsCardinality",
+        "type": "identifier",
+        "shap_value": -1.4799393981278521
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "netsourceforgecruisecontrolgendocannotationsDefault",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "netsourceforgecruisecontrolgendocannotationsDescription",
+        "type": "identifier",
+        "shap_value": 0.2974603393247513
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "netsourceforgecruisecontrolgendocannotationsOptional",
+        "type": "identifier",
+        "shap_value": -0.11839589219346236
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "netsourceforgecruisecontrolgendocannotationsRequired",
+        "type": "identifier",
+        "shap_value": 0.10965984624876249
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "netsourceforgecruisecontrolutilBuildOutputLogger",
+        "type": "identifier",
+        "shap_value": -0.11839589219346236
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "netsourceforgecruisecontrolutilOSEnvironment",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "netsourceforgecruisecontrolutilPerDayScheduleItem",
+        "type": "identifier",
+        "shap_value": -0.11839589219346236
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "netsourceforgecruisecontrolutilValidationHelper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgjdomElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "abstract",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "Builder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "PerDayScheduleItem",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "Comparable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": -0.11839589219346236
+      },
+      {
+        "index": 47,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "time",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "NOTSET",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "multiple",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "multipleSet",
+        "type": "identifier",
+        "shap_value": -0.0263083373266281
+      },
+      {
+        "index": 57,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "showProgress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "true",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "isLiveOutput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "true",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "BuildOutputLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "buildOutputLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "LinkedListEnvConf",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "env",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "LinkedListEnvConf",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "BUILDPROPPROJECTNAMEprojectname",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "abstract",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "Element",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "buildMapString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "Progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "CruiseControlException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "abstract",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "Element",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "buildWithTargetMapString",
+        "type": "identifier",
+        "shap_value": -0.23679178438692472
+      },
+      {
+        "index": 94,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": -0.11839589219346236
+      },
+      {
+        "index": 95,
+        "token": "properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "target",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "Progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "progress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "CruiseControlException",
+        "type": "identifier",
+        "shap_value": -0.11839589219346236
+      },
+      {
+        "index": 102,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "validate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "CruiseControlException",
+        "type": "identifier",
+        "shap_value": 0.5016909787322134
+      },
+      {
+        "index": 107,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "timeSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "time",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "NOTSET",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrol",
+        "identifier",
+        0.9233839382238038
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCalendar",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilDate",
+        "syntax",
+        2.9968460337468072
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilLinkedList",
+        "syntax",
+        0.5400888516850533
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilregexMatcher",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilregexPattern",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.33471606722713654
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsCardinality",
+        "identifier",
+        -1.4799393981278521
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsDefault",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsDescription",
+        "identifier",
+        0.2974603393247513
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsOptional",
+        "identifier",
+        -0.11839589219346236
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolgendocannotationsRequired",
+        "identifier",
+        0.10965984624876249
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilBuildOutputLogger",
+        "identifier",
+        -0.11839589219346236
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilOSEnvironment",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilPerDayScheduleItem",
+        "identifier",
+        -0.11839589219346236
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilValidationHelper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdomElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "abstract",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Builder",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "PerDayScheduleItem",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "Comparable",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        -0.11839589219346236
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "time",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTSET",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "multiple",
+        "identifier",
+        0.0
+      ],
+      [
+        "1",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "multipleSet",
+        "identifier",
+        -0.0263083373266281
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "showProgress",
+        "identifier",
+        0.0
+      ],
+      [
+        "true",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "isLiveOutput",
+        "identifier",
+        0.0
+      ],
+      [
+        "true",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "BuildOutputLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildOutputLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "LinkedListEnvConf",
+        "identifier",
+        0.0
+      ],
+      [
+        "env",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "LinkedListEnvConf",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BUILDPROPPROJECTNAMEprojectname",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "abstract",
+        "syntax",
+        0.0
+      ],
+      [
+        "Element",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildMapString",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "Progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "CruiseControlException",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "abstract",
+        "syntax",
+        0.0
+      ],
+      [
+        "Element",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildWithTargetMapString",
+        "identifier",
+        -0.23679178438692472
+      ],
+      [
+        "String",
+        "syntax",
+        -0.11839589219346236
+      ],
+      [
+        "properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "target",
+        "identifier",
+        0.0
+      ],
+      [
+        "Progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "progress",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "CruiseControlException",
+        "identifier",
+        -0.11839589219346236
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "validate",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "CruiseControlException",
+        "identifier",
+        0.5016909787322134
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "timeSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "time",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTSET",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.3844279860857235,
+    "syntax_shap_sum": 3.634859168272073,
+    "identifier_count": 48,
+    "syntax_count": 63,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      41,
+      43,
+      45,
+      48,
+      49,
+      52,
+      53,
+      56,
+      57,
+      60,
+      61,
+      64,
+      65,
+      67,
+      68,
+      71,
+      72,
+      74,
+      79,
+      82,
+      83,
+      85,
+      86,
+      87,
+      89,
+      92,
+      93,
+      95,
+      97,
+      98,
+      99,
+      101,
+      104,
+      106,
+      108,
+      109,
+      110
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      39,
+      40,
+      42,
+      44,
+      46,
+      47,
+      50,
+      51,
+      54,
+      55,
+      58,
+      59,
+      62,
+      63,
+      66,
+      69,
+      70,
+      73,
+      75,
+      76,
+      77,
+      78,
+      80,
+      81,
+      84,
+      88,
+      90,
+      91,
+      94,
+      96,
+      100,
+      102,
+      103,
+      105,
+      107
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.39181795716285706
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

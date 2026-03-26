@@ -1,0 +1,1735 @@
+{
+  "sample_index": 482,
+  "sample_metadata": {
+    "original_text": "/*\n * Copyright (c) 2012. betterFORM Project - http://www.betterform.de\n * Licensed under the terms of BSD License\n */\n\n\npackage de.betterform.agent.web.flux;\n\nimport de.betterform.agent.web.WebProcessor;\nimport de.betterform.agent.web.WebUtil;\nimport de.betterform.agent.web.event.DefaultUIEventImpl;\nimport de.betterform.agent.web.event.EventQueue;\nimport de.betterform.agent.web.event.UIEvent;\nimport de.betterform.agent.web.upload.UploadInfo;\nimport de.betterform.xml.dom.DOMUtil;\nimport de.betterform.xml.events.BetterFormEventNames;\nimport de.betterform.xml.events.XMLEvent;\nimport de.betterform.xml.events.impl.XercesXMLEventFactory;\nimport de.betterform.xml.xforms.XFormsProcessorImpl;\nimport de.betterform.xml.xforms.exception.XFormsException;\nimport org.apache.commons.logging.Log;\nimport org.apache.commons.logging.LogFactory;\nimport org.directwebremoting.WebContextFactory;\nimport org.w3c.dom.Document;\nimport org.w3c.dom.Element;\n\nimport javax.servlet.http.HttpSession;\nimport java.util.*;\n\n\n/**\n * AJAX Facade class to hide the full functionality from the web-client and to avoid overloaded methods which are\n * not recommended by DWR.\n *\n * @author Joern Turner\n * @version $Id: FluxFacade.java 2875 2007-09-28 09:43:30Z lars $\n */\npublic class FluxFacade {\n    //this is a custom event to activate a trigger in XForms.\n    public static final String FLUX_ACTIVATE_EVENT = \"flux-action-event\";\n    private static final Log LOGGER = LogFactory.getLog(FluxFacade.class);\n    private HttpSession session;\n\n\n    /**\n     * grabs the actual web from the session.\n     */\n    public FluxFacade() {\n        session = WebContextFactory.get().getSession(true);\n\n    }\n\n    /**\n     * todo: implement XForms init via Ajax call\n     *\n     * @return update info to initially setup the browser page\n     * @throws FluxException when everything goes wrong\n     */\n    public List<XMLEvent> init(String sessionKey) throws FluxException {\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"FluxProcessor init called on Facade\");\n        }\n        FluxProcessor processor = FluxUtil.getProcessor(sessionKey);\n        return processor.getEventQueue().getEventList();\n    }\n\n    //todo: should be named 'dispatchActivateEvent'\n\n    public List<XMLEvent> dispatchEvent(String id, String sessionKey) throws XFormsException {\n        FluxProcessor processor = null;\n        try {\n            processor = FluxUtil.getProcessor(sessionKey);\n            // ##### event queue is not flushed here as FluxProcessor handles this ####\n        } catch (FluxException e) {\n            e.printStackTrace();\n            return null;\n        }\n\n        try {\n            processor.dispatchEvent(id);\n            return processor.getEventQueue().getEventList();\n        } catch (FluxException e) {\n            return this.renderErrorMessage(e.getMessage());\n        }\n\n    }\n\n    private List<XMLEvent> renderErrorMessage(String message) {\n        LOGGER.warn(\"betterFORM Error Message: \" + message);\n        XMLEvent errorEvent = new XercesXMLEventFactory().createXMLEvent(BetterFormEventNames.RENDER_MESSAGE);\n        Map<String,String> params = new HashMap<String,String>(1);\n        params.put(\"message\", message);\n        errorEvent.initXMLEvent(BetterFormEventNames.RENDER_MESSAGE, true, false, params);\n        ArrayList<XMLEvent> list = new ArrayList<XMLEvent>();\n        list.add(errorEvent);\n        return list;\n    }\n\n    public List<XMLEvent> dispatchEventType(String id, String eventType, String sessionKey) throws XFormsException {\n        return dispatchEventTypeWithContext(id, eventType, sessionKey, null);\n    }\n\n    public List<XMLEvent> dispatchEventTypeWithContext(String id, String eventType, String sessionKey, String contextInfo) throws XFormsException {\n        FluxProcessor processor = null;\n        try {\n            processor = FluxUtil.getProcessor(sessionKey);\n            processor.getEventQueue().flush();\n        } catch (FluxException e) {\n            e.printStackTrace();\n        }\n        try {\n\n            if (contextInfo != null) {\n                Map params = new HashMap(1);\n                params.put(\"context-info\", contextInfo);\n                processor.dispatch(id, eventType, params, true, false);\n            } else {\n                processor.dispatch(id, eventType);\n            }\n        }\n        catch (XFormsException e) {\n            return this.renderErrorMessage(e.getMessage());\n        }\n        return processor.getEventQueue().getEventList();\n    }\n\n    public List setUIControlValue(String id, String value, String sessionKey) throws XFormsException {\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"FluxFProcessor: \" + this.toString());\n        }\n        UIEvent event = new DefaultUIEventImpl();\n        event.initEvent(\"SETVALUE\", id, value);\n        List results = null;\n        try {\n            results = handleUIEvent(event, sessionKey);\n        } catch (FluxException e) {\n            return this.renderErrorMessage(e.getMessage());\n        }\n        return results;\n\n    }\n\n\n    /**\n     * executes a trigger\n     *\n     * @param id         the id of the trigger to execute\n     * @param sessionKey the sessionKey identifying the user session\n     * @return the list of events that may result through this action\n     * @throws FluxException raises exception if problem during processing occurs\n     */\n/*\n    public List fireAction(String id, String sessionKey) throws FluxException {\n        UIEvent uiActivateEvent = new DefaultUIEventImpl();\n        uiActivateEvent.initEvent(FLUX_ACTIVATE_EVENT, id, null);\n        return handleUIEvent(uiActivateEvent, sessionKey);\n    }\n*/\n\n    /**\n     * sets the value of a control in the processor.\n     *\n     * @param id         the id of the control in the host document\n     * @param value      the new value\n     * @param sessionKey the sessionKey identifying the user session\n     * @return the list of events that may result through this action\n     * @throws FluxException raises exception if problem during processing occurs\n     */\n    public List setXFormsValue(String id, String value, String sessionKey) throws FluxException {\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"FluxFacade instance: \" + this.toString());\n        }\n        UIEvent event = new DefaultUIEventImpl();\n        event.initEvent(\"SETVALUE\", id, value);\n        return handleUIEvent(event, sessionKey);\n    }\n\n\n/*    public Element getNodeset(String id, String sessionKey) throws FluxException {\n        try {\n            XFormsProcessor processor = FluxUtil.getProcessor(sessionKey);\n            XFormsElement element = processor.lookup(id);\n            if (element instanceof BindingElement){\n                return ((BindingElement)element).\n            }\n        } catch (FluxException e) {\n            throw new FluxException(e);\n        }\n\n    }*/\n\n    public org.w3c.dom.Element getXFormsDOM(String sessionKey) throws FluxException {\n        try {\n            Element resultElem = ((Document) FluxUtil.getProcessor(sessionKey).getXForms()).getDocumentElement();\n            if (LOGGER.isDebugEnabled()) {\n                DOMUtil.prettyPrintDOM(resultElem);\n            }\n            return resultElem;\n        } catch (XFormsException e) {\n            throw new FluxException(e);\n        }\n    }\n\n    public List setRepeatIndex(String id, String position, String sessionKey) throws FluxException {\n        UIEvent event = new DefaultUIEventImpl();\n        event.initEvent(\"SETINDEX\", id, position);\n        return handleUIEvent(event, sessionKey);\n    }\n\n    /**\n     * fetches the progress of a running upload.\n     *\n     * @param id         id of the upload control in use\n     * @param filename   filename for uploaded data\n     * @param sessionKey the sessionKey identifying the user session\n     * @return a array containing two elements for evaluation in browser. First\n     *         param is the upload control id and second will be the current\n     *         progress of the upload.\n     */\n\n    public List<XMLEvent> fetchProgress(String id, String filename, String sessionKey) {\n        String progress;\n        UploadInfo uploadInfo;\n\n        if (session != null && session.getAttribute(WebProcessor.ADAPTER_PREFIX + sessionKey + \"-uploadInfo\") != null) {\n            uploadInfo = (UploadInfo) session.getAttribute(WebProcessor.ADAPTER_PREFIX + sessionKey + \"-uploadInfo\");\n\n            if (uploadInfo.isInProgress()) {\n                double p = uploadInfo.getBytesRead() / uploadInfo.getTotalSize();\n\n                progress = p + \"\";\n                float total = uploadInfo.getTotalSize();\n                float read = uploadInfo.getBytesRead();\n                int iProgress = (int) Math.ceil((read / total) * 100);\n                if (iProgress < 100) {\n                    progress = Integer.toString(iProgress);\n                } else {\n                    uploadInfo.setStatus(\"completed\");\n                    progress = \"100\";\n                }\n                if (LOGGER.isDebugEnabled()) {\n                    LOGGER.debug(\"Bytes total: \" + uploadInfo.getTotalSize());\n                    LOGGER.debug(\"Bytes read: \" + uploadInfo.getBytesRead());\n                    LOGGER.debug(\"elapsed time: \" + uploadInfo.getElapsedTime());\n                    LOGGER.debug(\"status: \" + uploadInfo.getStatus());\n                    LOGGER.debug(\"Percent completed: \" + Math.ceil((read / total) * 100));\n                }\n            } else {\n                progress = \"100\";\n            }\n        } else {\n            //if session info is not found for some reason return 100 for safety which allows to exit\n            //javascript polling of progress info\n            progress = \"100\";\n        }\n        // XFormsSessionManager manager = (XFormsSessionManager) session.getAttribute(XFormsSessionManager.XFORMS_SESSION_MANAGER);\n        // XFormsSession xFormsSession = manager.getWebProcessor(sessionKey);\n\n        WebProcessor webProcessor = WebUtil.getWebProcessor(sessionKey);\n        if (webProcessor == null) {\n            return this.renderErrorMessage(\"ERROR: session \" + sessionKey + \" does not exist\");\n        }\n\n\n        EventQueue eventQueue = null;\n        if (webProcessor != null) {\n            FluxProcessor processor = (FluxProcessor) webProcessor;\n            eventQueue = processor.getEventQueue();\n            XMLEvent progressEvent = eventQueue.add(\"upload-progress-event\", id, \"upload\");\n            eventQueue.addProperty(progressEvent, \"progress\", progress);\n\n            List<XMLEvent> origEvents = eventQueue.getEventList();\n            List<XMLEvent> eventList = new ArrayList<XMLEvent>();\n\n            for (XMLEvent xmlEvent : origEvents) {\n                eventList.add(xmlEvent);\n            }\n            eventQueue.flush();\n            return eventList;\n            //eventQueue.flush();\n        } else {\n            eventQueue = new EventQueue();\n            XMLEvent progressEvent = eventQueue.add(\"upload-progress-event\", id, \"upload\");\n            eventQueue.addProperty(progressEvent, \"progress\", progress);\n            return eventQueue.getEventList();\n        }\n    }\n\n    /**\n     * Note user typing activity (not value change),\n     * which extends session lifetime.\n     *\n     * @param sessionKey the sessionKey identifying the user session\n     */\n/*\n    public void keepAlive(String sessionKey) {\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"FluxFacade keepAlive: \" + sessionKey);\n        }\n        XFormsSessionManager manager = (XFormsSessionManager) session.getAttribute(XFormsSessionManager.XFORMS_SESSION_MANAGER);\n        XFormsSession xFormsSession = manager.getWebProcessor(sessionKey);\n        xFormsSession.updateLRU();\n    }\n*/\n    public List setLocale(String locale, String sessionKey) throws FluxException {\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"switching locale to '\" + locale + \"' for Session:'\" + sessionKey + \"'\");\n        }\n/*\n        XFormsSessionManager manager = (XFormsSessionManager) session.getAttribute(XFormsSessionManager.XFORMS_SESSION_MANAGER);\n        XFormsSession xFormsSession = manager.getWebProcessor(sessionKey);\n*/\n\n        WebProcessor webProcessor = WebUtil.getWebProcessor(sessionKey);\n\n        if (webProcessor == null) {\n            XMLEvent errorEvent = new XercesXMLEventFactory().createXMLEvent(BetterFormEventNames.RENDER_MESSAGE);\n            Map params = new HashMap(1);\n            params.put(\"message\", \"ERROR: FluxFacade.setLocale(): session \" + sessionKey + \" does not exist\");\n            errorEvent.initXMLEvent(BetterFormEventNames.RENDER_MESSAGE, true, false, params);\n            ArrayList<XMLEvent> list = new ArrayList();\n            list.add(errorEvent);\n            return list;\n        }\n\n\n        Locale betterformlocale = new Locale(locale);\n        webProcessor.setContextParam(XFormsProcessorImpl.BETTERFORM_LOCALE, betterformlocale);\n\n        UIEvent event = new DefaultUIEventImpl();\n        event.initEvent(\"SETLOCALE\", \"locale\", locale);\n        return handleUIEvent(event, sessionKey);\n\n    }\n\n    /**\n     * Note page unload, which rapidly ages session.\n     *\n     * @param sessionKey the sessionKey identifying the user session\n     */\n    public void close(String sessionKey) {\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"FluxFacade close: \" + sessionKey);\n        }\n\n        try {\n\n            // don't use getWebProcessor to avoid needless error\n            WebProcessor webProcessor = WebUtil.getWebProcessor(sessionKey);\n            if (webProcessor == null) {\n                return;\n            }\n            webProcessor.shutdown();\n        } catch (XFormsException e) {\n            LOGGER.warn(\"FluxFacade close: \" + sessionKey, e);\n        } finally {\n            WebUtil.removeSession(sessionKey);\n        }\n    }\n\n\n    private List handleUIEvent(UIEvent uiEvent, String sessionKey) throws FluxException {\n        FluxProcessor processor = FluxUtil.getProcessor(sessionKey);\n        if (processor != null) {\n            try {\n                processor.handleUIEvent(uiEvent);\n            }\n            catch (XFormsException e) {\n                LOGGER.error(e.getMessage());\n            }\n        } else {\n            //session expired or cookie got lost\n            throw new FluxException(\"Sorry your session expired. Press Reload to start over.\");\n        }\n        EventQueue eventQueue = processor.getEventQueue();\n        List eventlog = eventQueue.getEventList();\n        if (LOGGER.isDebugEnabled()) {\n            LOGGER.debug(\"Object ID: \" + this);\n            LOGGER.debug(\"EventLog: \" + eventlog.toString());\n            LOGGER.debug(\"FluxProcessor: \" + processor);\n        }\n        return eventlog;\n    }\n\n    /*\n    make this available through Facade for those that know what they are doing\n     */\n    public static org.w3c.dom.Element getInstanceDocument(String modelId, String instanceId, String sessionKey){\n        return FluxModel.getInstanceDocument(modelId, instanceId, sessionKey);\n    }\n\n}\n\n// end of class\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T04:28:52.502722"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.6685223579406738,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.07713529467582703,
+      "Adapter": 0.005374251399189234,
+      "Builder": 0.006350573617964983,
+      "Decorator": 0.0005693478160537779,
+      "Facade": 0.6685223579406738,
+      "FactoryMethod": 0.009182093665003777,
+      "Memento": 0.007697613909840584,
+      "None": 0.0029132640920579433,
+      "Observer": 0.02053743042051792,
+      "Prototype": 0.008330597542226315,
+      "Proxy": 0.14024628698825836,
+      "Singleton": 0.044777628034353256,
+      "Visitor": 0.00836323481053114
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2012",
+      "Ġbetter",
+      "FORM",
+      "ĠProject",
+      "Ġhttp",
+      "www",
+      "better",
+      "form",
+      "de",
+      "Ċ",
+      "ĠLicensed",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "ĠB",
+      "SD",
+      "ĠLicense",
+      "Ċ",
+      "ĊĊ",
+      "Ċ",
+      "package",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "f",
+      "lux",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "Web",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "Web",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "event",
+      "Default",
+      "UI",
+      "Event",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "event",
+      "Event",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "event",
+      "UI",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "agent",
+      "web",
+      "upload",
+      "Upload",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "xml",
+      "dom",
+      "DOM",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "xml",
+      "events",
+      "Better",
+      "Form",
+      "Event",
+      "Names",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "xml",
+      "events",
+      "XM",
+      "LE",
+      "vent",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "xml",
+      "events",
+      "impl",
+      "X",
+      "er",
+      "ces",
+      "XM",
+      "LE",
+      "vent",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "xml",
+      "x",
+      "forms",
+      "X",
+      "Form",
+      "s",
+      "Process",
+      "or",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġde",
+      "better",
+      "form",
+      "xml",
+      "x",
+      "forms",
+      "ex",
+      "ception",
+      "X",
+      "Form",
+      "s",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "log",
+      "ging",
+      "Log",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "log",
+      "ging",
+      "Log",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "direct",
+      "web",
+      "rem",
+      "oting",
+      "Web",
+      "Context",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "3",
+      "c",
+      "dom",
+      "Document",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "3",
+      "c",
+      "dom",
+      "Element",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "serv",
+      "let",
+      "http",
+      "Http",
+      "Session",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ĊĊ",
+      "Ċ",
+      "Ċ",
+      "ĠAJ",
+      "AX",
+      "ĠFac",
+      "ade",
+      "Ġclass",
+      "Ġto",
+      "Ġhide",
+      "Ġthe",
+      "Ġfull",
+      "Ġfunctionality",
+      "Ġfrom",
+      "Ġthe",
+      "Ġweb",
+      "client",
+      "Ġand",
+      "Ġto",
+      "Ġavoid",
+      "Ġoverloaded",
+      "Ġmethods",
+      "Ġwhich",
+      "Ġare",
+      "Ċ",
+      "Ġnot",
+      "Ġrecommended",
+      "Ġby",
+      "ĠD",
+      "WR",
+      "Ċ",
+      "Ċ",
+      "author",
+      "ĠJo",
+      "ern",
+      "ĠTurner",
+      "Ċ",
+      "version",
+      "Id",
+      "ĠFl",
+      "ux",
+      "Fac",
+      "ade",
+      "java",
+      "Ġ28",
+      "75",
+      "Ġ2007",
+      "09",
+      "28",
+      "Ġ09",
+      "43",
+      "30",
+      "Z",
+      "Ġl",
+      "ars",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠFl",
+      "ux",
+      "Fac",
+      "ade",
+      "Ċ",
+      "this",
+      "Ġis",
+      "Ġa",
+      "Ġcustom",
+      "Ġevent",
+      "Ġto",
+      "Ġactivate",
+      "Ġa",
+      "Ġtrigger",
+      "Ġin",
+      "ĠX",
+      "Form",
+      "s",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠFL",
+      "UX",
+      "ACT",
+      "IV",
+      "ATE",
+      "EV",
+      "ENT",
+      "f",
+      "lux",
+      "action",
+      "event",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLog",
+      "ĠLOG",
+      "GER",
+      "ĠLog",
+      "Factory",
+      "get",
+      "Log",
+      "F",
+      "lux",
+      "Fac",
+      "ade",
+      "class",
+      "Ċ",
+      "Ġprivate",
+      "ĠH",
+      "ttp",
+      "Session",
+      "Ġsession",
+      "ĊĊ",
+      "Ċ",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "2012",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "betterFORM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Project",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "httpwwwbetterformde",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.018288434862306444
+      },
+      {
+        "index": 7,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "BSD",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "debetterformagentwebflux",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "debetterformagentwebWebProcessor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "debetterformagentwebWebUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "debetterformagentwebeventDefaultUIEventImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "debetterformagentwebeventEventQueue",
+        "type": "identifier",
+        "shap_value": 0.17544496238716278
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "debetterformagentwebeventUIEvent",
+        "type": "identifier",
+        "shap_value": 0.03176041736095333
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "debetterformagentwebuploadUploadInfo",
+        "type": "identifier",
+        "shap_value": -0.05035574749841402
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "debetterformxmldomDOMUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "debetterformxmleventsBetterFormEventNames",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "debetterformxmleventsXMLEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "debetterformxmleventsimplXercesXMLEventFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "debetterformxmlxformsXFormsProcessorImpl",
+        "type": "identifier",
+        "shap_value": 0.13865556896976858
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "debetterformxmlxformsexceptionXFormsException",
+        "type": "identifier",
+        "shap_value": 0.043045338112177714
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachecommonsloggingLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachecommonsloggingLogFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgdirectwebremotingWebContextFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgw3cdomDocument",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgw3cdomElement",
+        "type": "identifier",
+        "shap_value": 0.10576281100013596
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "javaxservlethttpHttpSession",
+        "type": "identifier",
+        "shap_value": 0.0499273944988085
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "javautil",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "AJAX",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "Facade",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "hide",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "full",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "functionality",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "from",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": -0.009390191052649344
+      },
+      {
+        "index": 62,
+        "token": "webclient",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": -0.05173374986410072
+      },
+      {
+        "index": 65,
+        "token": "avoid",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "overloaded",
+        "type": "identifier",
+        "shap_value": -0.04228294902228193
+      },
+      {
+        "index": 67,
+        "token": "methods",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "recommended",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "DWR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.11436929217436143
+      },
+      {
+        "index": 75,
+        "token": "Joern",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "Turner",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "versionId",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "FluxFacadejava",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "2875",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "20070928",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "094330Z",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "lars",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "FluxFacade",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "custom",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "event",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "activate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "trigger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "XForms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "FLUXACTIVATEEVENTfluxactionevent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "Log",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "LOGGER",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "LogFactorygetLogFluxFacadeclass",
+        "type": "identifier",
+        "shap_value": -0.00046092975583977847
+      },
+      {
+        "index": 108,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "HttpSession",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "session",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.0
+      ],
+      [
+        "2012",
+        "identifier",
+        0.0
+      ],
+      [
+        "betterFORM",
+        "identifier",
+        0.0
+      ],
+      [
+        "Project",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwbetterformde",
+        "identifier",
+        0.0
+      ],
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.018288434862306444
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "BSD",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebflux",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebWebProcessor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebWebUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebeventDefaultUIEventImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebeventEventQueue",
+        "identifier",
+        0.17544496238716278
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebeventUIEvent",
+        "identifier",
+        0.03176041736095333
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformagentwebuploadUploadInfo",
+        "identifier",
+        -0.05035574749841402
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformxmldomDOMUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformxmleventsBetterFormEventNames",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformxmleventsXMLEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformxmleventsimplXercesXMLEventFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformxmlxformsXFormsProcessorImpl",
+        "identifier",
+        0.13865556896976858
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "debetterformxmlxformsexceptionXFormsException",
+        "identifier",
+        0.043045338112177714
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonsloggingLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonsloggingLogFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdirectwebremotingWebContextFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgw3cdomDocument",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgw3cdomElement",
+        "identifier",
+        0.10576281100013596
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxservlethttpHttpSession",
+        "identifier",
+        0.0499273944988085
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautil",
+        "syntax",
+        0.0
+      ],
+      [
+        "AJAX",
+        "identifier",
+        0.0
+      ],
+      [
+        "Facade",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "hide",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "full",
+        "identifier",
+        0.0
+      ],
+      [
+        "functionality",
+        "identifier",
+        0.0
+      ],
+      [
+        "from",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        -0.009390191052649344
+      ],
+      [
+        "webclient",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        -0.05173374986410072
+      ],
+      [
+        "avoid",
+        "identifier",
+        0.0
+      ],
+      [
+        "overloaded",
+        "identifier",
+        -0.04228294902228193
+      ],
+      [
+        "methods",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "recommended",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "DWR",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.11436929217436143
+      ],
+      [
+        "Joern",
+        "identifier",
+        0.0
+      ],
+      [
+        "Turner",
+        "identifier",
+        0.0
+      ],
+      [
+        "versionId",
+        "identifier",
+        0.0
+      ],
+      [
+        "FluxFacadejava",
+        "identifier",
+        0.0
+      ],
+      [
+        "2875",
+        "identifier",
+        0.0
+      ],
+      [
+        "20070928",
+        "identifier",
+        0.0
+      ],
+      [
+        "094330Z",
+        "identifier",
+        0.0
+      ],
+      [
+        "lars",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "FluxFacade",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "custom",
+        "identifier",
+        0.0
+      ],
+      [
+        "event",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "activate",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "trigger",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "XForms",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "FLUXACTIVATEEVENTfluxactionevent",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Log",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOGGER",
+        "identifier",
+        0.0
+      ],
+      [
+        "LogFactorygetLogFluxFacadeclass",
+        "identifier",
+        -0.00046092975583977847
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "HttpSession",
+        "identifier",
+        0.0
+      ],
+      [
+        "session",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.5230306521723889,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 79,
+    "syntax_count": 32,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      52,
+      53,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      101,
+      105,
+      106,
+      107,
+      109,
+      110
+    ],
+    "syntax_indices": [
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      51,
+      54,
+      83,
+      84,
+      97,
+      98,
+      99,
+      100,
+      102,
+      103,
+      104,
+      108
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Facade",
+    "correct": true,
+    "confidence": 0.6685223579406738
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": true
+  }
+}

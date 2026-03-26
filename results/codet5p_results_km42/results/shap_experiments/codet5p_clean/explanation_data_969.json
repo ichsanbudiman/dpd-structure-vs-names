@@ -1,0 +1,1972 @@
+{
+  "sample_index": 969,
+  "sample_metadata": {
+    "original_text": "package com.mysql.jdbc;\n\nimport java.lang.reflect.InvocationTargetException;\nimport java.lang.reflect.Method;\nimport java.sql.SQLException;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\n\npublic class FailoverConnectionProxy extends LoadBalancingConnectionProxy {\n\tclass FailoverInvocationHandler extends\n\t\t\tConnectionErrorFiringInvocationHandler {\n\n\t\tpublic FailoverInvocationHandler(Object toInvokeOn) {\n\t\t\tsuper(toInvokeOn);\n\t\t}\n\n\t\tpublic Object invoke(Object proxy, Method method, Object[] args)\n\t\t\t\tthrows Throwable {\n\t\t\tString methodName = method.getName();\n\n\t\t\tif (failedOver && methodName.indexOf(\"execute\") != -1) {\n\t\t\t\tqueriesIssuedFailedOver++;\n\t\t\t}\n\n\t\t\treturn super.invoke(proxy, method, args);\n\t\t}\n\n\t}\n\n\tboolean failedOver;\n\tboolean hasTriedMaster;\n\tprivate long masterFailTimeMillis;\n\tboolean preferSlaveDuringFailover;\n\tprivate String primaryHostPortSpec;\n\tprivate long queriesBeforeRetryMaster;\n\tlong queriesIssuedFailedOver;\n\tprivate int secondsBeforeRetryMaster;\n\t\n\tFailoverConnectionProxy(List<String> hosts, Properties props) throws SQLException {\n\t\tsuper(hosts, props);\n\t\tConnectionPropertiesImpl connectionProps = new ConnectionPropertiesImpl();\n\t\tconnectionProps.initializeProperties(props);\n\t\t\n\t\tthis.queriesBeforeRetryMaster = connectionProps.getQueriesBeforeRetryMaster();\n\t\tthis.secondsBeforeRetryMaster = connectionProps.getSecondsBeforeRetryMaster();\n\t\tthis.preferSlaveDuringFailover = false;\n\t}\n\t\n\tprotected ConnectionErrorFiringInvocationHandler createConnectionProxy(\n\t\t\tObject toProxy) {\n\t\treturn new FailoverInvocationHandler(toProxy);\n\t}\n\n\t\n\t\n\t\n\tsynchronized void dealWithInvocationException(InvocationTargetException e)\n\t\t\tthrows SQLException, Throwable, InvocationTargetException {\n\t\tThrowable t = e.getTargetException();\n\n\t\tif (t != null) {\n\t\t\tif (failedOver) { \n\t\t\t\tcreatePrimaryConnection();\n\t\t\t\t\n\t\t\t\tif (this.currentConn != null) {\n\t\t\t\t\tthrow t;\n\t\t\t\t}\n\t\t\t}\n\t\t\t\n\t\t\tfailOver();\n\t\t\t\n\t\t\tthrow t;\n\t\t}\n\n\t\tthrow e;\n\t}\n\n\tpublic Object invoke(Object proxy, Method method, Object[] args)\n\t\t\tthrows Throwable {\n\t\tString methodName = method.getName();\n\t\t\n\t\tif (\"setPreferSlaveDuringFailover\".equals(methodName)) {\n\t\t\tpreferSlaveDuringFailover = ((Boolean) args[0]).booleanValue();\n\t\t} else if (\"clearHasTriedMaster\".equals(methodName)) {\n\t\t\thasTriedMaster = false;\n\t\t} else if (\"hasTriedMaster\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(hasTriedMaster);\n\t\t} else if (\"isMasterConnection\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(!failedOver);\n\t\t} else if (\"isSlaveConnection\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(failedOver);\n\t\t} else if (\"setReadOnly\".equals(methodName)) {\n\t\t\tif (failedOver) {\n\t\t\t\treturn null; \n\t\t\t}\n\t\t} else if (\"setAutoCommit\".equals(methodName) && failedOver && \n\t\t\t\tshouldFallBack() && Boolean.TRUE.equals(args[0]) && failedOver) {\n\t\t\tcreatePrimaryConnection();\n\t\t\t\n\t\t\treturn super.invoke(proxy, method, args, failedOver);\n\t\t}\n\n\t\treturn super.invoke(proxy, method, args, failedOver);\n\t}\n\n\tprivate synchronized void createPrimaryConnection() throws SQLException {\n\t\ttry {\n\t\t\tthis.currentConn = createConnectionForHost(this.primaryHostPortSpec);\n\t\t\tthis.failedOver = false;\n\t\t\tthis.hasTriedMaster = true;\n\t\t\t\n\t\t\t\n\t\t\tthis.queriesIssuedFailedOver = 0;\n\t\t} catch (SQLException sqlEx) {\n\t\t\tthis.failedOver = true;\n\n\t\t\tif (this.currentConn != null) {\n\t\t\t\tthis.currentConn.getLog().logWarn(\"Connection to primary host failed\", sqlEx);\n\t\t\t}\n\t\t}\n\t}\n\n\tsynchronized void invalidateCurrentConnection() throws SQLException {\n\t\tif (!this.failedOver) {\n\t\t\tthis.failedOver = true;\n\t\t\tthis.queriesIssuedFailedOver = 0;\n\t\t\tthis.masterFailTimeMillis = System.currentTimeMillis();\n\t\t}\n\t\tsuper.invalidateCurrentConnection();\n\t}\n\n\tprotected synchronized void pickNewConnection() throws SQLException {\n\t\tif (this.primaryHostPortSpec == null) {\n\t\t\tthis.primaryHostPortSpec = (String)this.hostList.remove(0); \n\t\t}\n\n\t\tif (this.currentConn == null || (this.failedOver && shouldFallBack())) {\n\t\t\tcreatePrimaryConnection();\n\t\t\t\n\t\t\tif (this.currentConn != null) {\n\t\t\t\treturn;\n\t\t\t}\n\t\t}\n\t\t\n\t\tfailOver();\n\t}\n\n\tprivate synchronized void failOver() throws SQLException {\n\t\tif (failedOver) {\n\t\t\tIterator<Map.Entry<String,ConnectionImpl>> iter = liveConnections.entrySet().iterator();\n\t\t\t\n\t\t\twhile (iter.hasNext()) {\n\t\t\t\tMap.Entry<String,ConnectionImpl> entry = iter.next();\n\t\t\t\t\tentry.getValue().close();\n\t\t\t}\n\t\t\t\n\t\t\tliveConnections.clear();\n\t\t}\n\t\t\n\t\tsuper.pickNewConnection();\n\t\t\n\t\tif (this.currentConn.getFailOverReadOnly()) {\n\t\t\tthis.currentConn.setReadOnly(true);\n\t\t} else {\n\t\t\tthis.currentConn.setReadOnly(false);\n\t\t}\n\t\t\n\t\tthis.failedOver = true;\n\t}\n\n\t\n\tprivate boolean shouldFallBack() {\n\t\tlong secondsSinceFailedOver = (System.currentTimeMillis() - this.masterFailTimeMillis) / 1000;\n\n\t\tif (secondsSinceFailedOver >= this.secondsBeforeRetryMaster) {\n\t\t\t\n\t\t\tthis.masterFailTimeMillis = System.currentTimeMillis();\n\t\t\t\n\t\t\treturn true;\n\t\t} else if (this.queriesBeforeRetryMaster != 0 && this.queriesIssuedFailedOver >= this.queriesBeforeRetryMaster) {\n\t\t\treturn true;\n\t\t}\n\t\t\n\t\treturn false;\n\t}\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-21T19:24:20.412622"
+  },
+  "prediction": {
+    "predicted_pattern": "None",
+    "confidence": 0.9944697618484497,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0002995558315888047,
+      "Adapter": 0.0002992548979818821,
+      "Builder": 0.00044939701911062,
+      "Decorator": 3.372128412593156e-05,
+      "Facade": 0.0007601662073284388,
+      "FactoryMethod": 0.00027969031361863017,
+      "Memento": 4.6322700654855e-05,
+      "None": 0.9944697618484497,
+      "Observer": 3.093600753345527e-05,
+      "Prototype": 0.0015540560707449913,
+      "Proxy": 0.000489237776491791,
+      "Singleton": 0.0012521864846348763,
+      "Visitor": 3.5708973882719874e-05
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "mysql",
+      "jdbc",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "ref",
+      "lect",
+      "Invocation",
+      "TargetException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "ref",
+      "lect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "sql",
+      "SQLException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Properties",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠFail",
+      "over",
+      "Connection",
+      "Proxy",
+      "Ġextends",
+      "ĠLoad",
+      "B",
+      "alancing",
+      "Connection",
+      "Proxy",
+      "Ċ",
+      "ĉ",
+      "class",
+      "ĠFail",
+      "over",
+      "Invocation",
+      "Handler",
+      "Ġextends",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "ConnectionError",
+      "F",
+      "iring",
+      "Invocation",
+      "Handler",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "public",
+      "ĠFail",
+      "over",
+      "Invocation",
+      "Handler",
+      "Object",
+      "Ġto",
+      "Invoke",
+      "On",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "super",
+      "to",
+      "Invoke",
+      "On",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "public",
+      "ĠObject",
+      "Ġinvoke",
+      "Object",
+      "Ġproxy",
+      "ĠMethod",
+      "Ġmethod",
+      "ĠObject",
+      "Ġargs",
+      "Ċ",
+      "ĉĉĉ",
+      "ĉ",
+      "throws",
+      "ĠThrowable",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "String",
+      "ĠmethodName",
+      "Ġmethod",
+      "getName",
+      "Ċ",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "if",
+      "failed",
+      "Over",
+      "ĠmethodName",
+      "indexOf",
+      "execute",
+      "1",
+      "Ċ",
+      "ĉĉĉ",
+      "ĉ",
+      "queries",
+      "Iss",
+      "ued",
+      "Failed",
+      "Over",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "return",
+      "Ġsuper",
+      "invoke",
+      "proxy",
+      "Ġmethod",
+      "Ġargs",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "boolean",
+      "Ġfailed",
+      "Over",
+      "Ċ",
+      "ĉ",
+      "boolean",
+      "Ġhas",
+      "Tried",
+      "Master",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġlong",
+      "Ġmaster",
+      "Fail",
+      "TimeMillis",
+      "Ċ",
+      "ĉ",
+      "boolean",
+      "Ġprefer",
+      "Slave",
+      "During",
+      "Failover",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠString",
+      "Ġprimary",
+      "HostPort",
+      "Spec",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġlong",
+      "Ġqueries",
+      "Before",
+      "Retry",
+      "Master",
+      "Ċ",
+      "ĉ",
+      "long",
+      "Ġqueries",
+      "Iss",
+      "ued",
+      "Failed",
+      "Over",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġint",
+      "Ġseconds",
+      "Before",
+      "Retry",
+      "Master",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Failover",
+      "Connection",
+      "Proxy",
+      "List",
+      "String",
+      "Ġhosts",
+      "ĠProperties",
+      "Ġprops",
+      "Ġthrows",
+      "ĠSQLException",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "super",
+      "hosts",
+      "Ġprops",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Connection",
+      "Properties",
+      "Impl",
+      "Ġconnection",
+      "Props",
+      "Ġnew",
+      "ĠConnection",
+      "Properties",
+      "Impl",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "connection",
+      "Props",
+      "initialize",
+      "Properties",
+      "props",
+      "Ċ",
+      "ĉĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "queries",
+      "Before",
+      "Retry",
+      "Master",
+      "Ġconnection",
+      "Props",
+      "get",
+      "Queries",
+      "Before",
+      "Retry",
+      "Master",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "seconds",
+      "Before",
+      "Retry",
+      "Master",
+      "Ġconnection",
+      "Props",
+      "get",
+      "Seconds",
+      "Before",
+      "Retry",
+      "Master",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "pre",
+      "fer",
+      "Slave",
+      "During",
+      "Failover",
+      "Ġfalse",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "protected",
+      "ĠConnectionError",
+      "F",
+      "iring",
+      "Invocation",
+      "Handler",
+      "ĠcreateConnection",
+      "Proxy",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "Object",
+      "Ġto",
+      "Proxy",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "return",
+      "Ġnew",
+      "ĠFail",
+      "over",
+      "Invocation",
+      "Handler",
+      "to",
+      "Proxy",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "synchronized",
+      "Ġvoid",
+      "Ġdeal",
+      "With",
+      "Invocation",
+      "Exception",
+      "Invocation",
+      "TargetException",
+      "Ġe",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "throws",
+      "ĠSQLException",
+      "ĠThrowable",
+      "ĠInvocationTargetException",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Throwable",
+      "Ġt",
+      "Ġe",
+      "get",
+      "TargetException",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "t",
+      "Ġnull",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "if",
+      "failed",
+      "Over",
+      "ĠĊ",
+      "ĉĉĉ",
+      "ĉ",
+      "create",
+      "Primary",
+      "Connection",
+      "Ċ",
+      "ĉĉĉĉ",
+      "Ċ",
+      "ĉĉĉ",
+      "ĉ",
+      "if",
+      "this"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "commysqljdbc",
+        "type": "identifier",
+        "shap_value": 0.547982715228247
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.833700006812629
+      },
+      {
+        "index": 3,
+        "token": "javalangreflectInvocationTargetException",
+        "type": "syntax",
+        "shap_value": 2.5896128847538162
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javasqlSQLException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": -1.4413584030918418
+      },
+      {
+        "index": 18,
+        "token": "FailoverConnectionProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "LoadBalancingConnectionProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "FailoverInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "ConnectionErrorFiringInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 27,
+        "token": "FailoverInvocationHandlerObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "toInvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "supertoInvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 33,
+        "token": "invokeObject",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 34,
+        "token": "proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "Method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "args",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 39,
+        "token": "ĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "Throwable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "methodName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "methodgetName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "iffailedOver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "methodNameindexOfexecute1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "ĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "queriesIssuedFailedOver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "superinvokeproxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "args",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "failedOver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "hasTriedMaster",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 61,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "masterFailTimeMillis",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "preferSlaveDuringFailover",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "primaryHostPortSpec",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 69,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "queriesBeforeRetryMaster",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "queriesIssuedFailedOver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "secondsBeforeRetryMaster",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "FailoverConnectionProxyListString",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 78,
+        "token": "hosts",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "Properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "props",
+        "type": "identifier",
+        "shap_value": 0.24839571416556663
+      },
+      {
+        "index": 81,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "SQLException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "superhosts",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "props",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "ConnectionPropertiesImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "connectionProps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "ConnectionPropertiesImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "connectionPropsinitializePropertiesprops",
+        "type": "identifier",
+        "shap_value": -0.3646513292080406
+      },
+      {
+        "index": 90,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "thisqueriesBeforeRetryMaster",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "connectionPropsgetQueriesBeforeRetryMaster",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "thissecondsBeforeRetryMaster",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "connectionPropsgetSecondsBeforeRetryMaster",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "thispreferSlaveDuringFailover",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "ConnectionErrorFiringInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "createConnectionProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "toProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "FailoverInvocationHandlertoProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "synchronized",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "dealWithInvocationExceptionInvocationTargetException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "e",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "SQLException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "Throwable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "InvocationTargetException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "Throwable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "t",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "egetTargetException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "ift",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "iffailedOver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "Ċĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "createPrimaryConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "ĉĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "ĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "ifthis",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "commysqljdbc",
+        "identifier",
+        0.547982715228247
+      ],
+      [
+        "import",
+        "syntax",
+        0.833700006812629
+      ],
+      [
+        "javalangreflectInvocationTargetException",
+        "syntax",
+        2.5896128847538162
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javasqlSQLException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.24839571416556663
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        -1.4413584030918418
+      ],
+      [
+        "FailoverConnectionProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "LoadBalancingConnectionProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "FailoverInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "ConnectionErrorFiringInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.24839571416556663
+      ],
+      [
+        "FailoverInvocationHandlerObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "toInvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "supertoInvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "invokeObject",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "Method",
+        "identifier",
+        0.0
+      ],
+      [
+        "method",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "args",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "ĉĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "Throwable",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "methodName",
+        "identifier",
+        0.0
+      ],
+      [
+        "methodgetName",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "iffailedOver",
+        "identifier",
+        0.0
+      ],
+      [
+        "methodNameindexOfexecute1",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "queriesIssuedFailedOver",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "superinvokeproxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "method",
+        "identifier",
+        0.0
+      ],
+      [
+        "args",
+        "identifier",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "failedOver",
+        "identifier",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "hasTriedMaster",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "masterFailTimeMillis",
+        "identifier",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "preferSlaveDuringFailover",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "primaryHostPortSpec",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "queriesBeforeRetryMaster",
+        "identifier",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "queriesIssuedFailedOver",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "secondsBeforeRetryMaster",
+        "identifier",
+        0.0
+      ],
+      [
+        "FailoverConnectionProxyListString",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "hosts",
+        "identifier",
+        0.0
+      ],
+      [
+        "Properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "props",
+        "identifier",
+        0.24839571416556663
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "SQLException",
+        "identifier",
+        0.0
+      ],
+      [
+        "superhosts",
+        "identifier",
+        0.0
+      ],
+      [
+        "props",
+        "identifier",
+        0.0
+      ],
+      [
+        "ConnectionPropertiesImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "connectionProps",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ConnectionPropertiesImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "connectionPropsinitializePropertiesprops",
+        "identifier",
+        -0.3646513292080406
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisqueriesBeforeRetryMaster",
+        "identifier",
+        0.0
+      ],
+      [
+        "connectionPropsgetQueriesBeforeRetryMaster",
+        "identifier",
+        0.0
+      ],
+      [
+        "thissecondsBeforeRetryMaster",
+        "identifier",
+        0.0
+      ],
+      [
+        "connectionPropsgetSecondsBeforeRetryMaster",
+        "identifier",
+        0.0
+      ],
+      [
+        "thispreferSlaveDuringFailover",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "ConnectionErrorFiringInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "createConnectionProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "toProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "FailoverInvocationHandlertoProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "synchronized",
+        "identifier",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "dealWithInvocationExceptionInvocationTargetException",
+        "identifier",
+        0.0
+      ],
+      [
+        "e",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "SQLException",
+        "identifier",
+        0.0
+      ],
+      [
+        "Throwable",
+        "identifier",
+        0.0
+      ],
+      [
+        "InvocationTargetException",
+        "identifier",
+        0.0
+      ],
+      [
+        "Throwable",
+        "identifier",
+        0.0
+      ],
+      [
+        "t",
+        "identifier",
+        0.0
+      ],
+      [
+        "egetTargetException",
+        "identifier",
+        0.0
+      ],
+      [
+        "ift",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "iffailedOver",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċĉĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "createPrimaryConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifthis",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.9221013851791726,
+    "syntax_shap_sum": 2.4787459168057366,
+    "identifier_count": 83,
+    "syntax_count": 44,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      18,
+      20,
+      22,
+      24,
+      25,
+      27,
+      28,
+      29,
+      30,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      41,
+      42,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      54,
+      55,
+      56,
+      58,
+      60,
+      63,
+      65,
+      68,
+      71,
+      73,
+      76,
+      77,
+      78,
+      79,
+      80,
+      82,
+      83,
+      84,
+      85,
+      86,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      98,
+      99,
+      100,
+      101,
+      102,
+      105,
+      106,
+      108,
+      109,
+      110,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      19,
+      21,
+      23,
+      26,
+      31,
+      40,
+      43,
+      53,
+      57,
+      59,
+      61,
+      62,
+      64,
+      66,
+      67,
+      69,
+      70,
+      72,
+      74,
+      75,
+      81,
+      87,
+      97,
+      103,
+      104,
+      107,
+      111
+    ],
+    "predicted_pattern": "None",
+    "true_pattern": "Proxy",
+    "correct": false,
+    "confidence": 0.9944697618484497
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": false
+  }
+}

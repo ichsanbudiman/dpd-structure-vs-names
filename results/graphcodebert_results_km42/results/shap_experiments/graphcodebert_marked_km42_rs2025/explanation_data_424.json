@@ -1,0 +1,1269 @@
+{
+  "sample_index": 424,
+  "sample_metadata": {
+    "original_text": "package org.jbehave.core.embedder;\n\nimport java.io.File;\nimport java.util.ArrayList;\nimport java.util.Arrays;\nimport java.util.List;\nimport java.util.Properties;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.ThreadPoolExecutor;\n\nimport org.apache.commons.lang.StringUtils;\nimport org.apache.commons.lang.builder.ToStringBuilder;\nimport org.apache.commons.lang.builder.ToStringStyle;\nimport org.jbehave.core.ConfigurableEmbedder;\nimport org.jbehave.core.Embeddable;\nimport org.jbehave.core.configuration.Configuration;\nimport org.jbehave.core.configuration.MostUsefulConfiguration;\nimport org.jbehave.core.embedder.executors.FixedThreadExecutors;\nimport org.jbehave.core.failures.BatchFailures;\nimport org.jbehave.core.failures.FailingUponPendingStep;\nimport org.jbehave.core.junit.AnnotatedEmbedderRunner;\nimport org.jbehave.core.junit.AnnotatedEmbedderUtils;\nimport org.jbehave.core.model.Story;\nimport org.jbehave.core.model.StoryMaps;\nimport org.jbehave.core.reporters.ReportsCount;\nimport org.jbehave.core.reporters.StepdocReporter;\nimport org.jbehave.core.reporters.StoryReporterBuilder;\nimport org.jbehave.core.reporters.ViewGenerator;\nimport org.jbehave.core.steps.CandidateSteps;\nimport org.jbehave.core.steps.InjectableStepsFactory;\nimport org.jbehave.core.steps.ProvidedStepsFactory;\nimport org.jbehave.core.steps.StepFinder;\nimport org.jbehave.core.steps.Stepdoc;\n\n\n[CLASS] public class Embedder {\n\n[VAR]     private StoryMapper storyMapper;\n[VAR]     private StoryRunner storyRunner;\n[VAR]     private EmbedderMonitor embedderMonitor;\n[INVOKE] [VAR]     private EmbedderClassLoader classLoader = new EmbedderClassLoader(this.getClass().getClassLoader());\n[VAR]     private EmbedderControls embedderControls = new EmbedderControls();\n[VAR]     private EmbedderFailureStrategy embedderFailureStrategy = new ThrowingRunningStoriesFailed();\n[VAR]     private Configuration configuration = new MostUsefulConfiguration();\n[VAR]     private List<CandidateSteps> candidateSteps = new ArrayList<CandidateSteps>();\n[VAR]     private InjectableStepsFactory stepsFactory;\n[INVOKE] [VAR]     private List<String> metaFilters = Arrays.asList();\n[VAR]     private Properties systemProperties = new Properties();\n[VAR]     private ExecutorService executorService;\n[VAR]     private boolean executorServiceCreated;\n[VAR]     private StoryManager storyManager;\n\n[METH]     public Embedder() {\n        this(new StoryMapper(), new StoryRunner(), new PrintStreamEmbedderMonitor());\n    }\n\n[METH]     public Embedder(StoryMapper storyMapper, StoryRunner storyRunner, EmbedderMonitor embedderMonitor) {\n        this.storyMapper = storyMapper;\n        this.storyRunner = storyRunner;\n        this.embedderMonitor = embedderMonitor;\n    }\n\n[METH]     public void mapStoriesAsPaths(List<String> storyPaths) {\n[INVOKE] [VAR]         EmbedderControls embedderControls = embedderControls();\n[INVOKE]         embedderMonitor.usingControls(embedderControls);\n\n[INVOKE]         if (embedderControls.skip()) {\n[INVOKE]             embedderMonitor.storiesSkipped(storyPaths);\n            return;\n        }\n\n[INVOKE]         processSystemProperties();\n\n[INVOKE] [VAR]         StoryManager storyManager = storyManager();\n        for (String storyPath : storyPaths) {\n[INVOKE] [VAR]             Story story = storyManager.storyOfPath(storyPath);\n[INVOKE]             embedderMonitor.mappingStory(storyPath, metaFilters);\n[INVOKE]             storyMapper.map(story, new MetaFilter(\"\"));\n            for (String filter : metaFilters) {\n[INVOKE]                 storyMapper.map(story, new MetaFilter(filter));\n            }\n        }\n\n[INVOKE]         generateMapsView(storyMapper.getStoryMaps());\n\n    }\n\n[METH]     private void generateMapsView(StoryMaps storyMaps) {\n[INVOKE] [VAR]         Configuration configuration = configuration();\n[INVOKE] [VAR]         StoryReporterBuilder builder = configuration.storyReporterBuilder();\n[INVOKE] [VAR]         File outputDirectory = builder.outputDirectory();\n[INVOKE] [VAR]         Properties viewResources = builder.viewResources();\n[INVOKE] [VAR]         ViewGenerator viewGenerator = configuration.viewGenerator();\n        try {\n[INVOKE]             embedderMonitor.generatingMapsView(outputDirectory, storyMaps, viewResources);\n[INVOKE]             viewGenerator.generateMapsView(outputDirectory, storyMaps, viewResources);\n        } catch (RuntimeException e) {\n[INVOKE]             embedderMonitor.mapsViewGenerationFailed(outputDirectory, storyMaps, viewResources, e);\n            throw new ViewGenerationFailed(outputDirectory, storyMaps, viewResources, e);\n        }\n    }\n\n[METH]     public void runAsEmbeddables(List<String> classNames) {\n[INVOKE] [VAR]         EmbedderControls embedderControls = embedderControls();\n[INVOKE]         embedderMonitor.usingControls(embedderControls);\n\n[INVOKE]         if (embedderControls.skip()) {\n[INVOKE]             embedderMonitor.embeddablesSkipped(classNames);\n            return;\n        }\n\n[INVOKE] [VAR]         BatchFailures failures = new BatchFailures(embedderControls.verboseFailures());\n[INVOKE]         for (Embeddable embeddable : embeddables(classNames, classLoader())) {\n[INVOKE] [VAR]             String name = embeddable.getClass().getName();\n            try {\n[INVOKE]                 embedderMonitor.runningEmbeddable(name);\n[INVOKE]                 embeddable.useEmbedder(this);\n[INVOKE]                 embeddable.run();\n            } catch (Throwable e) {\n[INVOKE]                 if (embedderControls.batch()) {\n                    \n[INVOKE]                     failures.put(name, e);\n                } else {\n[INVOKE]                     if (ignoreFailure(embedderControls)) {\n[INVOKE]                         embedderMonitor.embeddableFailed(name, e);\n                    } else {\n                        throw new RunningEmbeddablesFailed(name, e);\n                    }\n                }\n            }\n        }\n\n[INVOKE]         if (embedderControls.batch() && failures.size() > 0) {\n[INVOKE]             if (ignoreFailure(embedderControls)) {\n[INVOKE]                 embedderMonitor.batchFailed(failures);\n            } else {\n                throw new RunningEmbeddablesFailed(failures);\n            }\n        }\n\n    }\n\n[METH]     private boolean ignoreFailure(EmbedderControls embedderControls) {\n[INVOKE] [VAR]         boolean ignore = embedderControls.ignoreFailureInStories();\n[INVOKE]         if (embedderControls.generateViewAfterStories()) {\n[INVOKE]             ignore = ignore && embedderControls.ignoreFailureInView();\n        }\n        return ignore;\n    }\n\n[METH]     private List<Embeddable> embeddables(List<String> classNames, EmbedderClassLoader classLoader) {\n[VAR]         List<Embeddable> embeddables = new ArrayList<Embeddable>();\n        for (String className : classNames) {\n[INVOKE]             if (!classLoader.isAbstract(className)) {\n[INVOKE]                 embeddables.add(classLoader.newInstance(Embeddable.class, className));\n            }\n        }\n        return embeddables;\n    }\n\n[METH]     public void runStoriesWithAnnotatedEmbedderRunner(List<String> classNames) {\n[INVOKE] [VAR]         EmbedderClassLoader classLoader = classLoader();\n        for (String className : classNames) {\n[INVOKE]             embedderMonitor.runningWithAnnotatedEmbedderRunner(className);\n[INVOKE] [VAR]             AnnotatedEmbedderRunner runner = AnnotatedEmbedderUtils.annotatedEmbedderRunner(className, classLoader);\n            try {\n[INVOKE] [VAR]                 Object annotatedInstance = runner.createTest();\n                if (annotatedInstance instanceof Embeddable) {\n                    ((Embeddable) annotatedInstance).run();\n                } else {\n[INVOKE]                     embedderMonitor.annotatedInstanceNotOfType(annotatedInstance, Embeddable.class);\n                }\n            } catch (Throwable e) {\n                throw new AnnotatedEmbedderRunFailed(runner, e);\n            }\n        }\n    }\n\n[METH]     public void runStoriesAsPaths(List<String> storyPaths) {\n\n[INVOKE]         processSystemProperties();\n\n[INVOKE]         embedderMonitor.usingControls(embedderControls);\n\n[INVOKE]         if (embedderControls.skip()) {\n[INVOKE]             embedderMonitor.storiesSkipped(storyPaths);\n            return;\n        }\n\n        try {\n\n            \n[INVOKE] [VAR]             StoryManager storyManager = createStoryManager();\n[INVOKE] [VAR]             MetaFilter filter = metaFilter();\n[INVOKE] [VAR]             BatchFailures failures = new BatchFailures(embedderControls.verboseFailures());\n\n            \n[INVOKE]             storyManager.runStories(storyPaths, filter, failures);\n\n            \n[INVOKE]             handleFailures(failures);\n\n        } finally {\n\n            \n            \n[INVOKE]             if (embedderControls.generateViewAfterStories()) {\n[INVOKE]                 generateReportsView();\n            }\n[INVOKE]             shutdownExecutorService();\n\n        }\n    }\n\n[METH]     private void handleFailures(BatchFailures failures) {\n[INVOKE]         if (failures.size() > 0) {\n[INVOKE]             if (embedderControls.ignoreFailureInStories()) {\n[INVOKE]                 embedderMonitor.batchFailed(failures);\n            } else {\n[INVOKE]                 embedderFailureStrategy.handleFailures(failures);\n            }\n        }\n    }\n\n[METH]     public void generateReportsView() {\n[INVOKE] [VAR]         StoryReporterBuilder builder = configuration().storyReporterBuilder();\n[INVOKE] [VAR]         File outputDirectory = builder.outputDirectory();\n[INVOKE] [VAR]         List<String> formatNames = builder.formatNames(true);\n[INVOKE]         generateReportsView(outputDirectory, formatNames, builder.viewResources());\n    }\n\n[METH]     public void generateReportsView(File outputDirectory, List<String> formats, Properties viewResources) {\n\n[INVOKE]         if (embedderControls.skip()) {\n[INVOKE]             embedderMonitor.reportsViewNotGenerated();\n            return;\n        }\n[INVOKE] [VAR]         ViewGenerator viewGenerator = configuration().viewGenerator();\n        try {\n[INVOKE]             embedderMonitor.generatingReportsView(outputDirectory, formats, viewResources);\n[INVOKE]             viewGenerator.generateReportsView(outputDirectory, formats, viewResources);\n        } catch (RuntimeException e) {\n[INVOKE]             embedderMonitor.reportsViewGenerationFailed(outputDirectory, formats, viewResources, e);\n            throw new ViewGenerationFailed(outputDirectory, formats, viewResources, e);\n        }\n[INVOKE] [VAR]         ReportsCount count = viewGenerator.getReportsCount();\n[INVOKE]         embedderMonitor.reportsViewGenerated(count);\n[INVOKE]         handleFailures(count);\n\n    }\n\n[METH]     private void handleFailures(ReportsCount count) {\n[INVOKE] [VAR]         boolean failed = count.failed();\n[INVOKE]         if (configuration().pendingStepStrategy() instanceof FailingUponPendingStep) {\n[INVOKE]             failed = failed || count.pending();\n        }\n        if (failed) {\n[INVOKE]             if (embedderControls.ignoreFailureInView()) {\n[INVOKE]                 embedderMonitor.reportsViewFailures(count);\n            } else {\n[INVOKE]                 embedderFailureStrategy.handleFailures(count);\n            }\n        }\n    }\n\n[METH]     public void generateCrossReference() {\n[INVOKE] [VAR]         StoryReporterBuilder builder = configuration().storyReporterBuilder();\n[INVOKE]         if (builder.hasCrossReference()) {\n[INVOKE]             builder.crossReference().outputToFiles(builder);\n        }\n    }\n\n[METH]     public void reportStepdocs() {\n[INVOKE]         reportStepdocs(configuration(), candidateSteps());\n    }\n\n[METH]     public void reportStepdocsAsEmbeddables(List<String> classNames) {\n[INVOKE] [VAR]         EmbedderControls embedderControls = embedderControls();\n[INVOKE]         if (embedderControls.skip()) {\n[INVOKE]             embedderMonitor.embeddablesSkipped(classNames);\n            return;\n        }\n\n[INVOKE]         for (Embeddable embeddable : embeddables(classNames, classLoader())) {\n            if (embeddable instanceof ConfigurableEmbedder) {\n[VAR]                 ConfigurableEmbedder configurableEmbedder = (ConfigurableEmbedder) embeddable;\n[INVOKE] [VAR]                 List<CandidateSteps> steps = configurableEmbedder.candidateSteps();\n[INVOKE]                 if (steps.isEmpty()) {\n[INVOKE]                     steps = configurableEmbedder.stepsFactory().createCandidateSteps();\n                }\n[INVOKE]                 reportStepdocs(configurableEmbedder.configuration(), steps);\n            } else {\n[INVOKE]                 embedderMonitor.embeddableNotConfigurable(embeddable.getClass().getName());\n            }\n        }\n    }\n\n[METH]     public void reportStepdocs(Configuration configuration, List<CandidateSteps> candidateSteps) {\n[INVOKE] [VAR]         StepFinder finder = configuration.stepFinder();\n[INVOKE] [VAR]         StepdocReporter reporter = configuration.stepdocReporter();\n[INVOKE] [VAR]         List<Object> stepsInstances = finder.stepsInstances(candidateSteps);\n[INVOKE]         reporter.stepdocs(finder.stepdocs(candidateSteps), stepsInstances);\n    }\n\n[METH]     public void reportMatchingStepdocs(String stepAsString) {\n[INVOKE] [VAR]         Configuration configuration = configuration();\n[INVOKE] [VAR]         List<CandidateSteps> candidateSteps = candidateSteps();\n[INVOKE] [VAR]         StepFinder finder = configuration.stepFinder();\n[INVOKE] [VAR]         StepdocReporter reporter = configuration.stepdocReporter();\n[INVOKE] [VAR]         List<Stepdoc> matching = finder.findMatching(stepAsString, candidateSteps);\n[INVOKE] [VAR]         List<Object> stepsInstances = finder.stepsInstances(candidateSteps);\n[INVOKE]         reporter.stepdocsMatching(stepAsString, matching, stepsInstances);\n    }\n\n[METH]     public void processSystemProperties() {\n[INVOKE] [VAR]         Properties properties = systemProperties();\n[INVOKE]         embedderMonitor.processingSystemProperties(properties);\n[INVOKE]         if (!properties.isEmpty()) {\n[INVOKE]             for (Object key : properties.keySet()) {\n[VAR]                 String name = (String) key;\n[INVOKE] [VAR]                 String value = properties.getProperty(name);\n[INVOKE]                 System.setProperty(name, value);\n[INVOKE]                 embedderMonitor.systemPropertySet(name, value);\n            }\n        }\n    }\n\n[METH]     public EmbedderClassLoader classLoader() {\n        return classLoader;\n    }\n\n[METH]     public Configuration configuration() {\n[INVOKE]         configureThreads(configuration, embedderControls.threads());\n        return configuration;\n    }\n\n[METH]     public List<CandidateSteps> candidateSteps() {\n        return candidateSteps;\n    }\n\n[METH]     public InjectableStepsFactory stepsFactory() {\n        if (stepsFactory == null) {\n            stepsFactory = new ProvidedStepsFactory(candidateSteps);\n        }\n        return stepsFactory;\n    }\n\n[METH]     public EmbedderControls embedderControls() {\n        return embedderControls;\n    }\n\n[METH]     public EmbedderMonitor embedderMonitor() {\n        return embedderMonitor;\n    }\n\n[METH]     public EmbedderFailureStrategy embedderFailureStrategy() {\n        return embedderFailureStrategy;\n    }\n\n[METH]     public boolean hasExecutorService() {\n        return executorService != null;\n    }\n\n[METH]     public ExecutorService executorService() {\n        if (executorService == null) {\n[INVOKE]             executorService = createExecutorService();\n            executorServiceCreated = true;\n        }\n        return executorService;\n    }\n\n    \n[METH]     private ExecutorService createExecutorService() {\n[INVOKE]         return new FixedThreadExecutors().create(embedderControls);\n    }\n\n    \n[METH]     protected void shutdownExecutorService() {\n        if (executorServiceCreated) {\n[INVOKE]             executorService.shutdownNow();\n            executorService = null;\n            executorServiceCreated = false;\n        }\n    }\n\n[METH]     public StoryManager storyManager() {\n        if (storyManager == null) {\n[INVOKE]             storyManager = createStoryManager();\n        }\n        return storyManager;\n    }\n\n[METH]     private StoryManager createStoryManager() {\n[INVOKE]         return new StoryManager(configuration(), embedderControls(), embedderMonitor(), executorService(),\n[INVOKE]                 stepsFactory(), storyRunner());\n    }\n\n[METH]     private void configureThreads(Configuration configuration, int threads) {\n[INVOKE] [VAR]         StoryReporterBuilder reporterBuilder = configuration.storyReporterBuilder();\n[INVOKE]         reporterBuilder.withMultiThreading(threads > 1);\n[INVOKE]         configuration.useStoryReporterBuilder(reporterBuilder);\n    }\n\n[METH]     public List<String> metaFilters() {\n        return metaFilters;\n    }\n\n[METH]     public MetaFilter metaFilter() {\n[INVOKE]         return new MetaFilter(StringUtils.join(metaFilters, \" \"), embedderMonitor);\n    }\n\n[METH]     public StoryRunner storyRunner() {\n        return storyRunner;\n    }\n\n[METH]     public Properties systemProperties() {\n        return systemProperties;\n    }\n\n[METH]     public void useClassLoader(EmbedderClassLoader classLoader) {\n        this.classLoader = classLoader;\n    }\n\n[METH]     public void useConfiguration(Configuration configuration) {\n        this.configuration = configuration;\n    }\n\n[METH]     public void useCandidateSteps(List<CandidateSteps> candidateSteps) {\n        this.candidateSteps = candidateSteps;\n    }\n\n[METH]     public void useStepsFactory(InjectableStepsFactory stepsFactory) {\n        this.stepsFactory = stepsFactory;\n    }\n\n[METH]     public void useEmbedderControls(EmbedderControls embedderControls) {\n        this.embedderControls = embedderControls;\n    }\n\n[METH]     public void useEmbedderFailureStrategy(EmbedderFailureStrategy failureStategy) {\n        this.embedderFailureStrategy = failureStategy;\n    }\n\n[METH]     public void useEmbedderMonitor(EmbedderMonitor embedderMonitor) {\n        this.embedderMonitor = embedderMonitor;\n    }\n\n[METH]     public void useExecutorService(ExecutorService executorService) {\n        this.executorService = executorService;\n[INVOKE]         embedderMonitor.usingExecutorService(executorService);\n    }\n\n[METH]     public void useMetaFilters(List<String> metaFilters) {\n        this.metaFilters = metaFilters;\n    }\n\n[METH]     public void useStoryRunner(StoryRunner storyRunner) {\n        this.storyRunner = storyRunner;\n    }\n\n[METH]     public void useSystemProperties(Properties systemProperties) {\n        this.systemProperties = systemProperties;\n    }\n\n    @Override\n[METH]     public String toString() {\n[INVOKE]         return ToStringBuilder.reflectionToString(this, ToStringStyle.SHORT_PREFIX_STYLE);\n    }\n\n[INTERFACE]     public static interface EmbedderFailureStrategy {\n\n[METH]         void handleFailures(BatchFailures failures);\n\n[METH]         void handleFailures(ReportsCount count);\n\n    }\n\n[CLASS]     public static class ThrowingRunningStoriesFailed implements EmbedderFailureStrategy {\n\n[METH]         public void handleFailures(BatchFailures failures) {\n            throw new RunningStoriesFailed(failures);\n        }\n\n[METH]         public void handleFailures(ReportsCount count) {\n            throw new RunningStoriesFailed(count);\n        }\n\n    }\n\n    @SuppressWarnings(\"serial\")\n[CLASS]     public static class AnnotatedEmbedderRunFailed extends RuntimeException {\n\n[METH]         public AnnotatedEmbedderRunFailed(AnnotatedEmbedderRunner runner, Throwable cause) {\n[INVOKE]             super(\"Annotated embedder run failed with runner \" + runner.toString(), cause);\n        }\n\n    }\n\n    @SuppressWarnings(\"serial\")\n[CLASS]     public static class RunningEmbeddablesFailed extends RuntimeException {\n\n[METH]         public RunningEmbeddablesFailed(String name, Throwable failure) {\n            super(\"Failure in running embeddable: \" + name, failure);\n        }\n\n[METH]         public RunningEmbeddablesFailed(BatchFailures failures) {\n            super(\"Failures in running embeddables: \" + failures);\n        }\n\n    }\n\n    @SuppressWarnings(\"serial\")\n[CLASS]     public static class RunningStoriesFailed extends RuntimeException {\n\n[METH]         public RunningStoriesFailed(ReportsCount reportsCount) {\n            super(\"Failures in running stories: \" + reportsCount);\n        }\n\n[METH]         public RunningStoriesFailed(BatchFailures failures) {\n            super(\"Failures in running stories: \" + failures);\n        }\n\n    }\n\n    @SuppressWarnings(\"serial\")\n[CLASS]     public static class ViewGenerationFailed extends RuntimeException {\n[METH]         public ViewGenerationFailed(File outputDirectory, List<String> formats, Properties viewResources,\n                RuntimeException cause) {\n            super(\"View generation failed to \" + outputDirectory + \" for formats \" + formats + \" and resources \"\n                    + viewResources, cause);\n        }\n\n[METH]         public ViewGenerationFailed(File outputDirectory, StoryMaps storyMaps, Properties viewResources,\n                RuntimeException cause) {\n            super(\"View generation failed to \" + outputDirectory + \" for story maps \" + storyMaps + \" for resources \"\n                    + viewResources, cause);\n        }\n    }\n\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-30T03:10:08.999623"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9252787828445435,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.004993404261767864,
+      "Adapter": 0.0013246183516457677,
+      "Builder": 0.9252787828445435,
+      "Decorator": 0.001192697905935347,
+      "Facade": 0.02699681743979454,
+      "FactoryMethod": 0.003343583084642887,
+      "Memento": 0.0017699397867545485,
+      "None": 0.026481790468096733,
+      "Observer": 0.0005689524696208537,
+      "Prototype": 0.0017003993270918727,
+      "Proxy": 0.0017062487313523889,
+      "Singleton": 0.001027478720061481,
+      "Visitor": 0.0036152510438114405
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "embed",
+      "der",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Ar",
+      "rays",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Pro",
+      "perties",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Exec",
+      "utor",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Thread",
+      "Pool",
+      "Exec",
+      "utor",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "lang",
+      "String",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "lang",
+      "builder",
+      "To",
+      "String",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "lang",
+      "builder",
+      "To",
+      "String",
+      "Style",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "Config",
+      "urable",
+      "Emb",
+      "ed",
+      "der",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "Emb",
+      "edd",
+      "able",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "config",
+      "uration",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "config",
+      "uration",
+      "Most",
+      "Use",
+      "ful",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "embed",
+      "der",
+      "exec",
+      "ut",
+      "ors",
+      "Fixed",
+      "Thread",
+      "Exec",
+      "ut",
+      "ors",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "fail",
+      "ures",
+      "B",
+      "atch",
+      "Fail",
+      "ures",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "fail",
+      "ures",
+      "F",
+      "ailing",
+      "Upon",
+      "P",
+      "ending",
+      "Step",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "j",
+      "unit",
+      "An",
+      "not",
+      "ated",
+      "Emb",
+      "ed",
+      "der",
+      "Runner",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "j",
+      "unit",
+      "An",
+      "not",
+      "ated",
+      "Emb",
+      "ed",
+      "der",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "model",
+      "Story",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "model",
+      "Story",
+      "Maps",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "Reports",
+      "Count",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "Step",
+      "doc",
+      "Rep",
+      "orter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "Story",
+      "Rep",
+      "orter",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "re",
+      "por",
+      "ters",
+      "View",
+      "Gener",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Cand",
+      "idate",
+      "Step",
+      "s",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "In",
+      "ject",
+      "able",
+      "Step",
+      "s",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Prov",
+      "ided",
+      "Step",
+      "s",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Step",
+      "F",
+      "inder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Step",
+      "doc",
+      "ĊĊ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠEmb",
+      "ed",
+      "der",
+      "ĊĊ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠStory",
+      "M",
+      "apper",
+      "Ġstory",
+      "M",
+      "apper",
+      "Ċ",
+      "[VAR]"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgjbehavecoreembedder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.3398960640463736
+      },
+      {
+        "index": 5,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": -0.04690932280725167
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilArrays",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.6770389012373923
+      },
+      {
+        "index": 11,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilconcurrentExecutorService",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilconcurrentThreadPoolExecutor",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.26246991013212084
+      },
+      {
+        "index": 17,
+        "token": "orgapachecommonslangStringUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachecommonslangbuilderToStringBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachecommonslangbuilderToStringStyle",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgjbehavecoreConfigurableEmbedder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgjbehavecoreEmbeddable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgjbehavecoreconfigurationConfiguration",
+        "type": "identifier",
+        "shap_value": 0.3398960640463736
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgjbehavecoreconfigurationMostUsefulConfiguration",
+        "type": "identifier",
+        "shap_value": 0.4583551671355519
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgjbehavecoreembedderexecutorsFixedThreadExecutors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgjbehavecorefailuresBatchFailures",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgjbehavecorefailuresFailingUponPendingStep",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgjbehavecorejunitAnnotatedEmbedderRunner",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgjbehavecorejunitAnnotatedEmbedderUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgjbehavecoremodelStory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgjbehavecoremodelStoryMaps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgjbehavecorereportersReportsCount",
+        "type": "identifier",
+        "shap_value": 0.2754173599260259
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgjbehavecorereportersStepdocReporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.07820931200354406
+      },
+      {
+        "index": 49,
+        "token": "orgjbehavecorereportersStoryReporterBuilder",
+        "type": "identifier",
+        "shap_value": 0.3412515387997381
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgjbehavecorereportersViewGenerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgjbehavecorestepsCandidateSteps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgjbehavecorestepsInjectableStepsFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgjbehavecorestepsProvidedStepsFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgjbehavecorestepsStepFinder",
+        "type": "identifier",
+        "shap_value": 0.8021575360481886
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgjbehavecorestepsStepdoc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "Embedder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "StoryMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "storyMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreembedder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.3398960640463736
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        -0.04690932280725167
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrays",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.6770389012373923
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentExecutorService",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentThreadPoolExecutor",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.26246991013212084
+      ],
+      [
+        "orgapachecommonslangStringUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonslangbuilderToStringBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonslangbuilderToStringStyle",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreConfigurableEmbedder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreEmbeddable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreconfigurationConfiguration",
+        "identifier",
+        0.3398960640463736
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreconfigurationMostUsefulConfiguration",
+        "identifier",
+        0.4583551671355519
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreembedderexecutorsFixedThreadExecutors",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorefailuresBatchFailures",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorefailuresFailingUponPendingStep",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorejunitAnnotatedEmbedderRunner",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorejunitAnnotatedEmbedderUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoremodelStory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoremodelStoryMaps",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersReportsCount",
+        "identifier",
+        0.2754173599260259
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersStepdocReporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.07820931200354406
+      ],
+      [
+        "orgjbehavecorereportersStoryReporterBuilder",
+        "identifier",
+        0.3412515387997381
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersViewGenerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsCandidateSteps",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsInjectableStepsFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsProvidedStepsFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsStepFinder",
+        "identifier",
+        0.8021575360481886
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsStepdoc",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Embedder",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "StoryMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "storyMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.217077665955878,
+    "syntax_shap_sum": 1.310704864612179,
+    "identifier_count": 27,
+    "syntax_count": 44,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      65,
+      68,
+      69
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      63,
+      64,
+      66,
+      67,
+      70
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Facade",
+    "correct": false,
+    "confidence": 0.9252787828445435
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": false
+  }
+}

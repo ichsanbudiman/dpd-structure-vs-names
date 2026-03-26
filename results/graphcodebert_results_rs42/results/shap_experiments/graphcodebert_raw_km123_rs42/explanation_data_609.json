@@ -1,0 +1,1478 @@
+{
+  "sample_index": 609,
+  "sample_metadata": {
+    "original_text": "\n/*\n * Carrot2 project.\n *\n * Copyright (C) 2002-2012, Dawid Weiss, Stanisław Osiński.\n * All rights reserved.\n *\n * Refer to the full license file \"carrot2.LICENSE\"\n * in the root folder of the repository checkout or at:\n * http://www.carrot2.org/carrot2.LICENSE\n */\n\npackage org.carrot2.workbench.core.helpers;\n\nimport java.beans.Introspector;\nimport java.io.*;\n\nimport org.apache.commons.lang.StringUtils;\nimport org.carrot2.util.ExceptionUtils;\nimport org.carrot2.workbench.core.WorkbenchCorePlugin;\nimport org.eclipse.jface.preference.IPreferenceStore;\nimport org.eclipse.ui.IMemento;\nimport org.eclipse.ui.XMLMemento;\nimport org.simpleframework.xml.Root;\nimport org.simpleframework.xml.core.Persister;\n\n/**\n * Utilities for storing and reading preferences ({@link IMemento},\n * {@link IPreferenceStore}) using <code>org.simpleframework.xml</code> library.\n */\npublic final class SimpleXmlMemento\n{\n    /**\n     * Creates an {@link XMLMemento} from Simple XML-annotated bean.\n     */\n    static IMemento toMemento(Object benchmarkSettings) throws IOException\n    {\n        try\n        {\n            final StringWriter w = new StringWriter();\n            new Persister().write(benchmarkSettings, w);\n            XMLMemento memento = XMLMemento\n                .createReadRoot(new StringReader(w.toString()));\n            return memento;\n        }\n        catch (Exception e)\n        {\n            throw ExceptionUtils.wrapAs(IOException.class, e);\n        }\n    }\n\n    /**\n     * Reads an object from a {@link IMemento}. The memento's type (root) must equal the\n     * bean's {@link Root} annotation name attribute.\n     */\n    static <T> T fromMemento(Class<T> clazz, IMemento memento) throws IOException\n    {\n        try\n        {\n            final StringWriter sw = new StringWriter();\n            final XMLMemento m = XMLMemento.createWriteRoot(memento.getType());\n            m.putMemento(memento);\n            m.save(sw);\n            return new Persister().read(clazz, new StringReader(sw.toString()));\n        }\n        catch (Exception e)\n        {\n            throw ExceptionUtils.wrapAs(IOException.class, e);\n        }\n    }\n\n    /**\n     * A shortcut for:\n     * \n     * <pre>\n     * fromMemento(clazz, memento.getChild(childName))\n     * </pre>\n     * \n     * verifying precondition that only one child of a given name exists.\n     */\n    static <T> T fromMemento(Class<T> clazz, IMemento memento, String childName)\n        throws IOException\n    {\n        final IMemento [] children = memento.getChildren(childName);\n        if (children.length != 1)\n        {\n            throw new IOException(\"Expected a single node named '\" + childName\n                + \"' under memento '\" + memento.getType() + \"'.\");\n        }\n        return fromMemento(clazz, children[0]);\n    }\n\n    /**\n     * Convert any {@link IMemento} to a string.\n     */\n    public static String toString(IMemento memento)\n    {\n        if (!(memento instanceof XMLMemento))\n        {\n            XMLMemento m = XMLMemento.createWriteRoot(memento.getType());\n            m.putMemento(memento);\n            memento = m;\n        }\n\n        try\n        {\n            final StringWriter w = new StringWriter();\n            ((XMLMemento) memento).save(w);\n            return w.toString();\n        }\n        catch (Exception e)\n        {\n            throw new RuntimeException(e);\n        }\n    }\n\n    /**\n     * Convert any <code>org.simpleframework.xml</code>-enabled object to an XML string.\n     */\n    public static String toString(Object object) throws IOException\n    {\n        checkObject(object);\n\n        try\n        {\n            final StringWriter w = new StringWriter();\n            new Persister().write(object, w);\n            return w.toString();\n        }\n        catch (Exception e)\n        {\n            throw ExceptionUtils.wrapAs(IOException.class, e);\n        }\n    }\n\n    /**\n     * Convert an XML string to <code>org.simpleframework.xml</code>-enabled object.\n     */\n    public static <T> T fromString(Class<T> clazz, String xml) throws IOException\n    {\n        try\n        {\n            final StringReader r = new StringReader(xml);\n            return new Persister().read(clazz, r);\n        }\n        catch (Exception e)\n        {\n            throw ExceptionUtils.wrapAs(IOException.class, e);\n        }\n    }\n\n    /**\n     * Add a child node to a given memento, named after the object's {@link Root}\n     * annotation.\n     */\n    public static void addChild(IMemento memento, Object object) throws IOException\n    {\n        checkObject(object);\n\n        final IMemento child = toMemento(object);\n        memento.createChild(child.getType()).putMemento(child);\n    }\n\n    /**\n     * Returns an object deserialized from a child node of a given memento.\n     */\n    public static <T> T getChild(Class<T> clazz, IMemento memento) throws IOException\n    {\n        Root root = clazz.getAnnotation(Root.class);\n\n        if (root == null)\n        {\n            throw new IllegalArgumentException(\"Missing @Root annotation on: \"\n                + clazz.getName());\n        }\n\n        String childName = root.name();\n        if (StringUtils.isEmpty(childName))\n        {\n            childName = getClassName(clazz);\n        }\n\n        IMemento [] children = memento.getChildren(childName);\n        if (children.length == 0)\n        {\n            return null;\n        }\n\n        if (children.length != 1)\n        {\n            throw new IOException(\"More than one child named '\" + childName + \"':\"\n                + children.length);\n        }\n\n        return fromMemento(clazz, children[0]);\n    }\n\n    /**\n     * Save an object to global plugin's preference store.\n     */\n    public static void toPreferenceStore(String globalPreferenceKey, Object object)\n    {\n        final IPreferenceStore prefStore = \n            WorkbenchCorePlugin.getDefault().getPreferenceStore();\n        try\n        {\n            prefStore.setValue(globalPreferenceKey, toString(object));\n        }\n        catch (IOException e)\n        {\n            Utils.logError(e, false);\n        }\n    }\n\n    /**\n     * Read an object from the global plugin's preference store. May return\n     * <code>null</code> if an error occurred. \n     */\n    public static <T> T fromPreferenceStore(Class<T> clazz, String globalPreferenceKey)\n    {\n        final IPreferenceStore prefStore = \n            WorkbenchCorePlugin.getDefault().getPreferenceStore();\n        final String xml = prefStore.getString(globalPreferenceKey);\n        if (!StringUtils.isEmpty(xml))\n        {\n            try\n            {\n                return fromString(clazz, xml);\n            }\n            catch (IOException e)\n            {\n                Utils.logError(e, false);\n            }\n        }\n        return null;\n    }\n\n    /**\n     * Check if the target contains simple XML's annotation.\n     */\n    private static void checkObject(Object object)\n    {\n        Root root = object.getClass().getAnnotation(Root.class);\n        if (root == null)\n        {\n            throw new IllegalArgumentException(\"Missing @Root annotation on: \"\n                + object.getClass());\n        }\n    }\n\n    /**\n     * Mimics SimpleXML's naming for classes without {@link Root#name()}.\n     */\n    private static String getClassName(Class<?> type)\n    {\n        if (type.isArray()) type = type.getComponentType();\n        final String name = type.getSimpleName();\n        if (type.isPrimitive()) return name;\n        else return Introspector.decapitalize(name);\n    }\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-02T04:07:46.879844"
+  },
+  "prediction": {
+    "predicted_pattern": "None",
+    "confidence": 0.5211119055747986,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.03547372668981552,
+      "Adapter": 0.0037960715126246214,
+      "Builder": 0.07424861937761307,
+      "Decorator": 0.011820262297987938,
+      "Facade": 0.20432865619659424,
+      "FactoryMethod": 0.004051605239510536,
+      "Memento": 0.015206175856292248,
+      "None": 0.5211119055747986,
+      "Observer": 0.0034933534916490316,
+      "Prototype": 0.05578787997364998,
+      "Proxy": 0.059778228402137756,
+      "Singleton": 0.006709611508995295,
+      "Visitor": 0.0041939131915569305
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "Ċ",
+      "ĠCar",
+      "rot",
+      "2",
+      "Ġproject",
+      "Ċ",
+      "Ċ",
+      "ĠCopyright",
+      "C",
+      "Ġ2002",
+      "2012",
+      "ĠDaw",
+      "id",
+      "ĠWeiss",
+      "ĠStan",
+      "is",
+      "ÅĤ",
+      "aw",
+      "ĠOs",
+      "i",
+      "Å",
+      "Ħ",
+      "ski",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "Ċ",
+      "Ċ",
+      "ĠRefer",
+      "Ġto",
+      "Ġthe",
+      "Ġfull",
+      "Ġlicense",
+      "Ġfile",
+      "car",
+      "rot",
+      "2",
+      "L",
+      "IC",
+      "ENSE",
+      "Ċ",
+      "Ġin",
+      "Ġthe",
+      "Ġroot",
+      "Ġfolder",
+      "Ġof",
+      "Ġthe",
+      "Ġrepository",
+      "Ġcheckout",
+      "Ġor",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "car",
+      "rot",
+      "2",
+      "org",
+      "car",
+      "rot",
+      "2",
+      "L",
+      "IC",
+      "ENSE",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "car",
+      "rot",
+      "2",
+      "work",
+      "bench",
+      "core",
+      "help",
+      "ers",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "beans",
+      "Int",
+      "ro",
+      "spect",
+      "or",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "lang",
+      "String",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "car",
+      "rot",
+      "2",
+      "util",
+      "Exception",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "car",
+      "rot",
+      "2",
+      "work",
+      "bench",
+      "core",
+      "Work",
+      "bench",
+      "Core",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "pre",
+      "ference",
+      "IP",
+      "reference",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "ui",
+      "IM",
+      "ement",
+      "o",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "ui",
+      "X",
+      "ML",
+      "M",
+      "ement",
+      "o",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "simple",
+      "framework",
+      "xml",
+      "Root",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "simple",
+      "framework",
+      "xml",
+      "core",
+      "Pers",
+      "ister",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠUtilities",
+      "Ġfor",
+      "Ġstoring",
+      "Ġand",
+      "Ġreading",
+      "Ġpreferences",
+      "link",
+      "ĠIM",
+      "ement",
+      "o",
+      "Ċ",
+      "link",
+      "ĠIP",
+      "reference",
+      "Store",
+      "Ġusing",
+      "code",
+      "org",
+      "simple",
+      "framework",
+      "xml",
+      "code",
+      "Ġlibrary",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġfinal",
+      "Ġclass",
+      "ĠSimple",
+      "X",
+      "ml",
+      "M",
+      "ement",
+      "o",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠCreat",
+      "es",
+      "Ġan",
+      "link",
+      "ĠXML",
+      "M",
+      "ement",
+      "o",
+      "Ġfrom",
+      "ĠSimple",
+      "ĠXML",
+      "annot",
+      "ated",
+      "Ġbean",
+      "Ċ",
+      "Ċ",
+      "Ġstatic",
+      "ĠIM",
+      "ement",
+      "o",
+      "Ġto",
+      "M",
+      "ement",
+      "o",
+      "Object",
+      "Ġbenchmark",
+      "Settings",
+      "Ġthrows",
+      "ĠIO",
+      "Exception",
+      "Ċ",
+      "Ċ",
+      "Ġtry",
+      "Ċ",
+      "Ċ",
+      "Ġfinal",
+      "ĠString",
+      "Writer",
+      "Ġw",
+      "Ġnew",
+      "ĠString",
+      "Writer",
+      "Ċ",
+      "Ġnew",
+      "ĠPers",
+      "ister",
+      "write",
+      "bench",
+      "mark",
+      "Settings",
+      "Ġw",
+      "Ċ",
+      "ĠXML",
+      "M",
+      "ement",
+      "o",
+      "Ġm",
+      "ement",
+      "o",
+      "ĠXML",
+      "M",
+      "ement",
+      "o",
+      "Ċ",
+      "create",
+      "Read",
+      "Root",
+      "new",
+      "ĠString",
+      "Reader",
+      "w",
+      "to",
+      "String",
+      "Ċ",
+      "Ġreturn",
+      "Ġm",
+      "ement",
+      "o",
+      "Ċ",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Carrot2",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "project",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "CopyrightC",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "20022012",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Dawid",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Weiss",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "StanisÅĤaw",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "OsiÅĦski",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "Refer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "full",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "filecarrot2LICENSE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "root",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "folder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "repository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "checkout",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "httpwwwcarrot2orgcarrot2LICENSE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgcarrot2workbenchcorehelpers",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "javabeansIntrospector",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "javaio",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachecommonslangStringUtils",
+        "type": "identifier",
+        "shap_value": -0.0001266394778410281
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgcarrot2utilExceptionUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgcarrot2workbenchcoreWorkbenchCorePlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsejfacepreferenceIPreferenceStore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipseuiIMemento",
+        "type": "identifier",
+        "shap_value": -0.04723721800547093
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipseuiXMLMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgsimpleframeworkxmlRoot",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgsimpleframeworkxmlcorePersister",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "Utilities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "storing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "reading",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "preferenceslink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "IMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "link",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "IPreferenceStore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "usingcodeorgsimpleframeworkxmlcode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "library",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "SimpleXmlMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "Creates",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "anlink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "XMLMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "from",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "Simple",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "XMLannotated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "bean",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "IMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "toMementoObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "benchmarkSettings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "IOException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "try",
+        "type": "syntax",
+        "shap_value": 0.03928808996532951
+      },
+      {
+        "index": 79,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "StringWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "w",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "StringWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "PersisterwritebenchmarkSettings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "w",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "XMLMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "memento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "XMLMemento",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "createReadRootnew",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "StringReaderwtoString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "memento",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Carrot2",
+        "identifier",
+        0.0
+      ],
+      [
+        "project",
+        "identifier",
+        0.0
+      ],
+      [
+        "CopyrightC",
+        "identifier",
+        0.0
+      ],
+      [
+        "20022012",
+        "identifier",
+        0.0
+      ],
+      [
+        "Dawid",
+        "identifier",
+        0.0
+      ],
+      [
+        "Weiss",
+        "identifier",
+        0.0
+      ],
+      [
+        "StanisÅĤaw",
+        "identifier",
+        0.0
+      ],
+      [
+        "OsiÅĦski",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "Refer",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "full",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "filecarrot2LICENSE",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "root",
+        "identifier",
+        0.0
+      ],
+      [
+        "folder",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "repository",
+        "identifier",
+        0.0
+      ],
+      [
+        "checkout",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwcarrot2orgcarrot2LICENSE",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcarrot2workbenchcorehelpers",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javabeansIntrospector",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaio",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonslangStringUtils",
+        "identifier",
+        -0.0001266394778410281
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcarrot2utilExceptionUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcarrot2workbenchcoreWorkbenchCorePlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacepreferenceIPreferenceStore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseuiIMemento",
+        "identifier",
+        -0.04723721800547093
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseuiXMLMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgsimpleframeworkxmlRoot",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgsimpleframeworkxmlcorePersister",
+        "identifier",
+        0.0
+      ],
+      [
+        "Utilities",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "storing",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "reading",
+        "identifier",
+        0.0
+      ],
+      [
+        "preferenceslink",
+        "identifier",
+        0.0
+      ],
+      [
+        "IMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "link",
+        "identifier",
+        0.0
+      ],
+      [
+        "IPreferenceStore",
+        "identifier",
+        0.0
+      ],
+      [
+        "usingcodeorgsimpleframeworkxmlcode",
+        "identifier",
+        0.0
+      ],
+      [
+        "library",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "SimpleXmlMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "Creates",
+        "identifier",
+        0.0
+      ],
+      [
+        "anlink",
+        "identifier",
+        0.0
+      ],
+      [
+        "XMLMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "from",
+        "identifier",
+        0.0
+      ],
+      [
+        "Simple",
+        "identifier",
+        0.0
+      ],
+      [
+        "XMLannotated",
+        "identifier",
+        0.0
+      ],
+      [
+        "bean",
+        "identifier",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "IMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "toMementoObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "benchmarkSettings",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "IOException",
+        "identifier",
+        0.0
+      ],
+      [
+        "try",
+        "syntax",
+        0.03928808996532951
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "StringWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "w",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "StringWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "PersisterwritebenchmarkSettings",
+        "identifier",
+        0.0
+      ],
+      [
+        "w",
+        "identifier",
+        0.0
+      ],
+      [
+        "XMLMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "memento",
+        "identifier",
+        0.0
+      ],
+      [
+        "XMLMemento",
+        "identifier",
+        0.0
+      ],
+      [
+        "createReadRootnew",
+        "identifier",
+        0.0
+      ],
+      [
+        "StringReaderwtoString",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "memento",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.047363857483311955,
+    "syntax_shap_sum": 0.03928808996532951,
+    "identifier_count": 70,
+    "syntax_count": 24,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      29,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      50,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      73,
+      74,
+      75,
+      77,
+      80,
+      81,
+      83,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      93
+    ],
+    "syntax_indices": [
+      28,
+      30,
+      31,
+      32,
+      33,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      51,
+      61,
+      62,
+      63,
+      72,
+      76,
+      78,
+      79,
+      82,
+      84,
+      92
+    ],
+    "predicted_pattern": "None",
+    "true_pattern": "Memento",
+    "correct": false,
+    "confidence": 0.5211119055747986
+  },
+  "ground_truth": {
+    "true_pattern": "Memento",
+    "correct": false
+  }
+}

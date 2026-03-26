@@ -1,0 +1,1201 @@
+{
+  "sample_index": 769,
+  "sample_metadata": {
+    "original_text": "package org.wso2.carbon.bam.data.publisher.mediationstats.observer;\n\nimport org.apache.axiom.om.OMElement;\nimport org.apache.axis2.engine.AxisConfiguration;\nimport org.apache.commons.logging.Log;\nimport org.apache.commons.logging.LogFactory;\nimport org.wso2.carbon.bam.data.publisher.mediationstats.MDPublisherConstants;\nimport org.wso2.carbon.bam.data.publisher.mediationstats.PublisherUtils;\nimport org.wso2.carbon.bam.data.publisher.mediationstats.config.MediationStatConfig;\nimport org.wso2.carbon.bam.data.publisher.mediationstats.services.BAMMediationStatsPublisherAdmin;\nimport org.wso2.carbon.bam.lwevent.core.LightWeightEventBrokerInterface;\nimport org.wso2.carbon.core.multitenancy.SuperTenantCarbonContext;\nimport org.wso2.carbon.bam.lwevent.core.LightWeightEventBroker;\nimport org.wso2.carbon.feature.mgt.core.internal.ServiceHolder;\nimport org.wso2.carbon.mediation.statistics.MediationStatisticsObserver;\nimport org.wso2.carbon.mediation.statistics.MediationStatisticsSnapshot;\nimport org.wso2.carbon.mediation.statistics.MessageTraceLog;\nimport org.wso2.carbon.mediation.statistics.StatisticsRecord;\nimport org.wso2.carbon.mediation.statistics.TenantInformation;\n\nimport java.util.Hashtable;\nimport java.util.Map;\n\n\n[CLASS] public class BAMMediationStatisticsObserver implements MediationStatisticsObserver, TenantInformation {\n\n[VAR]     private Hashtable<String, Integer> lastSequenceInCounts = new Hashtable<String, Integer>();\n[VAR]     private Hashtable<String, Integer> lastProxyInCounts = new Hashtable<String, Integer>();\n[VAR]     private Hashtable<String, Integer> lastEndpointInCounts = new Hashtable<String, Integer>();\n\n[VAR]     private Hashtable<String, Integer> lastSequenceOutCounts = new Hashtable<String, Integer>();\n[VAR]     private Hashtable<String, Integer> lastProxyOutCounts = new Hashtable<String, Integer>();\n[VAR]     private Hashtable<String, Integer> lastEndpointOutCounts = new Hashtable<String, Integer>();\n\n[VAR]     private AxisConfiguration axisConfiguration;\n[VAR]     private MediationStatConfig eventConfig;\n[VAR]     private int tenantId = 0;\n\n[VAR]     private static final int NO_TENANT_MODE = -1;\n\n\n[INVOKE] [VAR]     private static final Log log = LogFactory.getLog(BAMMediationStatisticsObserver.class);\n\n[METH]     public BAMMediationStatisticsObserver() {\n[INVOKE]         eventConfig = PublisherUtils.getMediationStatPublisherAdmin().getEventingConfigData();\n    }\n\n[METH]     public void destroy() {\n[INVOKE]         if (log.isDebugEnabled()) {\n[INVOKE]             log.debug(\"Shutting down the mediation statistics observer of BAM\");\n        }\n    }\n\n    \n[METH]     public void updateStatistics(MediationStatisticsSnapshot mediationStatisticsSnapshot) {\n[VAR]         StatisticsRecord update, entitySnapshot, categorySnapshot;\n\n[INVOKE]         update = mediationStatisticsSnapshot.getUpdate();\n[INVOKE]         entitySnapshot = mediationStatisticsSnapshot.getEntitySnapshot();\n[INVOKE]         categorySnapshot = mediationStatisticsSnapshot.getCategorySnapshot();\n\n[INVOKE] [VAR]         Map<String, Object> errorMap = PublisherUtils.calculateErrorCounts(mediationStatisticsSnapshot);\n[INVOKE]         PublisherUtils.addErrorCategories(mediationStatisticsSnapshot, errorMap);\n\n        try {\n[INVOKE]             updateStatisticsInternal(update, entitySnapshot, categorySnapshot, errorMap);\n        } catch (Exception e) {\n[INVOKE]             log.error(\"failed to update statics from BAM publisher\", e);\n        }\n    }\n\n[METH]     private void updateStatisticsInternal(StatisticsRecord update, StatisticsRecord entitySnapshot,\n                                          StatisticsRecord categorySnapshot, Map<String, Object> errorMap) throws Exception {\n[INVOKE] [VAR]         int tenantID = this.getTenantId();\n[INVOKE] [VAR]         BAMMediationStatsPublisherAdmin bamMediationStatsPublisherAdmin = PublisherUtils.getMediationStatPublisherAdmin();\n[INVOKE]         eventConfig = bamMediationStatsPublisherAdmin.getEventingConfigData();\n[INVOKE]         if (eventConfig == null || !eventConfig.eventingEnabled()) {\n            return;\n        }\n\n[VAR]         StatisticsRecord latestEntityRecord, latestCategoryRecord;\n        if (entitySnapshot == null) {\n            latestEntityRecord = update;\n        } else {\n            latestEntityRecord = new StatisticsRecord(entitySnapshot);\n[INVOKE]             latestEntityRecord.updateRecord(update);\n        }\n\n        if (categorySnapshot == null) {\n            latestCategoryRecord = update;\n        } else {\n            latestCategoryRecord = new StatisticsRecord(categorySnapshot);\n[INVOKE]             latestCategoryRecord.updateRecord(update);\n        }\n\n[INVOKE]         switch (latestCategoryRecord.getType()) {\n            case SEQUENCE:\n[INVOKE]                 processSequenceData(latestEntityRecord, tenantID);\n                break;\n            case PROXYSERVICE:\n[INVOKE]                 processProxyData(latestEntityRecord, tenantID);\n                break;\n            case ENDPOINT:\n[INVOKE]                 processEndpointData(latestEntityRecord, tenantID);\n                break;\n        }\n\n        \n[INVOKE]         if (errorMap != null && !errorMap.isEmpty()) {\n[INVOKE] [VAR]             OMElement errorMapMessage = PublisherUtils.getEventPayload(errorMap, this.getTenantAxisConfiguration(), tenantID);\n\n            if (errorMapMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"Firing errorMap Event: \" + errorMapMessage.toString());\n                }\n[INVOKE]                 fireEvent(errorMapMessage);\n            }\n\n        }\n\n    }\n\n[METH]     private void processSequenceData(StatisticsRecord entitySnapshot, int tenantID) throws Exception {\n\n[VAR]         int sequenceInRequestCountCurrent = 0, sequenceInRequestCountLast = 0, sequenceOutRequestCountCurrent = 0,\n                sequenceOutRequestCountLast = 0;\n\n[INVOKE]         eventConfig = PublisherUtils.getMediationStatPublisherAdmin().getEventingConfigData();\n[INVOKE]         if (eventConfig.getSequenceRequestCountThreshold() <= 0) {\n            return;\n        }\n\n[INVOKE]         if (entitySnapshot.isInStatistic()) {\n[INVOKE]             sequenceInRequestCountCurrent = entitySnapshot.getTotalCount();\n[INVOKE]             if (lastSequenceInCounts.get(entitySnapshot.getResourceId()) != null) {\n[INVOKE]                 sequenceInRequestCountLast = lastSequenceInCounts.get(entitySnapshot.getResourceId());\n            }\n        } else {\n\n[INVOKE]             sequenceOutRequestCountCurrent = entitySnapshot.getTotalCount();\n[INVOKE]             if (lastSequenceOutCounts.get(entitySnapshot.getResourceId()) != null) {\n[INVOKE]                 sequenceOutRequestCountLast = lastSequenceOutCounts.get(entitySnapshot.getResourceId());\n            }\n        }\n\n[VAR]         int inDiff = sequenceInRequestCountCurrent - sequenceInRequestCountLast;\n[VAR]         int outDiff = sequenceOutRequestCountCurrent - sequenceOutRequestCountLast;\n\n[INVOKE]         if (inDiff > eventConfig.getSequenceRequestCountThreshold()) {\n            \n[INVOKE] [VAR]             OMElement statMessage = PublisherUtils.getEventPayload(entitySnapshot, this.getTenantAxisConfiguration(), tenantID);\n[INVOKE]             lastSequenceInCounts.put(entitySnapshot.getResourceId(), entitySnapshot.getTotalCount());\n            if (statMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"ComponentType.SEQUENCE \" + statMessage.toString());\n                }\n[INVOKE]                 fireEvent(statMessage);\n            }\n        }\n[INVOKE]         if (outDiff > eventConfig.getSequenceRequestCountThreshold()) {\n            \n[INVOKE] [VAR]             OMElement statMessage = PublisherUtils.getEventPayload(entitySnapshot, this.getTenantAxisConfiguration(), tenantID);\n[INVOKE]             lastSequenceOutCounts.put(entitySnapshot.getResourceId(), entitySnapshot.getTotalCount());\n            if (statMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"ComponentType.SEQUENCE \" + statMessage.toString());\n                }\n[INVOKE]                 fireEvent(statMessage);\n            }\n        }\n    }\n\n[METH]     private void processProxyData(StatisticsRecord entitySnapshot, int tenantID) throws Exception {\n[VAR]         int proxyInRequestCountCurrent = 0, proxyInRequestCountLast = 0, proxyOutRequestCountCurrent = 0,\n                proxyOutRequestCountLast = 0;\n\n[INVOKE] [VAR]         BAMMediationStatsPublisherAdmin bamMediationStatsPublisherAdmin = PublisherUtils.getMediationStatPublisherAdmin();\n        if (bamMediationStatsPublisherAdmin != null) {\n[INVOKE]             eventConfig = bamMediationStatsPublisherAdmin.getEventingConfigData();\n[INVOKE]             if (eventConfig.getProxyRequestCountThreshold() <= 0) {\n                return;\n            }\n        }\n\n\n[INVOKE]         if (entitySnapshot.isInStatistic()) {\n[INVOKE]             proxyInRequestCountCurrent = entitySnapshot.getTotalCount();\n[INVOKE]             if (lastProxyInCounts.get(entitySnapshot.getResourceId()) != null) {\n[INVOKE]                 proxyInRequestCountLast = lastProxyInCounts.get(entitySnapshot.getResourceId());\n            }\n        }\n\n[INVOKE]         if (!entitySnapshot.isInStatistic()) {\n[INVOKE]             proxyOutRequestCountCurrent = entitySnapshot.getTotalCount();\n[INVOKE]             if (lastProxyOutCounts.get(entitySnapshot.getResourceId()) != null) {\n[INVOKE]                 proxyOutRequestCountLast = lastProxyOutCounts.get(entitySnapshot.getResourceId());\n            }\n        }\n\n[VAR]         int inDiff = proxyInRequestCountCurrent - proxyInRequestCountLast;\n[VAR]         int outDiff = proxyOutRequestCountCurrent - proxyOutRequestCountLast;\n\n[INVOKE]         if (inDiff > eventConfig.getProxyRequestCountThreshold()) {\n[INVOKE] [VAR]             OMElement statMessage = PublisherUtils.getEventPayload(entitySnapshot, this.getTenantAxisConfiguration(), tenantID);\n[INVOKE]             lastProxyInCounts.put(entitySnapshot.getResourceId(), entitySnapshot.getTotalCount());\n            if (statMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"ComponentType.PROXYSERVICE \" + statMessage.toString());\n                }\n[INVOKE]                 fireEvent(statMessage);\n\n            }\n\n        }\n[INVOKE]         if (outDiff > eventConfig.getProxyRequestCountThreshold()) {\n[INVOKE] [VAR]             OMElement statMessage = PublisherUtils.getEventPayload(entitySnapshot, this.getTenantAxisConfiguration(), tenantID);\n[INVOKE]             lastProxyOutCounts.put(entitySnapshot.getResourceId(), entitySnapshot.getTotalCount());\n            if (statMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"ComponentType.PROXYSERVICE \" + statMessage.toString());\n                }\n[INVOKE]                 fireEvent(statMessage);\n\n            }\n\n        }\n    }\n\n[METH]     private void processEndpointData(StatisticsRecord entitySnapshot, int tenantID) throws Exception {\n[VAR]         int endpointInRequestCountCurrent = 0, endpointInRequestCountLast = 0, endpointOutRequestCountCurrent = 0,\n                endpointOutRequestCountLast = 0;\n[INVOKE] [VAR]         BAMMediationStatsPublisherAdmin bamMediationStatsPublisherAdmin = PublisherUtils.getMediationStatPublisherAdmin();\n        if (bamMediationStatsPublisherAdmin != null) {\n[INVOKE]             eventConfig = bamMediationStatsPublisherAdmin.getEventingConfigData();\n[INVOKE]             if (eventConfig.getEndpointRequestCountThreshold() <= 0) {\n                return;\n            }\n        }\n\n\n[INVOKE]         if (entitySnapshot.isInStatistic()) {\n[INVOKE]             endpointInRequestCountCurrent = entitySnapshot.getTotalCount();\n[INVOKE]             if (lastEndpointInCounts.get(entitySnapshot.getResourceId()) != null) {\n[INVOKE]                 endpointInRequestCountLast = lastEndpointInCounts.get(entitySnapshot.getResourceId());\n            }\n        }\n\n[INVOKE]         if (!entitySnapshot.isInStatistic()) {\n[INVOKE]             endpointOutRequestCountCurrent = entitySnapshot.getTotalCount();\n[INVOKE]             if (lastEndpointOutCounts.get(entitySnapshot.getResourceId()) != null) {\n[INVOKE]                 endpointOutRequestCountLast = lastEndpointOutCounts.get(entitySnapshot.getResourceId());\n            }\n        }\n\n[VAR]         int inDiff = endpointInRequestCountCurrent - endpointInRequestCountLast;\n[VAR]         int outDiff = endpointOutRequestCountCurrent - endpointOutRequestCountLast;\n\n[INVOKE]         if (inDiff > eventConfig.getEndpointRequestCountThreshold()) {\n[INVOKE] [VAR]             OMElement statMessage = PublisherUtils.getEventPayload(entitySnapshot, this.getTenantAxisConfiguration(), tenantID);\n[INVOKE]             lastEndpointInCounts.put(entitySnapshot.getResourceId(), entitySnapshot.getTotalCount());\n            if (statMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"ComponentType.ENDPOINT \" + statMessage.toString());\n                }\n[INVOKE]                 fireEvent(statMessage);\n\n            }\n        }\n[INVOKE]         if (outDiff > eventConfig.getEndpointRequestCountThreshold()) {\n[INVOKE] [VAR]             OMElement statMessage = PublisherUtils.getEventPayload(entitySnapshot, this.getTenantAxisConfiguration(), tenantID);\n[INVOKE]             lastEndpointOutCounts.put(entitySnapshot.getResourceId(), entitySnapshot.getTotalCount());\n            if (statMessage != null) {\n[INVOKE]                 if (log.isDebugEnabled()) {\n[INVOKE]                     log.debug(\"ComponentType.ENDPOINT \" + statMessage.toString());\n                }\n[INVOKE]                 fireEvent(statMessage);\n\n            }\n        }\n    }\n\n[METH]     private void fireEvent(OMElement statMessage) {\n        try {\n\n[VAR]             int tenantId = NO_TENANT_MODE;\n[INVOKE] [VAR]             LightWeightEventBrokerInterface broker = org.wso2.carbon.bam.data.publisher.mediationstats.ServiceHolder.getLWEventBroker();\n            try {\n[INVOKE]                 SuperTenantCarbonContext.startTenantFlow();\n\n                \n[INVOKE]                 if (PublisherUtils.getConfigurationContextService() != null) {\n[INVOKE]                    tenantId = SuperTenantCarbonContext.getCurrentContext(PublisherUtils.\n[INVOKE]                         getConfigurationContextService().getServerConfigContext()).getTenantId();\n                }\n\n[INVOKE]                 SuperTenantCarbonContext.getCurrentContext().setTenantId(tenantId);\n[INVOKE]                 SuperTenantCarbonContext.getCurrentContext().getTenantDomain(true);\n\n[INVOKE] [VAR]                 LightWeightEventBrokerInterface lwBroker = org.wso2.carbon.bam.data.publisher.mediationstats.ServiceHolder.getLWEventBroker();\n[INVOKE]                 lwBroker.publish(MDPublisherConstants.BAM_REG_PATH,\n                        statMessage);\n\n            } finally {\n[INVOKE]                 SuperTenantCarbonContext.endTenantFlow();\n            }\n\n\n\n\n\n\n\n\n\n\n\n\n        } catch (Throwable e) {\n            \n            \n            \n[INVOKE]             e.printStackTrace();\n        }\n    }\n\n[METH]     public void notifyTraceLogs(MessageTraceLog[] logs) {\n        \n\n    }\n\n[METH]     public int getTenantId() {\n        return tenantId;\n    }\n\n[METH]     public void setTenantId(int i) {\n        tenantId = i;\n    }\n\n[METH]     public void setTenantAxisConfiguration(AxisConfiguration axisConfiguration) {\n        this.axisConfiguration = axisConfiguration;\n\n    }\n\n[METH]     public AxisConfiguration getTenantAxisConfiguration() {\n        return axisConfiguration;\n    }\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-31T16:25:17.251138"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.7601312398910522,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.045422352850437164,
+      "Adapter": 0.0049837310798466206,
+      "Builder": 0.061027515679597855,
+      "Decorator": 0.0033118072897195816,
+      "Facade": 0.7601312398910522,
+      "FactoryMethod": 0.005279705859720707,
+      "Memento": 0.0042251222766935825,
+      "None": 0.06212171912193298,
+      "Observer": 0.012469593435525894,
+      "Prototype": 0.004121615085750818,
+      "Proxy": 0.00916407722979784,
+      "Singleton": 0.006626480259001255,
+      "Visitor": 0.02111501805484295
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "data",
+      "pub",
+      "lisher",
+      "medi",
+      "ation",
+      "stats",
+      "ob",
+      "server",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ax",
+      "iom",
+      "om",
+      "OME",
+      "lement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "axis",
+      "2",
+      "engine",
+      "Ax",
+      "is",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "log",
+      "ging",
+      "Log",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "log",
+      "ging",
+      "Log",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "data",
+      "pub",
+      "lisher",
+      "medi",
+      "ation",
+      "stats",
+      "M",
+      "DP",
+      "ub",
+      "lisher",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "data",
+      "pub",
+      "lisher",
+      "medi",
+      "ation",
+      "stats",
+      "Publisher",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "data",
+      "pub",
+      "lisher",
+      "medi",
+      "ation",
+      "stats",
+      "config",
+      "Med",
+      "iation",
+      "Stat",
+      "Config",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "data",
+      "pub",
+      "lisher",
+      "medi",
+      "ation",
+      "stats",
+      "services",
+      "B",
+      "AM",
+      "Med",
+      "iation",
+      "Stats",
+      "Publisher",
+      "Admin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "l",
+      "we",
+      "vent",
+      "core",
+      "Light",
+      "Weight",
+      "Event",
+      "Bro",
+      "ker",
+      "Interface",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "core",
+      "mult",
+      "it",
+      "en",
+      "ancy",
+      "Super",
+      "Ten",
+      "ant",
+      "Car",
+      "bon",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "b",
+      "am",
+      "l",
+      "we",
+      "vent",
+      "core",
+      "Light",
+      "Weight",
+      "Event",
+      "Bro",
+      "ker",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "feature",
+      "mg",
+      "t",
+      "core",
+      "internal",
+      "Service",
+      "H",
+      "older",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "medi",
+      "ation",
+      "stat",
+      "istics",
+      "Med",
+      "iation",
+      "Statistics",
+      "Obs",
+      "erver",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "medi",
+      "ation",
+      "stat",
+      "istics",
+      "Med",
+      "iation",
+      "Statistics",
+      "Snap",
+      "shot",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "medi",
+      "ation",
+      "stat",
+      "istics",
+      "Message",
+      "Tr",
+      "ace",
+      "Log",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "medi",
+      "ation",
+      "stat",
+      "istics",
+      "Statistics",
+      "Record",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "so",
+      "2",
+      "carbon",
+      "medi",
+      "ation",
+      "stat",
+      "istics",
+      "Ten",
+      "ant",
+      "Information",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "table",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "ĊĊ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠB",
+      "AM",
+      "Med",
+      "iation",
+      "Statistics",
+      "Obs",
+      "erver",
+      "Ġimplements",
+      "ĠMed",
+      "iation",
+      "Statistics",
+      "Obs",
+      "erver",
+      "ĠTen",
+      "ant",
+      "Information",
+      "ĊĊ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠHash",
+      "table",
+      "String",
+      "ĠInteger",
+      "Ġlast",
+      "Sequ",
+      "ence",
+      "In",
+      "Count",
+      "s",
+      "Ġnew",
+      "ĠHash",
+      "table",
+      "String",
+      "ĠInteger",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠHash",
+      "table",
+      "String",
+      "ĠInteger",
+      "Ġlast",
+      "Proxy",
+      "In",
+      "Count",
+      "s",
+      "Ġnew",
+      "ĠHash",
+      "table",
+      "String",
+      "ĠInteger",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠHash",
+      "table",
+      "String"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgwso2carbonbamdatapublishermediationstatsobserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "orgapacheaxiomomOMElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.16279660022795917
+      },
+      {
+        "index": 5,
+        "token": "orgapacheaxis2engineAxisConfiguration",
+        "type": "identifier",
+        "shap_value": 0.903168352609574
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgapachecommonsloggingLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgapachecommonsloggingLogFactory",
+        "type": "identifier",
+        "shap_value": 0.07049629382167587
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgwso2carbonbamdatapublishermediationstatsMDPublisherConstants",
+        "type": "identifier",
+        "shap_value": 0.41940446789236646
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgwso2carbonbamdatapublishermediationstatsPublisherUtils",
+        "type": "identifier",
+        "shap_value": -0.13131986398551632
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgwso2carbonbamdatapublishermediationstatsconfigMediationStatConfig",
+        "type": "identifier",
+        "shap_value": -0.019301070278952448
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgwso2carbonbamdatapublishermediationstatsservicesBAMMediationStatsPublisherAdmin",
+        "type": "identifier",
+        "shap_value": 0.32126958438946585
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgwso2carbonbamlweventcoreLightWeightEventBrokerInterface",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgwso2carboncoremultitenancySuperTenantCarbonContext",
+        "type": "identifier",
+        "shap_value": -0.08211356135997935
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgwso2carbonbamlweventcoreLightWeightEventBroker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgwso2carbonfeaturemgtcoreinternalServiceHolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgwso2carbonmediationstatisticsMediationStatisticsObserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgwso2carbonmediationstatisticsMediationStatisticsSnapshot",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgwso2carbonmediationstatisticsMessageTraceLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgwso2carbonmediationstatisticsStatisticsRecord",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgwso2carbonmediationstatisticsTenantInformation",
+        "type": "identifier",
+        "shap_value": -0.15807347404392186
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "javautilHashtable",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "BAMMediationStatisticsObserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "MediationStatisticsObserver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "TenantInformation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "HashtableString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "Integer",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "lastSequenceInCounts",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "HashtableString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "Integer",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.02350004243624627
+      },
+      {
+        "index": 57,
+        "token": "HashtableString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "Integer",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "lastProxyInCounts",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "HashtableString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "Integer",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "HashtableString",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamdatapublishermediationstatsobserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheaxiomomOMElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.16279660022795917
+      ],
+      [
+        "orgapacheaxis2engineAxisConfiguration",
+        "identifier",
+        0.903168352609574
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonsloggingLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonsloggingLogFactory",
+        "identifier",
+        0.07049629382167587
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamdatapublishermediationstatsMDPublisherConstants",
+        "identifier",
+        0.41940446789236646
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamdatapublishermediationstatsPublisherUtils",
+        "identifier",
+        -0.13131986398551632
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamdatapublishermediationstatsconfigMediationStatConfig",
+        "identifier",
+        -0.019301070278952448
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamdatapublishermediationstatsservicesBAMMediationStatsPublisherAdmin",
+        "identifier",
+        0.32126958438946585
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamlweventcoreLightWeightEventBrokerInterface",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carboncoremultitenancySuperTenantCarbonContext",
+        "identifier",
+        -0.08211356135997935
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonbamlweventcoreLightWeightEventBroker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonfeaturemgtcoreinternalServiceHolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonmediationstatisticsMediationStatisticsObserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonmediationstatisticsMediationStatisticsSnapshot",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonmediationstatisticsMessageTraceLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonmediationstatisticsStatisticsRecord",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgwso2carbonmediationstatisticsTenantInformation",
+        "identifier",
+        -0.15807347404392186
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashtable",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "BAMMediationStatisticsObserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "MediationStatisticsObserver",
+        "identifier",
+        0.0
+      ],
+      [
+        "TenantInformation",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashtableString",
+        "identifier",
+        0.0
+      ],
+      [
+        "Integer",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastSequenceInCounts",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashtableString",
+        "identifier",
+        0.0
+      ],
+      [
+        "Integer",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.02350004243624627
+      ],
+      [
+        "HashtableString",
+        "identifier",
+        0.0
+      ],
+      [
+        "Integer",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastProxyInCounts",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashtableString",
+        "identifier",
+        0.0
+      ],
+      [
+        "Integer",
+        "syntax",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashtableString",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.3235307290447123,
+    "syntax_shap_sum": 0.18629664266420543,
+    "identifier_count": 28,
+    "syntax_count": 38,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      43,
+      45,
+      46,
+      49,
+      51,
+      53,
+      57,
+      59,
+      61,
+      65
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      44,
+      47,
+      48,
+      50,
+      52,
+      54,
+      55,
+      56,
+      58,
+      60,
+      62,
+      63,
+      64
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Observer",
+    "correct": false,
+    "confidence": 0.7601312398910522
+  },
+  "ground_truth": {
+    "true_pattern": "Observer",
+    "correct": false
+  }
+}

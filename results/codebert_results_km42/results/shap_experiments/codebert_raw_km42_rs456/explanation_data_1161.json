@@ -1,0 +1,1515 @@
+{
+  "sample_index": 1161,
+  "sample_metadata": {
+    "original_text": "/*******************************************************************************\n * Copyright (c) 2008, 2011 Institute for Software, HSR Hochschule fuer Technik\n * Rapperswil, University of applied sciences and others\n * All rights reserved. This program and the accompanying materials\n * are made available under the terms of the Eclipse Public License v1.0\n * which accompanies this distribution, and is available at\n * http://www.eclipse.org/legal/epl-v10.html\n *\n * Contributors:\n *     Institute for Software - initial API and implementation\n *     Markus Schorn (Wind River Systems)\n *******************************************************************************/\npackage org.eclipse.cdt.internal.core.dom.rewrite.changegenerator;\n\nimport org.eclipse.cdt.core.dom.ast.ASTVisitor;\nimport org.eclipse.cdt.core.dom.ast.IASTArrayModifier;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclSpecifier;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclaration;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclarator;\nimport org.eclipse.cdt.core.dom.ast.IASTEnumerationSpecifier.IASTEnumerator;\nimport org.eclipse.cdt.core.dom.ast.IASTExpression;\nimport org.eclipse.cdt.core.dom.ast.IASTInitializer;\nimport org.eclipse.cdt.core.dom.ast.IASTName;\nimport org.eclipse.cdt.core.dom.ast.IASTNode;\nimport org.eclipse.cdt.core.dom.ast.IASTParameterDeclaration;\nimport org.eclipse.cdt.core.dom.ast.IASTPointerOperator;\nimport org.eclipse.cdt.core.dom.ast.IASTProblem;\nimport org.eclipse.cdt.core.dom.ast.IASTStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTTranslationUnit;\nimport org.eclipse.cdt.core.dom.ast.IASTTypeId;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTCompositeTypeSpecifier.ICPPASTBaseSpecifier;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTNamespaceDefinition;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTTemplateParameter;\nimport org.eclipse.cdt.internal.core.dom.rewrite.ASTModification;\nimport org.eclipse.cdt.internal.core.dom.rewrite.ASTModification.ModificationKind;\nimport org.eclipse.cdt.internal.core.dom.rewrite.ASTModificationStore;\nimport org.eclipse.cdt.internal.core.dom.rewrite.astwriter.ASTWriterVisitor;\nimport org.eclipse.cdt.internal.core.dom.rewrite.commenthandler.NodeCommentMap;\n\n/**\n * Visits the nodes in consideration of {@link ASTModification}s.\n *\n * @since 5.0\n * @author Emanuel Graf IFS\n */\npublic class ChangeGeneratorWriterVisitor extends ASTWriterVisitor {\n\tprivate final ASTModificationStore modificationStore;\n\tprivate final String fileScope;\n\tprivate ModificationScopeStack stack;\n\n\tpublic ChangeGeneratorWriterVisitor(ASTVisitor delegateVisitor,\n\t\t\tASTModificationStore modificationStore, String fileScope, NodeCommentMap commentMap) {\n\t\tsuper(commentMap);\n\n\t\tthis.modificationStore = modificationStore;\n\t\tthis.fileScope = fileScope;\n\t\tthis.stack = new ModificationScopeStack(modificationStore);\n\n\t\tshouldVisitArrayModifiers= delegateVisitor.shouldVisitArrayModifiers;\n\t\tshouldVisitBaseSpecifiers = delegateVisitor.shouldVisitBaseSpecifiers;\n\t\tshouldVisitDeclarations = delegateVisitor.shouldVisitDeclarators;\n\t\tshouldVisitDeclarators = delegateVisitor.shouldVisitDeclarators;\n\t\tshouldVisitDeclSpecifiers = delegateVisitor.shouldVisitDeclSpecifiers;\n\t\tshouldVisitExpressions = delegateVisitor.shouldVisitExpressions;\n\t\tshouldVisitInitializers = delegateVisitor.shouldVisitInitializers;\n\t\tshouldVisitNames = delegateVisitor.shouldVisitNames;\n\t\tshouldVisitNamespaces = delegateVisitor.shouldVisitNamespaces;\n\t\tshouldVisitParameterDeclarations = delegateVisitor.shouldVisitParameterDeclarations;\n\t\tshouldVisitPointerOperators= delegateVisitor.shouldVisitPointerOperators;\n\t\tshouldVisitProblems = delegateVisitor.shouldVisitProblems;\n\t\tshouldVisitStatements = delegateVisitor.shouldVisitStatements;\n\t\tshouldVisitTemplateParameters = delegateVisitor.shouldVisitTemplateParameters;\n\t\tshouldVisitTranslationUnit = delegateVisitor.shouldVisitTranslationUnit;\n\t\tshouldVisitTypeIds = delegateVisitor.shouldVisitTypeIds;\n\t}\n\n\tpublic ChangeGeneratorWriterVisitor(ASTModificationStore modStore, NodeCommentMap nodeMap) {\n\t\tthis(modStore, null, nodeMap);\n\t}\n\n\tpublic ChangeGeneratorWriterVisitor(ASTModificationStore modStore, String fileScope,\n\t\t\tNodeCommentMap commentMap) {\n\t\tsuper(commentMap);\n\t\tthis.modificationStore = modStore;\n\t\tthis.fileScope = fileScope;\n\t\tthis.shouldVisitTranslationUnit = true;\n\t\tthis.stack = new ModificationScopeStack(modificationStore);\n\t\tdeclaratorWriter = new ModifiedASTDeclaratorWriter(scribe, this, stack, commentMap);\n\t\texpWriter = new ModifiedASTExpressionWriter(scribe, this, macroHandler,\tstack, commentMap);\n\t\tstatementWriter = new ModifiedASTStatementWriter(scribe, this, stack, commentMap);\n\t\tdeclSpecWriter = new ModifiedASTDeclSpecWriter(scribe, this, stack, commentMap);\n\t\tdeclarationWriter = new ModifiedASTDeclarationWriter(scribe, this, stack, commentMap);\n\t}\n\n\t@Override\n\tprotected IASTDeclarator getParameterDeclarator(IASTParameterDeclaration parameterDeclaration) {\n\t\tIASTDeclarator newDecl = parameterDeclaration.getDeclarator();\n\t\tif (stack.getModifiedNodes().contains(newDecl)) {\n\t\t\tfor (ASTModification currentModification : stack.getModificationsForNode(newDecl)) {\n\t\t\t\tif (currentModification.getKind() == ASTModification.ModificationKind.REPLACE &&\n\t\t\t\t\t\tcurrentModification.getTargetNode() == parameterDeclaration) {\n\t\t\t\t\tnewDecl = (IASTDeclarator) currentModification.getNewNode();\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn newDecl;\n\t}\n\n\t@Override\n\tprotected IASTName getParameterName(IASTDeclarator declarator) {\n\t\tIASTName newName = declarator.getName();\n\t\tif (stack.getModifiedNodes().contains(newName)) {\n\t\t\tfor (ASTModification currentModification : stack.getModificationsForNode(newName)) {\n\t\t\t\tif (currentModification.getKind() == ASTModification.ModificationKind.REPLACE &&\n\t\t\t\t\t\tcurrentModification.getTargetNode() == newName) {\n\t\t\t\t\tnewName = (IASTName) currentModification.getNewNode();\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn newName;\n\t}\n\n\t@Override\n\tpublic int leave(ICPPASTBaseSpecifier specifier) {\n\t\tsuper.leave(specifier);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(ICPPASTNamespaceDefinition namespace) {\n\t\tsuper.leave(namespace);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(ICPPASTTemplateParameter parameter) {\n\t\tsuper.leave(parameter);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(ICPPASTBaseSpecifier specifier) {\n\t\tif (doBeforeEveryNode(specifier) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(specifier);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(ICPPASTNamespaceDefinition namespace) {\n\t\tif (doBeforeEveryNode(namespace) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(namespace);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(ICPPASTTemplateParameter parameter) {\n\t\tif (doBeforeEveryNode(parameter) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(parameter);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTDeclaration declaration) {\n\t\tsuper.leave(declaration);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTDeclarator declarator) {\n\t\tsuper.leave(declarator);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTDeclSpecifier declSpec) {\n\t\tsuper.leave(declSpec);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTEnumerator enumerator) {\n\t\tsuper.leave(enumerator);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTExpression expression) {\n\t\tsuper.leave(expression);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTInitializer initializer) {\n\t\tsuper.leave(initializer);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTName name) {\n\t\tsuper.leave(name);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTParameterDeclaration parameterDeclaration) {\n\t\tsuper.leave(parameterDeclaration);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTPointerOperator pointerOperator) {\n\t\tsuper.leave(pointerOperator);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTProblem problem) {\n\t\tsuper.leave(problem);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTStatement statement) {\n\t\tsuper.leave(statement);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTTranslationUnit tu) {\n\t\tsuper.leave(tu);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int leave(IASTTypeId typeId) {\n\t\tsuper.leave(typeId);\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTDeclaration declaration) {\n\t\tif (doBeforeEveryNode(declaration) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(declaration);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTDeclarator declarator) {\n\t\tif (doBeforeEveryNode(declarator) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(declarator);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTDeclSpecifier declSpec) {\n\t\tif (doBeforeEveryNode(declSpec) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(declSpec);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTEnumerator enumerator) {\n\t\tif (doBeforeEveryNode(enumerator) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(enumerator);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTArrayModifier arrayModifier) {\n\t\tif (doBeforeEveryNode(arrayModifier) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(arrayModifier);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTExpression expression) {\n\t\tif (doBeforeEveryNode(expression) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(expression);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTInitializer initializer) {\n\t\tif (doBeforeEveryNode(initializer) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(initializer);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTName name) {\n\t\tif (doBeforeEveryNode(name) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(name);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTParameterDeclaration parameterDeclaration) {\n\t\tif (doBeforeEveryNode(parameterDeclaration) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(parameterDeclaration);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTPointerOperator pointerOperator) {\n\t\tif (doBeforeEveryNode(pointerOperator) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(pointerOperator);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTProblem problem) {\n\t\tif (doBeforeEveryNode(problem) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(problem);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTStatement statement) {\n\t\tif (doBeforeEveryNode(statement) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(statement);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTTranslationUnit tu) {\n\t\tASTModificationHelper helper = new ASTModificationHelper(stack);\n\t\tIASTDeclaration[] declarations = helper.createModifiedChildArray(tu, tu.getDeclarations(),\n\t\t\t\tIASTDeclaration.class, commentMap);\n\t\tfor (IASTDeclaration currentDeclaration : declarations) {\n\t\t\tcurrentDeclaration.accept(this);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\t@Override\n\tpublic int visit(IASTTypeId typeId) {\n\t\tif (doBeforeEveryNode(typeId) == PROCESS_CONTINUE) {\n\t\t\treturn super.visit(typeId);\n\t\t}\n\t\treturn PROCESS_SKIP;\n\t}\n\n\tprotected int doBeforeEveryNode(IASTNode node) {\n\t\tstack.clean(node);\n\t\tif (fileScope != null) {\n\t\t\tString file = getCorrespondingFile(node);\n\t\t\tif (!fileScope.equals(file)) {\n\t\t\t\treturn PROCESS_SKIP;\n\t\t\t}\n\t\t}\n\n\t\t// Check all insert before and append modifications for the current node.\n\t\t// If necessary put it onto the stack.\n\t\tfor (IASTNode currentModifiedNode : stack.getModifiedNodes()) {\n\t\t\tfor (ASTModification currentMod : stack.getModificationsForNode(currentModifiedNode)) {\n\t\t\t\tif (currentMod.getNewNode() == node) {\n\t\t\t\t\tif (currentMod.getKind() != ModificationKind.REPLACE) {\n\t\t\t\t\t\tstack.pushScope(currentModifiedNode);\n\t\t\t\t\t\treturn PROCESS_CONTINUE;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\t// Check all replace modifications for the current node. Visit the replacing node if found.\n\t\tfor (IASTNode currentModifiedNode : stack.getModifiedNodes()) {\n\t\t\tfor (ASTModification currentMod : stack.getModificationsForNode(currentModifiedNode)) {\n\t\t\t\tif (currentMod.getTargetNode() == node && currentMod.getKind() == ModificationKind.REPLACE) {\n\t\t\t\t\tif (currentMod.getNewNode() != null) {\n\t\t\t\t\t\tstack.pushScope(node);\n\t\t\t\t\t\tcurrentMod.getNewNode().accept(this);\n\t\t\t\t\t\tstack.popScope(node);\n\t\t\t\t\t}\n\t\t\t\t\treturn PROCESS_SKIP;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n\t\treturn PROCESS_CONTINUE;\n\t}\n\n\tprivate String getCorrespondingFile(IASTNode node) {\n\t\tif (node.getFileLocation() != null) {\n\t\t\treturn node.getFileLocation().getFileName();\n\t\t}\n\n\t\tif (node.getParent() != null) {\n\t\t\treturn getCorrespondingFile(node.getParent());\n\t\t}\n\n\t\tfor (IASTNode modifiedNode : modificationStore.getRootModifications().getModifiedNodes()) {\n\t\t\tfor (ASTModification modification : modificationStore.getRootModifications().getModificationsForNode(modifiedNode)) {\n\t\t\t\tif (modification.getNewNode() == node) {\n\t\t\t\t\treturn getCorrespondingFile(modification.getTargetNode());\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn null;\n\t}\n}\n",
+    "variant": "raw",
+    "timestamp": "2025-12-27T03:48:02.881273"
+  },
+  "prediction": {
+    "predicted_pattern": "Visitor",
+    "confidence": 0.6058982610702515,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.003512649331241846,
+      "Adapter": 0.011908895336091518,
+      "Builder": 0.31989967823028564,
+      "Decorator": 0.0045644440688192844,
+      "Facade": 0.016643445938825607,
+      "FactoryMethod": 0.0006920626619830728,
+      "Memento": 0.005606844089925289,
+      "None": 0.01219196617603302,
+      "Observer": 0.001683538663201034,
+      "Prototype": 0.00631073908880353,
+      "Proxy": 0.007936305366456509,
+      "Singleton": 0.0031511562410742044,
+      "Visitor": 0.6058982610702515
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2008",
+      "Ġ2011",
+      "ĠInstitute",
+      "Ġfor",
+      "ĠSoftware",
+      "ĠH",
+      "SR",
+      "ĠH",
+      "och",
+      "sch",
+      "ule",
+      "Ġfu",
+      "er",
+      "ĠTechn",
+      "ik",
+      "Ċ",
+      "ĠRapp",
+      "ers",
+      "w",
+      "il",
+      "ĠUniversity",
+      "Ġof",
+      "Ġapplied",
+      "Ġsciences",
+      "Ġand",
+      "Ġothers",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "ĠThis",
+      "Ġprogram",
+      "Ġand",
+      "Ġthe",
+      "Ġaccompanying",
+      "Ġmaterials",
+      "Ċ",
+      "Ġare",
+      "Ġmade",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠEclipse",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "1",
+      "0",
+      "Ċ",
+      "Ġwhich",
+      "Ġaccompanies",
+      "Ġthis",
+      "Ġdistribution",
+      "Ġand",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "e",
+      "clipse",
+      "org",
+      "legal",
+      "e",
+      "pl",
+      "v",
+      "10",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠContribut",
+      "ors",
+      "Ċ",
+      "ĠInstitute",
+      "Ġfor",
+      "ĠSoftware",
+      "Ġinitial",
+      "ĠAPI",
+      "Ġand",
+      "Ġimplementation",
+      "Ċ",
+      "ĠMarkus",
+      "ĠSch",
+      "orn",
+      "Wind",
+      "ĠRiver",
+      "ĠSystems",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "dom",
+      "rew",
+      "rite",
+      "change",
+      "gener",
+      "ator",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "AS",
+      "TV",
+      "is",
+      "itor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Array",
+      "Mod",
+      "ifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Decl",
+      "Spec",
+      "ifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Decl",
+      "aration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Decl",
+      "ar",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "En",
+      "umer",
+      "ation",
+      "Spec",
+      "ifier",
+      "I",
+      "AST",
+      "En",
+      "umer",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Exp",
+      "ression",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Initial",
+      "izer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Name",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "IAS",
+      "TP",
+      "aram",
+      "eter",
+      "Decl",
+      "aration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "IAS",
+      "TP",
+      "o",
+      "inter",
+      "Oper",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Problem",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Statement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Translation",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Type"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "2008",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "2011",
+        "type": "identifier",
+        "shap_value": 0.16839648417505734
+      },
+      {
+        "index": 3,
+        "token": "Institute",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "HSR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "Hochschule",
+        "type": "identifier",
+        "shap_value": -0.03889466383827719
+      },
+      {
+        "index": 8,
+        "token": "fuer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "Technik",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "Rapperswil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "University",
+        "type": "identifier",
+        "shap_value": 0.44673035414070716
+      },
+      {
+        "index": 12,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "applied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "sciences",
+        "type": "identifier",
+        "shap_value": -0.015291132139639285
+      },
+      {
+        "index": 15,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "others",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.09110163639596054
+      },
+      {
+        "index": 19,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "accompanying",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "Eclipse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "v10",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "accompanies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "httpwwweclipseorglegaleplv10html",
+        "type": "identifier",
+        "shap_value": 0.28631694487701026
+      },
+      {
+        "index": 47,
+        "token": "Contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "Institute",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "initial",
+        "type": "identifier",
+        "shap_value": 1.698109501239113
+      },
+      {
+        "index": 52,
+        "token": "API",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "Markus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "SchornWind",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "River",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "Systems",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "orgeclipsecdtinternalcoredomrewritechangegenerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "orgeclipsecdtcoredomastASTVisitor",
+        "type": "identifier",
+        "shap_value": -0.5696465053895008
+      },
+      {
+        "index": 63,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.3184664839142743
+      },
+      {
+        "index": 64,
+        "token": "orgeclipsecdtcoredomastIASTArrayModifier",
+        "type": "identifier",
+        "shap_value": 0.1460637981637612
+      },
+      {
+        "index": 65,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.1544013020549294
+      },
+      {
+        "index": 66,
+        "token": "orgeclipsecdtcoredomastIASTDeclSpecifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "orgeclipsecdtcoredomastIASTDeclaration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "orgeclipsecdtcoredomastIASTDeclarator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "orgeclipsecdtcoredomastIASTEnumerationSpecifierIASTEnumerator",
+        "type": "identifier",
+        "shap_value": 0.5829772992785006
+      },
+      {
+        "index": 73,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "orgeclipsecdtcoredomastIASTExpression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "orgeclipsecdtcoredomastIASTInitializer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "orgeclipsecdtcoredomastIASTName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "orgeclipsecdtcoredomastIASTNode",
+        "type": "identifier",
+        "shap_value": 0.31846648391427423
+      },
+      {
+        "index": 81,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "orgeclipsecdtcoredomastIASTParameterDeclaration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "orgeclipsecdtcoredomastIASTPointerOperator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "orgeclipsecdtcoredomastIASTProblem",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "orgeclipsecdtcoredomastIASTStatement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "orgeclipsecdtcoredomastIASTTranslationUnit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "orgeclipsecdtcoredomastIASTType",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.0
+      ],
+      [
+        "2008",
+        "identifier",
+        0.0
+      ],
+      [
+        "2011",
+        "identifier",
+        0.16839648417505734
+      ],
+      [
+        "Institute",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "HSR",
+        "identifier",
+        0.0
+      ],
+      [
+        "Hochschule",
+        "identifier",
+        -0.03889466383827719
+      ],
+      [
+        "fuer",
+        "identifier",
+        0.0
+      ],
+      [
+        "Technik",
+        "identifier",
+        0.0
+      ],
+      [
+        "Rapperswil",
+        "identifier",
+        0.0
+      ],
+      [
+        "University",
+        "identifier",
+        0.44673035414070716
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "applied",
+        "identifier",
+        0.0
+      ],
+      [
+        "sciences",
+        "identifier",
+        -0.015291132139639285
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "others",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.09110163639596054
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanying",
+        "identifier",
+        0.0
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eclipse",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "v10",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanies",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwweclipseorglegaleplv10html",
+        "identifier",
+        0.28631694487701026
+      ],
+      [
+        "Contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "Institute",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "initial",
+        "identifier",
+        1.698109501239113
+      ],
+      [
+        "API",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "Markus",
+        "identifier",
+        0.0
+      ],
+      [
+        "SchornWind",
+        "identifier",
+        0.0
+      ],
+      [
+        "River",
+        "identifier",
+        0.0
+      ],
+      [
+        "Systems",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoredomrewritechangegenerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastASTVisitor",
+        "identifier",
+        -0.5696465053895008
+      ],
+      [
+        "import",
+        "syntax",
+        0.3184664839142743
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTArrayModifier",
+        "identifier",
+        0.1460637981637612
+      ],
+      [
+        "import",
+        "syntax",
+        0.1544013020549294
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTDeclSpecifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTDeclaration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTDeclarator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTEnumerationSpecifierIASTEnumerator",
+        "identifier",
+        0.5829772992785006
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTExpression",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTInitializer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTNode",
+        "identifier",
+        0.31846648391427423
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTParameterDeclaration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTPointerOperator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTProblem",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTStatement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTTranslationUnit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTType",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 3.1143302008169664,
+    "syntax_shap_sum": 0.4728677859692037,
+    "identifier_count": 73,
+    "syntax_count": 20,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92
+    ],
+    "syntax_indices": [
+      4,
+      35,
+      49,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91
+    ],
+    "predicted_pattern": "Visitor",
+    "true_pattern": "Visitor",
+    "correct": true,
+    "confidence": 0.6058982610702515
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": true
+  }
+}

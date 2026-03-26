@@ -1,0 +1,2432 @@
+{
+  "sample_index": 266,
+  "sample_metadata": {
+    "original_text": "/**\n * Licensed to the Apache Software Foundation (ASF) under one\n * or more contributor license agreements. See the NOTICE file\n * distributed with this work for additional information\n * regarding copyright ownership. The ASF licenses this file\n * to you under the Apache License, Version 2.0 (the\n * \"License\"); you may not use this file except in compliance\n * with the License. You may obtain a copy of the License at\n *\n * http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing,\n * software distributed under the License is distributed on an\n * \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY\n * KIND, either express or implied. See the License for the\n * specific language governing permissions and limitations\n * under the License.\n */\n\npackage org.apache.cxf.wsdl11;\n\nimport java.util.Arrays;\nimport java.util.Collection;\nimport java.util.HashMap;\nimport java.util.HashSet;\nimport java.util.List;\nimport java.util.Map;\n\nimport javax.wsdl.Binding;\nimport javax.wsdl.BindingFault;\nimport javax.wsdl.BindingInput;\nimport javax.wsdl.BindingOperation;\nimport javax.wsdl.BindingOutput;\nimport javax.wsdl.Definition;\nimport javax.wsdl.Fault;\nimport javax.wsdl.Import;\nimport javax.wsdl.Input;\nimport javax.wsdl.Message;\nimport javax.wsdl.Operation;\nimport javax.wsdl.OperationType;\nimport javax.wsdl.Output;\nimport javax.wsdl.Part;\nimport javax.wsdl.Port;\nimport javax.wsdl.PortType;\nimport javax.wsdl.Service;\nimport javax.wsdl.Types;\nimport javax.wsdl.WSDLElement;\nimport javax.wsdl.WSDLException;\nimport javax.wsdl.extensions.AttributeExtensible;\nimport javax.wsdl.extensions.ElementExtensible;\nimport javax.wsdl.extensions.ExtensibilityElement;\nimport javax.wsdl.extensions.ExtensionRegistry;\nimport javax.wsdl.extensions.UnknownExtensibilityElement;\nimport javax.wsdl.extensions.schema.Schema;\nimport javax.wsdl.extensions.schema.SchemaImport;\nimport javax.wsdl.extensions.schema.SchemaReference;\nimport javax.xml.namespace.QName;\nimport javax.xml.parsers.ParserConfigurationException;\n\nimport org.w3c.dom.Document;\nimport org.w3c.dom.Element;\n\nimport org.apache.cxf.Bus;\nimport org.apache.cxf.common.WSDLConstants;\nimport org.apache.cxf.helpers.CastUtils;\nimport org.apache.cxf.helpers.DOMUtils;\nimport org.apache.cxf.helpers.XMLUtils;\nimport org.apache.cxf.service.model.AbstractMessageContainer;\nimport org.apache.cxf.service.model.AbstractPropertiesHolder;\nimport org.apache.cxf.service.model.BindingFaultInfo;\nimport org.apache.cxf.service.model.BindingInfo;\nimport org.apache.cxf.service.model.BindingMessageInfo;\nimport org.apache.cxf.service.model.BindingOperationInfo;\nimport org.apache.cxf.service.model.EndpointInfo;\nimport org.apache.cxf.service.model.FaultInfo;\nimport org.apache.cxf.service.model.InterfaceInfo;\nimport org.apache.cxf.service.model.MessageInfo;\nimport org.apache.cxf.service.model.MessagePartInfo;\nimport org.apache.cxf.service.model.OperationInfo;\nimport org.apache.cxf.service.model.SchemaInfo;\nimport org.apache.cxf.service.model.ServiceInfo;\nimport org.apache.cxf.ws.addressing.NSManager;\nimport org.apache.cxf.wsdl.WSDLManager;\nimport org.apache.ws.commons.schema.XmlSchemaExternal;\nimport org.apache.ws.commons.schema.XmlSchemaImport;\nimport org.apache.ws.commons.schema.XmlSchemaInclude;\nimport org.apache.ws.commons.schema.XmlSchemaRedefine;\nimport org.apache.ws.commons.schema.XmlSchemaSerializer.XmlSchemaSerializerException;\n\n/**\n * Consume a set of service definitions and produce a WSDL model. The ServiceInfo objects\n * contain the bindings, operations, and ports, plus XMLSchema schemas. \n * \n * Each wsdl:definition has to have a single target namespace. The first service in the list\n * defines the TNS of the overall WSDL. If a subsequent service has a divergent TNS, then\n * the code creates a new definition element (i.e., Definition object), and imports it into\n * the top-level object.\n */\npublic class ServiceWSDLBuilder {\n\n    private final Map<String, String> ns2prefix;\n    private Definition definition;\n    private final List<ServiceInfo> services;\n    private boolean useSchemaImports;\n    private String baseFileName;\n    private int xsdCount;\n    private final Bus bus;\n    private final NSManager nsMan;\n    private Document docDoc;\n    \n    /**\n     * Sets up the builder on a bus with a list of services.\n     * @param b the bus.\n     * @param services the services.\n     */\n    public ServiceWSDLBuilder(Bus b, List<ServiceInfo> services) {\n        this.services = services;\n        bus = b;\n        ns2prefix = new HashMap<String, String>();\n        nsMan = new NSManager();\n    }\n    \n    /**\n     * For callers who prefer varargs, an inline list of ServiceInfo objects instead of \n     * a List. Primarily used for tests or other callers with only one service in hand. \n     * @param b the bus.\n     * @param services the services.\n     */\n    public ServiceWSDLBuilder(Bus b, ServiceInfo ... services) {\n        this(b, Arrays.asList(services));\n    }\n    \n    /**\n     * Set whether to emit references to imported schema files.\n     * This is only effective for {@link #build(Map)}, which is passed additional schemas for \n     * import. {@link #build()} resets this flag to false.\n     * @param b true to use imports.\n     */\n    public void setUseSchemaImports(boolean b) {\n        useSchemaImports = b;\n    }\n    \n    /**\n     * Base filename for imported files.\n     * @param s pathname.\n     */\n    public void setBaseFileName(String s) {\n        baseFileName = s;\n    }\n    \n    /**\n     * Create the WSDL Definition object and return it. This function will never create\n     * imports to schemas.\n     * @return the WSDL definition.\n     * @throws WSDLException\n     */\n    public Definition build() throws WSDLException {\n        useSchemaImports = false;\n        return build(null);\n    }\n    \n    /**\n     * Create the WSDL Definition object and return it. This function respects the \n     * setting of {@link #setUseSchemaImports(boolean)}.\n     * @param imports A set of schema imports to either reference as imports or read and \n     * then inline.\n     * @return the WSDL definition\n     * @throws WSDLException\n     */\n    public Definition build(Map<String, SchemaInfo> imports) throws WSDLException {\n        try {\n            definition = services.get(0).getProperty(WSDLServiceBuilder.WSDL_DEFINITION, Definition.class);\n        } catch (ClassCastException e) {\n            //ignore\n        }\n        if (definition == null) {\n            ServiceInfo si = services.get(0);\n            definition = newDefinition(si.getName(), si.getTargetNamespace());\n            addNamespace(WSDLConstants.CONVENTIONAL_TNS_PREFIX, si.getTargetNamespace(), definition);\n            addExtensibilityElements(definition, getWSDL11Extensors(si.getDescription()));\n\n            Collection<PortType> portTypes = new HashSet<PortType>();\n            for (ServiceInfo service : services) {\n                Definition portTypeDef = definition;\n                if (!isSameTNS(service)) {\n                    portTypeDef = newDefinition(service.getInterface().getName(),\n                                                service.getInterface().getName().getNamespaceURI());\n                    Import wsdlImport = definition.createImport();\n                    String tns = service.getInterface().getName().getNamespaceURI();\n                    wsdlImport.setDefinition(portTypeDef);\n                    wsdlImport.setNamespaceURI(tns);\n                    wsdlImport.setLocationURI(service.getInterface().getName().getLocalPart() + \".wsdl\");\n                    definition.addImport(wsdlImport);\n                    addNamespace(getPrefix(tns), tns, definition);\n                }\n                portTypes.add(buildPortType(service.getInterface(), portTypeDef));\n                \n                if (service.getSchemas() != null && service.getSchemas().size() > 0) {\n                    if (!useSchemaImports) {\n                        buildTypes(service.getSchemas(), imports, portTypeDef);\n                    } else {\n                        buildTypesWithSchemaImports(service.getSchemas(),\n                                imports, portTypeDef);\n                    }\n                }\n            }\n            \n            for (ServiceInfo service : services) {\n                buildBinding(service.getBindings(), portTypes);\n                buildService(service);\n            }\n        }\n        return definition;\n    }\n\n    private boolean isSameTNS(final ServiceInfo service) {\n        return service.getName().getNamespaceURI().equals(service.getInterface().getName().getNamespaceURI());\n    }\n\n    private Definition newDefinition(final QName name, String targetNamespace) {\n        Definition d = bus.getExtension(WSDLManager.class).getWSDLFactory().newDefinition();\n        d.setExtensionRegistry(bus.getExtension(WSDLManager.class).getExtensionRegistry());\n        d.setQName(name);\n        d.setTargetNamespace(targetNamespace);\n        addNamespace(WSDLConstants.NP_SCHEMA_XSD, WSDLConstants.NS_SCHEMA_XSD, d);\n        return d;\n    }\n\n    /** \n     * Return a list of ExtensibilityElements for a particular component, such as a BindingFaultInfo.\n     * This perhaps should be protected.\n     * @param holder The item containing the extensibility elements.\n     * @return the extensibility elements.\n     */\n    public List<ExtensibilityElement> getWSDL11Extensors(AbstractPropertiesHolder holder) {\n        if (holder == null) {\n            return null;\n        }\n        return holder.getExtensors(ExtensibilityElement.class);\n    }\n    \n    protected void addDocumentation(WSDLElement wsdlel, String text) {\n        if (text == null) {\n            return;\n        }\n        if (docDoc == null) {\n            try {\n                docDoc = XMLUtils.newDocument();\n            } catch (ParserConfigurationException e) {\n                //ignore\n            }\n        }\n        Element el = docDoc.createElementNS(WSDLConstants.NS_WSDL11, \"wsdl:documentation\");\n        el.setTextContent(text);\n        wsdlel.setDocumentationElement(el);\n    }\n    protected void addExtensibilityElements(ElementExtensible elementExtensible, \n        List<ExtensibilityElement> extensibilityElements) {\n        if (extensibilityElements != null) {\n            for (ExtensibilityElement element : extensibilityElements) {\n                if (element instanceof UnknownExtensibilityElement) {\n                    UnknownExtensibilityElement uee = (UnknownExtensibilityElement)element;\n                    String pfx = uee.getElement().getPrefix();\n                    addNamespace(pfx, element.getElementType().getNamespaceURI());\n                } else {\n                    QName qn = element.getElementType();\n                    addNamespace(qn.getNamespaceURI());\n                }\n                elementExtensible.addExtensibilityElement(element);\n            }\n        }\n    }\n    \n    private void addExtensibilityAttributes(AttributeExtensible attributeExtensible, \n                                            Map<QName, Object> attributes) {\n        if (attributes == null) {\n            return;\n        }\n        for (QName qname : attributes.keySet()) {\n            addNamespace(qname.getNamespaceURI());\n            attributeExtensible.setExtensionAttribute(qname, attributes.get(qname));\n        }\n    }\n    \n    private Schema getSchemaImplementation(Definition def) {\n        ExtensionRegistry reg = def.getExtensionRegistry();\n        ExtensibilityElement extension;\n        try {\n            extension = reg.createExtension(javax.wsdl.Types.class, WSDLConstants.QNAME_SCHEMA);\n        } catch (WSDLException e) {\n            throw new RuntimeException(\"Problem creating schema implementation\", e);\n        }\n        //  try to cast the resulting extension:\n        try {\n            return Schema.class.cast(extension);\n        } catch (ClassCastException e) {\n            throw new RuntimeException(\"Schema implementation problem\", e);\n        }\n    }\n    \n    protected void buildTypes(final Collection<SchemaInfo> schemas,\n                              final Map<String, SchemaInfo> imports,\n                              final Definition def) {\n        Types types = def.createTypes();\n        \n        for (SchemaInfo schemaInfo : schemas) {\n            Schema schemaImpl = getSchemaImplementation(def);\n            schemaImpl.setRequired(true);\n            schemaImpl.setElementType(WSDLConstants.QNAME_SCHEMA);\n            schemaImpl.setElement(schemaInfo.getElement());\n            for (XmlSchemaExternal ext : schemaInfo.getSchema().getExternals()) {\n                if (ext.getSchema() == null) {\n                    continue;\n                }\n                if (ext instanceof XmlSchemaImport) {\n                    SchemaImport imp = schemaImpl.createImport();\n                    imp.setNamespaceURI(((XmlSchemaImport)ext).getNamespace());\n                    imp.setSchemaLocationURI(((XmlSchemaImport)ext).getSchemaLocation());\n                    \n                    Schema schemaImpl2 = getSchemaImplementation(def);\n                    schemaImpl2.setRequired(true);\n                    schemaImpl2.setElementType(WSDLConstants.QNAME_SCHEMA);\n                    schemaImpl2.setDocumentBaseURI(ext.getSchema().getSourceURI());\n                    try {\n                        schemaImpl2.setElement(ext.getSchema().getSchemaDocument().getDocumentElement());\n                    } catch (XmlSchemaSerializerException e) {\n                        //ignore\n                    }\n                    imp.setReferencedSchema(schemaImpl2);\n\n                    schemaImpl.addImport(imp);\n                } else if (ext instanceof XmlSchemaInclude) {\n                    SchemaReference imp = schemaImpl.createInclude();\n                    imp.setSchemaLocationURI(((XmlSchemaInclude)ext).getSchemaLocation());\n\n                    Schema schemaImpl2 = getSchemaImplementation(def);\n                    schemaImpl2.setRequired(true);\n                    schemaImpl2.setElementType(WSDLConstants.QNAME_SCHEMA);\n                    schemaImpl2.setDocumentBaseURI(ext.getSchema().getSourceURI());\n                    try {\n                        schemaImpl2.setElement(ext.getSchema().getSchemaDocument().getDocumentElement());\n                    } catch (XmlSchemaSerializerException e) {\n                        //ignore\n                    }\n                    imp.setReferencedSchema(schemaImpl2);\n                    \n                    schemaImpl.addInclude(imp);\n                } else if (ext instanceof XmlSchemaRedefine) {\n                    SchemaReference imp = schemaImpl.createRedefine();\n                    imp.setSchemaLocationURI(((XmlSchemaRedefine)ext).getSchemaLocation());\n                    \n                    Schema schemaImpl2 = getSchemaImplementation(def);\n                    schemaImpl2.setRequired(true);\n                    schemaImpl2.setElementType(WSDLConstants.QNAME_SCHEMA);\n                    schemaImpl2.setDocumentBaseURI(ext.getSchema().getSourceURI());\n                    try {\n                        schemaImpl2.setElement(ext.getSchema().getSchemaDocument().getDocumentElement());\n                    } catch (XmlSchemaSerializerException e) {\n                        //ignore\n                    }\n                    imp.setReferencedSchema(schemaImpl2);\n                    \n                    schemaImpl.addRedefine(imp);\n                }\n            }\n            types.addExtensibilityElement(schemaImpl);\n        }\n        def.setTypes(types);\n    }\n    \n    /**\n     * @param schemas\n     * @param imports\n     * @param def\n     */\n    protected void buildTypesWithSchemaImports(final Collection<SchemaInfo> schemas,\n                                               final Map<String, SchemaInfo> imports, final Definition def) {\n\n        Types types = def.createTypes();\n\n        Map<String, Schema> namespaceToSchemaMap = new HashMap<String, Schema>();\n        Map<String, SchemaInfo> namespaceToSchemaInfo = new HashMap<String, SchemaInfo>();\n        \n        for (SchemaInfo schemaInfo : schemas) {\n            Schema schema = getSchemaImplementation(def);\n            schema.setRequired(true);\n            schema.setElementType(WSDLConstants.QNAME_SCHEMA);\n\n            String name = baseFileName + \"_schema\" + (++xsdCount) + \".xsd\";\n            schema.setDocumentBaseURI(name);\n\n            schema.setElement(schemaInfo.getElement());\n\n            namespaceToSchemaMap.put(schemaInfo.getNamespaceURI(), schema);\n            namespaceToSchemaInfo.put(schemaInfo.getNamespaceURI(), schemaInfo);\n            \n            imports.put(name, schemaInfo);\n        }\n        \n        for (Schema schema : namespaceToSchemaMap.values()) {\n            Element docElement = schema.getElement();\n\n            List<Element> elementList = DOMUtils\n                .findAllElementsByTagNameNS(docElement, \"http://www.w3.org/2001/XMLSchema\", \"import\");\n\n            for (Element el : elementList) {\n                String sn = el.getAttribute(\"namespace\");\n\n                Schema referencedSchema = namespaceToSchemaMap.get(sn);\n                if (referencedSchema != null) {\n                    SchemaInfo schemaInfo = namespaceToSchemaInfo.get(sn);\n                    \n                    el.setAttribute(\"schemaLocation\", referencedSchema.getDocumentBaseURI());\n    \n                    addSchemaImport(schema, schemaInfo, referencedSchema);\n                }\n            }\n        }\n        \n        Document doc = createDocument();\n        Element nd = XMLUtils.createElementNS(doc, new QName(WSDLConstants.NS_SCHEMA_XSD, \"schema\"));\n        nd.setAttribute(\"xmlns\", WSDLConstants.NS_SCHEMA_XSD);\n        doc.appendChild(nd);\n        \n        Schema schema = getSchemaImplementation(def);\n        schema.setRequired(true);\n        schema.setElementType(WSDLConstants.QNAME_SCHEMA);\n        \n        Collection<String> defNamespaces = CastUtils.cast(def.getNamespaces().values());\n        \n        for (SchemaInfo schemaInfo : schemas) {\n            Schema referencedSchema = namespaceToSchemaMap.get(schemaInfo.getNamespaceURI());\n            \n            // this ensures only the schemas directly referenced by the wsdl are included.\n            if (defNamespaces.contains(schemaInfo.getNamespaceURI())) {\n                Element impElement = XMLUtils.createElementNS(doc, new QName(WSDLConstants.NS_SCHEMA_XSD,\n                                                                             \"import\"));\n                \n                impElement.setAttribute(\"schemaLocation\", referencedSchema.getDocumentBaseURI());\n                impElement.setAttribute(\"namespace\", schemaInfo.getNamespaceURI());\n                nd.appendChild(impElement);\n                \n                addSchemaImport(schema, schemaInfo, referencedSchema);\n            }\n        }\n        \n        schema.setElement(nd);\n        types.addExtensibilityElement(schema);\n\n        def.setTypes(types);\n    }\n\n    private Document createDocument() {\n        Document doc = null;\n        try {\n            doc = XMLUtils.newDocument();\n        } catch (ParserConfigurationException e) {\n            throw new RuntimeException(\"DOM configuration problem\", e);\n        }\n        return doc;\n    }\n\n    private void addSchemaImport(Schema schema, SchemaInfo schemaInfo, Schema referencedSchema) {\n        SchemaImport imp = schema.createImport();\n        imp.setId(schemaInfo.getSystemId());\n        imp.setNamespaceURI(schemaInfo.getNamespaceURI());\n        imp.setSchemaLocationURI(referencedSchema.getDocumentBaseURI());\n        imp.setReferencedSchema(referencedSchema);\n        schema.addImport(imp);\n    }\n    \n    protected void buildBinding(Collection<BindingInfo> bindingInfos, Collection<PortType> portTypes) {\n        Binding binding = null;\n        for (BindingInfo bindingInfo : bindingInfos) {\n            binding = definition.createBinding();\n            addDocumentation(binding, bindingInfo.getDocumentation());\n            binding.setUndefined(false);\n            for (PortType portType : portTypes) {\n                if (portType.getQName().equals(bindingInfo.getInterface().getName())) {\n                    binding.setPortType(portType);\n                    break;\n                }\n            }\n            binding.setQName(bindingInfo.getName());\n            if (!bindingInfo.getName().getNamespaceURI().equals(definition.getTargetNamespace())) {\n                addNamespace(bindingInfo.getName().getNamespaceURI());\n            }\n            buildBindingOperation(definition, binding, bindingInfo.getOperations());\n            addExtensibilityElements(binding, getWSDL11Extensors(bindingInfo));\n            definition.addBinding(binding);\n        }\n    }\n\n    protected void buildBindingOperation(Definition def, Binding binding, \n                                       Collection<BindingOperationInfo> bindingOperationInfos) {\n        BindingOperation bindingOperation = null;\n        for (BindingOperationInfo bindingOperationInfo : bindingOperationInfos) {\n            bindingOperation = def.createBindingOperation();\n            addDocumentation(bindingOperation, bindingOperationInfo.getDocumentation());\n            bindingOperation.setName(bindingOperationInfo.getName().getLocalPart());\n            for (Operation operation \n                    : CastUtils.cast(binding.getPortType().getOperations(), Operation.class)) {\n                if (operation.getName().equals(bindingOperation.getName())) {\n                    bindingOperation.setOperation(operation);\n                    break;\n                }\n            }\n            buildBindingInput(def, bindingOperation, bindingOperationInfo.getInput());\n            buildBindingOutput(def, bindingOperation, bindingOperationInfo.getOutput());\n            buildBindingFault(def, bindingOperation, bindingOperationInfo.getFaults());\n            addExtensibilityAttributes(bindingOperation, bindingOperationInfo.getExtensionAttributes());\n            addExtensibilityElements(bindingOperation, getWSDL11Extensors(bindingOperationInfo));\n            binding.addBindingOperation(bindingOperation);\n        }\n    }\n\n    protected void buildBindingFault(Definition def, BindingOperation bindingOperation, \n                                   Collection<BindingFaultInfo> bindingFaultInfos) {\n        BindingFault bindingFault = null;\n        for (BindingFaultInfo bindingFaultInfo \n            : bindingFaultInfos) {\n            bindingFault = def.createBindingFault();\n            addDocumentation(bindingFault, bindingFaultInfo.getDocumentation());\n            bindingFault.setName(bindingFaultInfo.getFaultInfo().getFaultName().getLocalPart());\n            bindingOperation.addBindingFault(bindingFault);\n            addExtensibilityAttributes(bindingFault, bindingFaultInfo.getExtensionAttributes());\n            addExtensibilityElements(bindingFault, getWSDL11Extensors(bindingFaultInfo));\n        }\n        \n    }\n\n    protected void buildBindingInput(Definition def, BindingOperation bindingOperation, \n                                         BindingMessageInfo bindingMessageInfo) {\n        BindingInput bindingInput = null;\n        if (bindingMessageInfo != null) {\n            bindingInput = def.createBindingInput();\n            addDocumentation(bindingInput, bindingMessageInfo.getDocumentation());\n            bindingInput.setName(bindingMessageInfo.getMessageInfo().getName().getLocalPart());\n            bindingOperation.setBindingInput(bindingInput);\n            addExtensibilityAttributes(bindingInput, bindingMessageInfo.getExtensionAttributes());\n            addExtensibilityElements(bindingInput, getWSDL11Extensors(bindingMessageInfo));\n        }\n    }\n    \n    protected void buildBindingOutput(Definition def, BindingOperation bindingOperation, \n                                   BindingMessageInfo bindingMessageInfo) {\n        BindingOutput bindingOutput = null;\n        if (bindingMessageInfo != null) {\n            bindingOutput = def.createBindingOutput();\n            addDocumentation(bindingOutput, bindingMessageInfo.getDocumentation());\n            bindingOutput.setName(bindingMessageInfo.getMessageInfo().getName().getLocalPart());\n            bindingOperation.setBindingOutput(bindingOutput);\n            addExtensibilityAttributes(bindingOutput, bindingMessageInfo.getExtensionAttributes());\n            addExtensibilityElements(bindingOutput, getWSDL11Extensors(bindingMessageInfo));\n        }\n    }\n\n    protected void buildService(ServiceInfo serviceInfo) {\n        \n        Map<QName, MessageInfo> messages = serviceInfo.getMessages();\n        for (Map.Entry<QName, MessageInfo> mie : messages.entrySet()) {\n            if (!mie.getKey().getNamespaceURI().equals(definition.getTargetNamespace())) {\n                continue;\n            }\n            if (definition.getMessage(mie.getKey()) != null) {\n                continue;\n            }\n            Message message = definition.createMessage();\n            addDocumentation(message, mie.getValue().getMessageDocumentation());\n            message.setUndefined(false);\n            message.setQName(mie.getKey());\n            for (MessagePartInfo mpi : mie.getValue().getMessageParts()) {\n                Part part = definition.createPart();\n                boolean elemental = mpi.isElement();\n                // RFSB will turn on isElement bogusly.\n                if (elemental \n                    && null == serviceInfo.getXmlSchemaCollection().\n                        getElementByQName(mpi.getElementQName())) {\n                    elemental = false;\n                }\n                if (elemental) {\n                    part.setElementName(mpi.getElementQName());\n                } else {\n                    part.setTypeName(mpi.getTypeQName());\n                }\n                part.setName(mpi.getName().getLocalPart());\n                message.addPart(part);\n            }\n            \n            definition.addMessage(message);\n        }\n        \n        addDocumentation(definition, serviceInfo.getTopLevelDoc());\n        Service serv = definition.createService();\n        addDocumentation(serv, serviceInfo.getDocumentation());\n        serv.setQName(serviceInfo.getName());\n        addNamespace(serviceInfo.getName().getNamespaceURI());\n        addExtensibilityElements(serv, getWSDL11Extensors(serviceInfo));\n        definition.addService(serv);\n\n        for (EndpointInfo ei : serviceInfo.getEndpoints()) {\n            addNamespace(ei.getTransportId());\n            Port port = definition.createPort();\n            addDocumentation(port, ei.getDocumentation());\n            port.setName(ei.getName().getLocalPart());\n            port.setBinding(definition.getBinding(ei.getBinding().getName()));\n            addExtensibilityElements(port, getWSDL11Extensors(ei));\n            serv.addPort(port);\n        }\n    }\n\n    protected PortType buildPortType(InterfaceInfo intf, final Definition def) {\n        PortType portType = null;\n        try {\n            portType = intf.getProperty(WSDLServiceBuilder.WSDL_PORTTYPE, PortType.class);\n        } catch (ClassCastException e) {\n            // do nothing\n        }\n        \n        if (portType == null) {\n            portType = def.createPortType();\n            portType.setQName(intf.getName());\n            addDocumentation(portType, intf.getDocumentation());\n            addNamespace(intf.getName().getNamespaceURI(), def);\n            addExtensibilityElements(portType, getWSDL11Extensors(intf));\n            addExtensibilityAttributes(portType, intf.getExtensionAttributes());\n            portType.setUndefined(false);\n            buildPortTypeOperation(portType, intf.getOperations(), def);\n        }\n\n        def.addPortType(portType);\n        return portType;\n    }\n\n    protected void addNamespace(String namespaceURI, Definition def) {\n        addNamespace(getPrefix(namespaceURI), namespaceURI, def);\n    }\n\n    protected void addNamespace(String namespaceURI) {\n        addNamespace(getPrefix(namespaceURI), namespaceURI);\n    }\n\n    protected void addNamespace(String prefix, String namespaceURI) {\n        addNamespace(prefix, namespaceURI, definition);\n    }\n\n    protected void addNamespace(String prefix, String namespaceURI, Definition def) {\n        ns2prefix.put(namespaceURI, prefix);\n        def.addNamespace(prefix, namespaceURI);\n    }\n    \n    private OperationInfo getOperationInfo(OperationInfo operation) {\n        if (operation.getUnwrappedOperation() != null) {\n            return operation.getUnwrappedOperation();\n        }\n        return operation;\n    }\n    \n    private Map<QName, Object> getInputExtensionAttributes(OperationInfo operation) {\n        return getOperationInfo(operation).getInput().getExtensionAttributes();\n    }\n    \n    private Map<QName, Object> getOutputExtensionAttributes(OperationInfo operation) {\n        return getOperationInfo(operation).getOutput().getExtensionAttributes();\n    }    \n\n    protected void buildPortTypeOperation(PortType portType,\n                                          Collection<OperationInfo> operationInfos,\n                                          final Definition def) {\n        for (OperationInfo operationInfo : operationInfos) {\n            Operation operation = null;\n            try {\n                operation = operationInfo.getProperty(\n                    WSDLServiceBuilder.WSDL_OPERATION, Operation.class);\n            } catch (ClassCastException e) {\n                // do nothing\n            }\n            \n            if (operation == null) {\n                operation = def.createOperation();\n                addDocumentation(operation, operationInfo.getDocumentation());\n                operation.setUndefined(false);\n                operation.setName(operationInfo.getName().getLocalPart());\n                addNamespace(operationInfo.getName().getNamespaceURI(), def);\n                if (operationInfo.isOneWay()) {\n                    operation.setStyle(OperationType.ONE_WAY);\n                }\n                addExtensibilityElements(operation, getWSDL11Extensors(operationInfo));\n                Input input = def.createInput();\n                addDocumentation(input, operationInfo.getInput().getDocumentation());\n                input.setName(operationInfo.getInputName());\n                Message message = def.createMessage();\n                buildMessage(message, operationInfo.getInput(), def);\n                this.addExtensibilityAttributes(input, getInputExtensionAttributes(operationInfo));\n                this.addExtensibilityElements(input, getWSDL11Extensors(operationInfo.getInput()));\n                input.setMessage(message);\n                operation.setInput(input);\n                operation.setParameterOrdering(operationInfo.getParameterOrdering());\n                \n                if (operationInfo.getOutput() != null) {\n                    Output output = def.createOutput();\n                    addDocumentation(output, operationInfo.getOutput().getDocumentation());\n                    output.setName(operationInfo.getOutputName());\n                    message = def.createMessage();\n                    buildMessage(message, operationInfo.getOutput(), def);\n                    this.addExtensibilityAttributes(output, getOutputExtensionAttributes(operationInfo));\n                    this.addExtensibilityElements(output, getWSDL11Extensors(operationInfo.getOutput()));\n                    output.setMessage(message);\n                    operation.setOutput(output);\n                }\n                //loop to add fault\n                Collection<FaultInfo> faults = operationInfo.getFaults();\n                Fault fault = null;\n                for (FaultInfo faultInfo : faults) {\n                    fault = def.createFault();\n                    addDocumentation(fault, faultInfo.getDocumentation());\n                    fault.setName(faultInfo.getFaultName().getLocalPart());\n                    message = def.createMessage();\n                    buildMessage(message, faultInfo, def);\n                    this.addExtensibilityAttributes(fault, faultInfo.getExtensionAttributes());\n                    this.addExtensibilityElements(fault, getWSDL11Extensors(faultInfo));\n                    fault.setMessage(message);\n                    operation.addFault(fault);\n                }\n            }\n            portType.addOperation(operation);\n        }\n    }\n\n    private String getPrefix(String ns) {\n        for (String namespace : nsMan.getNamespaces()) {\n            if (namespace.equals(ns)) {\n                return nsMan.getPrefixFromNS(namespace);\n            }\n        }\n        String prefix = ns2prefix.get(ns);\n        if (prefix == null) {\n            prefix = getNewPrefix();\n            ns2prefix.put(ns, prefix);\n        }\n        return prefix;\n    }\n    \n    private String getNewPrefix() {\n        String prefix = \"ns1\";\n        int i = 0;\n        while (ns2prefix.containsValue(prefix)) {\n            i++;\n            prefix = \"ns\" + i;\n        }\n        return prefix;\n    }\n\n    protected void buildMessage(Message message,\n                                AbstractMessageContainer messageContainer,\n                                final Definition def) {\n        addDocumentation(message, messageContainer.getMessageDocumentation());\n        message.setQName(messageContainer.getName());\n        message.setUndefined(false);\n        def.addMessage(message);\n        \n        List<MessagePartInfo> messageParts = messageContainer.getMessageParts();\n        Part messagePart = null;\n        for (MessagePartInfo messagePartInfo : messageParts) {\n            messagePart = def.createPart();\n            messagePart.setName(messagePartInfo.getName().getLocalPart());\n            if (messagePartInfo.isElement()) {\n                messagePart.setElementName(messagePartInfo.getElementQName());\n                addNamespace(messagePartInfo.getElementQName().getNamespaceURI(), def);\n            } else if (messagePartInfo.getTypeQName() != null) {\n                messagePart.setTypeName(messagePartInfo.getTypeQName());\n                addNamespace(messagePartInfo.getTypeQName().getNamespaceURI(), def);\n            }\n            message.addPart(messagePart);\n        }\n    }\n          \n}\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T03:25:39.703649"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.706087589263916,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.004565435461699963,
+      "Adapter": 0.000421613862272352,
+      "Builder": 0.22711704671382904,
+      "Decorator": 0.0011267465306445956,
+      "Facade": 0.706087589263916,
+      "FactoryMethod": 0.007476317696273327,
+      "Memento": 0.0037880223244428635,
+      "None": 0.002829645061865449,
+      "Observer": 0.006059927400201559,
+      "Prototype": 0.0007319269934669137,
+      "Proxy": 0.014753753319382668,
+      "Singleton": 0.019574124366044998,
+      "Visitor": 0.005467858165502548
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ċ",
+      "Ġor",
+      "Ġmore",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ċ",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ċ",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ċ",
+      "Ġto",
+      "Ġyou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "Ċ",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ċ",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ċ",
+      "Ġsoftware",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "Ċ",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "Ċ",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ċ",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ġlimitations",
+      "Ċ",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "ws",
+      "dl",
+      "11",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Ar",
+      "rays",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Import",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Message",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Operation",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Part",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Port",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Port",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Types",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "W",
+      "SD",
+      "LE",
+      "lement",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "W",
+      "SD",
+      "LE",
+      "x",
+      "ception",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "ext",
+      "ensions",
+      "Attribute",
+      "Ext",
+      "ensible"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.08121889051846026
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.32873764038880454
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.08121889051846014
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.053482665033246626
+      },
+      {
+        "index": 33,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": -0.08782634660022717
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "AS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.04412983118467653
+      },
+      {
+        "index": 111,
+        "token": "orgapachecxfwsdl11",
+        "type": "identifier",
+        "shap_value": 0.12377128999707875
+      },
+      {
+        "index": 112,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "javautilArrays",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": -0.09897491416238854
+      },
+      {
+        "index": 122,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "javaxwsdlBinding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "javaxwsdlBindingFault",
+        "type": "identifier",
+        "shap_value": -0.049946281612026355
+      },
+      {
+        "index": 128,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "javaxwsdlBindingInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "javaxwsdlBindingOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "javaxwsdlBindingOutput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "javaxwsdlDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "javaxwsdlFault",
+        "type": "identifier",
+        "shap_value": 0.04337077551395397
+      },
+      {
+        "index": 138,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "javaxwsdlImport",
+        "type": "identifier",
+        "shap_value": 0.17829063307319418
+      },
+      {
+        "index": 140,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "javaxwsdlInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "javaxwsdlMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "javaxwsdlOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "javaxwsdlOperationType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "javaxwsdlOutput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "javaxwsdlPart",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "javaxwsdlPort",
+        "type": "identifier",
+        "shap_value": 0.05451934307611533
+      },
+      {
+        "index": 154,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "javaxwsdlPortType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "javaxwsdlService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "javaxwsdlTypes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "javaxwsdlWSDLElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "javaxwsdlWSDLException",
+        "type": "identifier",
+        "shap_value": -0.37504826555328163
+      },
+      {
+        "index": 164,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "javaxwsdlextensionsAttributeExtensible",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.08121889051846026
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.32873764038880454
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.08121889051846014
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.053482665033246626
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        -0.08782634660022717
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.0
+      ],
+      [
+        "AS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.04412983118467653
+      ],
+      [
+        "orgapachecxfwsdl11",
+        "identifier",
+        0.12377128999707875
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrays",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        -0.09897491416238854
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBinding",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingFault",
+        "identifier",
+        -0.049946281612026355
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOutput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlFault",
+        "identifier",
+        0.04337077551395397
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlImport",
+        "identifier",
+        0.17829063307319418
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOperationType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOutput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPart",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPort",
+        "identifier",
+        0.05451934307611533
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPortType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlTypes",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlWSDLElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlWSDLException",
+        "identifier",
+        -0.37504826555328163
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlextensionsAttributeExtensible",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.43178923435377864,
+    "syntax_shap_sum": -0.05484508297771201,
+    "identifier_count": 130,
+    "syntax_count": 36,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      111,
+      125,
+      127,
+      129,
+      131,
+      133,
+      135,
+      137,
+      139,
+      141,
+      143,
+      145,
+      147,
+      149,
+      151,
+      153,
+      155,
+      157,
+      159,
+      161,
+      163,
+      165
+    ],
+    "syntax_indices": [
+      21,
+      99,
+      110,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      126,
+      128,
+      130,
+      132,
+      134,
+      136,
+      138,
+      140,
+      142,
+      144,
+      146,
+      148,
+      150,
+      152,
+      154,
+      156,
+      158,
+      160,
+      162,
+      164
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.706087589263916
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

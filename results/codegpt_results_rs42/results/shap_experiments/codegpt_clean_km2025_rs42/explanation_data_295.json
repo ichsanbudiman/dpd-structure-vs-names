@@ -1,0 +1,1268 @@
+{
+  "sample_index": 295,
+  "sample_metadata": {
+    "original_text": "package org.jbehave.core.configuration;\n\nimport java.io.ByteArrayInputStream;\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Properties;\n\nimport org.jbehave.core.ConfigurableEmbedder;\nimport org.jbehave.core.Embeddable;\nimport org.jbehave.core.annotations.Configure;\nimport org.jbehave.core.annotations.UsingEmbedder;\nimport org.jbehave.core.annotations.UsingPaths;\nimport org.jbehave.core.annotations.UsingSteps;\nimport org.jbehave.core.embedder.Embedder;\nimport org.jbehave.core.embedder.StoryControls;\nimport org.jbehave.core.failures.FailureStrategy;\nimport org.jbehave.core.failures.PendingStepStrategy;\nimport org.jbehave.core.io.PathCalculator;\nimport org.jbehave.core.io.StoryFinder;\nimport org.jbehave.core.io.StoryLoader;\nimport org.jbehave.core.io.StoryPathResolver;\nimport org.jbehave.core.parsers.StepPatternParser;\nimport org.jbehave.core.parsers.StoryParser;\nimport org.jbehave.core.reporters.StepdocReporter;\nimport org.jbehave.core.reporters.StoryReporter;\nimport org.jbehave.core.reporters.StoryReporterBuilder;\nimport org.jbehave.core.reporters.ViewGenerator;\nimport org.jbehave.core.steps.CandidateSteps;\nimport org.jbehave.core.steps.InjectableStepsFactory;\nimport org.jbehave.core.steps.InstanceStepsFactory;\nimport org.jbehave.core.steps.ParameterControls;\nimport org.jbehave.core.steps.ParameterConverters;\nimport org.jbehave.core.steps.ParameterConverters.ParameterConverter;\nimport org.jbehave.core.steps.StepCollector;\nimport org.jbehave.core.steps.StepFinder;\nimport org.jbehave.core.steps.StepMonitor;\n\nimport com.thoughtworks.paranamer.Paranamer;\n\n\npublic class AnnotationBuilder {\n\n    private final AnnotationMonitor annotationMonitor;\n\n    private final Class<?> annotatedClass;\n    private final AnnotationFinder finder;\n\n    public AnnotationBuilder(Class<?> annotatedClass) {\n        this(annotatedClass, new PrintStreamAnnotationMonitor());\n    }\n\n    public AnnotationBuilder(Class<?> annotatedClass, AnnotationMonitor annotationMonitor) {\n        this.annotationMonitor = annotationMonitor;\n        this.annotatedClass = annotatedClass;\n        this.finder = new AnnotationFinder(annotatedClass);\n    }\n\n    public Class<?> annotatedClass() {\n        return annotatedClass;\n    }\n\n    \n    public Configuration buildConfiguration() throws AnnotationRequired {\n\n        if (!finder.isAnnotationPresent(Configure.class)) {\n            \n            \n            return new MostUsefulConfiguration();\n        }\n\n        Configuration configuration = configurationElement(finder, \"using\", Configuration.class);\n        configuration.useKeywords(configurationElement(finder, \"keywords\", Keywords.class));\n        configuration.useFailureStrategy(configurationElement(finder, \"failureStrategy\", FailureStrategy.class));\n        configuration.usePendingStepStrategy(configurationElement(finder, \"pendingStepStrategy\",\n                PendingStepStrategy.class));\n        configuration.useParanamer(configurationElement(finder, \"paranamer\", Paranamer.class));\n        configuration.useStoryControls(configurationElement(finder, \"storyControls\", StoryControls.class));\n        configuration.useStepCollector(configurationElement(finder, \"stepCollector\", StepCollector.class));\n        configuration.useStepdocReporter(configurationElement(finder, \"stepdocReporter\", StepdocReporter.class));\n        configuration.useStepFinder(configurationElement(finder, \"stepFinder\", StepFinder.class));\n        configuration.useStepMonitor(configurationElement(finder, \"stepMonitor\", StepMonitor.class));\n        configuration.useStepPatternParser(configurationElement(finder, \"stepPatternParser\", StepPatternParser.class));\n        configuration.useStoryLoader(configurationElement(finder, \"storyLoader\", StoryLoader.class));\n        configuration.useStoryParser(configurationElement(finder, \"storyParser\", StoryParser.class));\n        configuration.useStoryPathResolver(configurationElement(finder, \"storyPathResolver\", StoryPathResolver.class));\n        configuration\n                .useDefaultStoryReporter(configurationElement(finder, \"defaultStoryReporter\", StoryReporter.class));\n        configuration.useStoryReporterBuilder(configurationElement(finder, \"storyReporterBuilder\",\n                StoryReporterBuilder.class));\n        configuration.useViewGenerator(configurationElement(finder, \"viewGenerator\", ViewGenerator.class));\n        configuration.useParameterConverters(parameterConverters(finder));\n        configuration.useParameterControls(configurationElement(finder, \"parameterControls\", ParameterControls.class));\n        configuration.usePathCalculator(configurationElement(finder, \"pathCalculator\", PathCalculator.class));\n        return configuration;\n    }\n\n    \n    public List<CandidateSteps> buildCandidateSteps() {\n        return buildCandidateSteps(buildConfiguration());\n    }\n\n    \n    public List<CandidateSteps> buildCandidateSteps(Configuration configuration) {\n        return buildStepsFactory(configuration).createCandidateSteps();\n    }\n\n    \n    public InjectableStepsFactory buildStepsFactory(Configuration configuration) {\n        List<Object> stepsInstances = new ArrayList<Object>();\n        InjectableStepsFactory factory = null;\n        if (finder.isAnnotationPresent(UsingSteps.class)) {\n            List<Class<Object>> stepsClasses = finder.getAnnotatedClasses(UsingSteps.class, Object.class, \"instances\");\n            for (Class<Object> stepsClass : stepsClasses) {\n                stepsInstances.add(instanceOf(Object.class, stepsClass));\n            }\n            factory = new InstanceStepsFactory(configuration, stepsInstances);\n        } else {\n            annotationMonitor.annotationNotFound(UsingSteps.class, annotatedClass);\n        }\n\n        if (factory == null) {\n            factory = new InstanceStepsFactory(configuration);\n        }\n        return factory;\n    }\n\n    public Embedder buildEmbedder() {\n        if (!finder.isAnnotationPresent(UsingEmbedder.class)) {\n            return new Embedder();\n        }\n\n        boolean batch = control(finder, \"batch\");\n        boolean skip = control(finder, \"skip\");\n        boolean generateViewAfterStories = control(finder, \"generateViewAfterStories\");\n        boolean ignoreFailureInStories = control(finder, \"ignoreFailureInStories\");\n        boolean ignoreFailureInView = control(finder, \"ignoreFailureInView\");\n        boolean verboseFailures = control(finder, \"verboseFailures\");\n        boolean verboseFiltering = control(finder, \"verboseFiltering\");\n        long storyTimeoutInSecs = finder.getAnnotatedValue(UsingEmbedder.class, Long.class, \"storyTimeoutInSecs\");\n        int threads = finder.getAnnotatedValue(UsingEmbedder.class, Integer.class, \"threads\");\n        Embedder embedder = embedder();\n        embedder.embedderControls().doBatch(batch).doSkip(skip).doGenerateViewAfterStories(generateViewAfterStories)\n                .doIgnoreFailureInStories(ignoreFailureInStories).doIgnoreFailureInView(ignoreFailureInView)\n                .doVerboseFailures(verboseFailures).doVerboseFiltering(verboseFiltering).useStoryTimeoutInSecs(storyTimeoutInSecs).useThreads(threads);\n        Configuration configuration = buildConfiguration();\n        embedder.useConfiguration(configuration);\n        boolean useStepsFactory = finder.getAnnotatedValue(UsingEmbedder.class, Boolean.class, \"stepsFactory\");\n        if (useStepsFactory) {\n            embedder.useStepsFactory(buildStepsFactory(configuration));\n        } else {\n            embedder.useCandidateSteps(buildCandidateSteps(configuration));\n        }\n        List<String> metaFilters = finder.getAnnotatedValues(UsingEmbedder.class, String.class, \"metaFilters\");\n        if (!metaFilters.isEmpty()) {\n            embedder.useMetaFilters(metaFilters);\n        }\n        Properties systemProperties = loadProperties(finder.getAnnotatedValue(UsingEmbedder.class, String.class,\n                \"systemProperties\"));\n        if (!systemProperties.isEmpty()) {\n            embedder.useSystemProperties(systemProperties);\n        }\n        return embedder;\n    }\n\n    @SuppressWarnings(\"unchecked\")\n    private Embedder embedder() {\n        return instanceOf(Embedder.class,\n                (Class<? extends Embedder>) finder.getAnnotatedValue(UsingEmbedder.class, Class.class, \"embedder\"));\n    }\n\n    public List<String> findPaths() {\n        if (!finder.isAnnotationPresent(UsingPaths.class)) {\n            return new ArrayList<String>();\n        }\n\n        String searchIn = finder.getAnnotatedValue(UsingPaths.class, String.class, \"searchIn\");\n        List<String> includes = finder.getAnnotatedValues(UsingPaths.class, String.class, \"includes\");\n        List<String> excludes = finder.getAnnotatedValues(UsingPaths.class, String.class, \"excludes\");\n        return storyFinder().findPaths(searchIn, includes, excludes);\n    }\n\n    @SuppressWarnings(\"unchecked\")\n    private StoryFinder storyFinder() {\n        return instanceOf(StoryFinder.class, (Class<? extends StoryFinder>)finder.getAnnotatedValue(UsingPaths.class, Class.class, \"storyFinder\"));\n    }\n\n    private boolean control(AnnotationFinder finder, String name) {\n        return finder.getAnnotatedValue(UsingEmbedder.class, Boolean.class, name);\n    }\n\n    private <T> T configurationElement(AnnotationFinder finder, String name, Class<T> type) {\n        Class<T> implementation = elementImplementation(finder, name);\n        return instanceOf(type, implementation);\n    }\n\n    @SuppressWarnings(\"unchecked\")\n    private <T> Class<T> elementImplementation(AnnotationFinder finder, String name) {\n        return finder.getAnnotatedValue(Configure.class, Class.class, name);\n    }\n\n    private Properties loadProperties(String systemPropertiesCSV) {\n        Properties properties = new Properties();\n        try {\n            properties.load(new ByteArrayInputStream(systemPropertiesCSV.replace(\",\", \"\\n\").getBytes()));\n        } catch (IOException e) {\n            \n        }\n        return properties;\n    }\n\n    protected ParameterConverters parameterConverters(AnnotationFinder annotationFinder) {\n        List<ParameterConverter> converters = new ArrayList<ParameterConverter>();\n        for (Class<ParameterConverter> converterClass : annotationFinder.getAnnotatedClasses(Configure.class,\n                ParameterConverter.class, \"parameterConverters\")) {\n            converters.add(instanceOf(ParameterConverter.class, converterClass));\n        }\n        return new ParameterConverters().addConverters(converters);\n    }\n\n    protected <T, V extends T> T instanceOf(Class<T> type, Class<V> ofClass) {\n        try {\n            return ofClass.newInstance();\n        } catch (Exception e) {\n            annotationMonitor.elementCreationFailed(ofClass, e);\n            throw new InstantiationFailed(ofClass, type, e);\n        }\n    }\n\n    protected AnnotationMonitor annotationMonitor() {\n        return annotationMonitor;\n    }\n\n    protected AnnotationFinder annotationFinder() {\n        return finder;\n    }\n\n    public Object embeddableInstance() {\n        return injectEmbedder(buildEmbedder(), annotatedClass);\n    }\n\n    protected Object injectEmbedder(Embedder embedder, Class<?> annotatedClass) {\n        try {\n            Object instance = annotatedClass.newInstance();\n            if (instance instanceof Embeddable) {\n                Embeddable embeddable = (Embeddable) instance;\n                embeddable.useEmbedder(embedder);\n            }\n            if (instance instanceof ConfigurableEmbedder) {\n                ConfigurableEmbedder configurableEmbedder = (ConfigurableEmbedder) instance;\n                configurableEmbedder.useConfiguration(embedder.configuration());\n                configurableEmbedder.addSteps(embedder.candidateSteps());\n                configurableEmbedder.useStepsFactory(embedder.stepsFactory());\n            }\n            return instance;\n        } catch (Exception e) {\n            annotationMonitor.elementCreationFailed(annotatedClass, e);\n            throw new InstantiationFailed(annotatedClass, e);\n        }\n    }\n\n    @SuppressWarnings(\"serial\")\n    public static class InstantiationFailed extends RuntimeException {\n\n        public InstantiationFailed(Class<?> ofClass, Class<?> type, Throwable cause) {\n            super(\"Failed to instantiate class \" + ofClass + \" of type \" + type, cause);\n        }\n\n        public InstantiationFailed(Class<?> ofClass, Throwable cause) {\n            super(\"Failed to instantiate class \" + ofClass, cause);\n        }\n\n    }\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T02:13:13.922916"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.7156887650489807,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.013264667242765427,
+      "Adapter": 0.004452765453606844,
+      "Builder": 0.02151826024055481,
+      "Decorator": 0.0025514201261103153,
+      "Facade": 0.7156887650489807,
+      "FactoryMethod": 0.0024094940163195133,
+      "Memento": 0.00501313665881753,
+      "None": 0.13647505640983582,
+      "Observer": 0.0004793631087522954,
+      "Prototype": 0.02786828950047493,
+      "Proxy": 0.026683980599045753,
+      "Singleton": 0.00985557772219181,
+      "Visitor": 0.033739201724529266
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "configuration",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "ByteArray",
+      "InputStream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Properties",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "Configurable",
+      "Embed",
+      "der",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "Embed",
+      "d",
+      "able",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "annotations",
+      "Configure",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "annotations",
+      "Using",
+      "Embed",
+      "der",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "annotations",
+      "Using",
+      "Paths",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "annotations",
+      "Using",
+      "Steps",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "embed",
+      "der",
+      "Embed",
+      "der",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "embed",
+      "der",
+      "Story",
+      "Controls",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "failures",
+      "Failure",
+      "Strategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "failures",
+      "Pending",
+      "Step",
+      "Strategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "io",
+      "Path",
+      "Calculator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "io",
+      "Story",
+      "Finder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "io",
+      "Story",
+      "Loader",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "io",
+      "Story",
+      "Path",
+      "Resolver",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "parsers",
+      "Step",
+      "PatternParser",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "parsers",
+      "Story",
+      "Parser",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "reporters",
+      "Step",
+      "doc",
+      "Reporter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "reporters",
+      "Story",
+      "Reporter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "reporters",
+      "Story",
+      "Reporter",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "reporters",
+      "View",
+      "Generator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Candidate",
+      "Steps",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Inject",
+      "able",
+      "Steps",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Instance",
+      "Steps",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Parameter",
+      "Controls",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Parameter",
+      "Con",
+      "ver",
+      "ters",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Parameter",
+      "Con",
+      "ver",
+      "ters",
+      "Parameter",
+      "Converter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Step",
+      "Collector",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Step",
+      "Finder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Step",
+      "Monitor",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "th",
+      "ought"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgjbehavecoreconfiguration",
+        "type": "identifier",
+        "shap_value": 0.24358467773588463
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioByteArrayInputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.39053761047141056
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgjbehavecoreConfigurableEmbedder",
+        "type": "identifier",
+        "shap_value": 0.5216444327114766
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgjbehavecoreEmbeddable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgjbehavecoreannotationsConfigure",
+        "type": "identifier",
+        "shap_value": 0.05546466493555964
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgjbehavecoreannotationsUsingEmbedder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgjbehavecoreannotationsUsingPaths",
+        "type": "identifier",
+        "shap_value": 0.3937964224546831
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgjbehavecoreannotationsUsingSteps",
+        "type": "identifier",
+        "shap_value": 0.05546466493555964
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgjbehavecoreembedderEmbedder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgjbehavecoreembedderStoryControls",
+        "type": "identifier",
+        "shap_value": -0.07888361991408603
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgjbehavecorefailuresFailureStrategy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgjbehavecorefailuresPendingStepStrategy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgjbehavecoreioPathCalculator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgjbehavecoreioStoryFinder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgjbehavecoreioStoryLoader",
+        "type": "identifier",
+        "shap_value": 0.7496420993792114
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgjbehavecoreioStoryPathResolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgjbehavecoreparsersStepPatternParser",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgjbehavecoreparsersStoryParser",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgjbehavecorereportersStepdocReporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgjbehavecorereportersStoryReporter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgjbehavecorereportersStoryReporterBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgjbehavecorereportersViewGenerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgjbehavecorestepsCandidateSteps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgjbehavecorestepsInjectableStepsFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgjbehavecorestepsInstanceStepsFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgjbehavecorestepsParameterControls",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgjbehavecorestepsParameterConverters",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgjbehavecorestepsParameterConvertersParameterConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgjbehavecorestepsStepCollector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgjbehavecorestepsStepFinder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgjbehavecorestepsStepMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "comthought",
+        "type": "identifier",
+        "shap_value": 0.2323538253348046
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreconfiguration",
+        "identifier",
+        0.24358467773588463
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioByteArrayInputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.39053761047141056
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreConfigurableEmbedder",
+        "identifier",
+        0.5216444327114766
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreEmbeddable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreannotationsConfigure",
+        "identifier",
+        0.05546466493555964
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreannotationsUsingEmbedder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreannotationsUsingPaths",
+        "identifier",
+        0.3937964224546831
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreannotationsUsingSteps",
+        "identifier",
+        0.05546466493555964
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreembedderEmbedder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreembedderStoryControls",
+        "identifier",
+        -0.07888361991408603
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorefailuresFailureStrategy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorefailuresPendingStepStrategy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreioPathCalculator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreioStoryFinder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreioStoryLoader",
+        "identifier",
+        0.7496420993792114
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreioStoryPathResolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreparsersStepPatternParser",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreparsersStoryParser",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersStepdocReporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersStoryReporter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersStoryReporterBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorereportersViewGenerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsCandidateSteps",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsInjectableStepsFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsInstanceStepsFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsParameterControls",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsParameterConverters",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsParameterConvertersParameterConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsStepCollector",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsStepFinder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecorestepsStepMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comthought",
+        "identifier",
+        0.2323538253348046
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.1730671675730937,
+    "syntax_shap_sum": 0.39053761047141056,
+    "identifier_count": 31,
+    "syntax_count": 41,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.7156887650489807
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

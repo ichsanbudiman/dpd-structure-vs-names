@@ -1,0 +1,1257 @@
+{
+  "sample_index": 305,
+  "sample_metadata": {
+    "original_text": "package org.apache.maven.project;\n\n\n\nimport java.io.File;\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.Arrays;\nimport java.util.Collections;\nimport java.util.HashMap;\nimport java.util.LinkedHashSet;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Set;\n\nimport org.apache.maven.RepositoryUtils;\nimport org.apache.maven.artifact.Artifact;\nimport org.apache.maven.artifact.repository.LegacyLocalRepositoryManager;\nimport org.apache.maven.model.Build;\nimport org.apache.maven.model.Model;\nimport org.apache.maven.model.Profile;\nimport org.apache.maven.model.building.DefaultModelBuildingRequest;\nimport org.apache.maven.model.building.DefaultModelProblem;\nimport org.apache.maven.model.building.FileModelSource;\nimport org.apache.maven.model.building.ModelBuilder;\nimport org.apache.maven.model.building.ModelBuildingException;\nimport org.apache.maven.model.building.ModelBuildingRequest;\nimport org.apache.maven.model.building.ModelBuildingResult;\nimport org.apache.maven.model.building.ModelProblem;\nimport org.apache.maven.model.building.ModelProcessor;\nimport org.apache.maven.model.building.ModelSource;\nimport org.apache.maven.model.building.StringModelSource;\nimport org.apache.maven.model.resolution.ModelResolver;\nimport org.apache.maven.repository.RepositorySystem;\nimport org.apache.maven.repository.internal.ArtifactDescriptorUtils;\nimport org.codehaus.plexus.component.annotations.Component;\nimport org.codehaus.plexus.component.annotations.Requirement;\nimport org.codehaus.plexus.logging.Logger;\nimport org.codehaus.plexus.util.Os;\nimport org.codehaus.plexus.util.StringUtils;\nimport org.sonatype.aether.RepositorySystemSession;\nimport org.sonatype.aether.RequestTrace;\nimport org.sonatype.aether.impl.RemoteRepositoryManager;\nimport org.sonatype.aether.repository.LocalRepositoryManager;\nimport org.sonatype.aether.repository.RemoteRepository;\nimport org.sonatype.aether.repository.WorkspaceRepository;\nimport org.sonatype.aether.resolution.ArtifactRequest;\nimport org.sonatype.aether.resolution.ArtifactResult;\nimport org.sonatype.aether.util.DefaultRequestTrace;\n\n\n@Component( role = ProjectBuilder.class )\npublic class DefaultProjectBuilder\n    implements ProjectBuilder\n{\n\n    @Requirement\n    private Logger logger;\n\n    @Requirement\n    private ModelBuilder modelBuilder;\n\n    @Requirement\n    private ModelProcessor modelProcessor;\n\n    @Requirement\n    private ProjectBuildingHelper projectBuildingHelper;\n\n    @Requirement\n    private RepositorySystem repositorySystem;\n\n    @Requirement\n    private org.sonatype.aether.RepositorySystem repoSystem;\n\n    @Requirement\n    private RemoteRepositoryManager repositoryManager;\n\n    @Requirement\n    private ProjectDependenciesResolver dependencyResolver;\n\n    \n    \n    \n\n    public ProjectBuildingResult build( File pomFile, ProjectBuildingRequest request )\n        throws ProjectBuildingException\n    {\n        return build( pomFile, new FileModelSource( pomFile ), new InternalConfig( request, null ) );\n    }\n\n    public ProjectBuildingResult build( ModelSource modelSource, ProjectBuildingRequest request )\n        throws ProjectBuildingException\n    {\n        return build( null, modelSource, new InternalConfig( request, null ) );\n    }\n\n    private ProjectBuildingResult build( File pomFile, ModelSource modelSource, InternalConfig config )\n        throws ProjectBuildingException\n    {\n        ClassLoader oldContextClassLoader = Thread.currentThread().getContextClassLoader();\n\n        try\n        {\n            ProjectBuildingRequest configuration = config.request;\n\n            MavenProject project = configuration.getProject();\n\n            List<ModelProblem> modelProblems = null;\n            Throwable error = null;\n\n            if ( project == null )\n            {\n                ModelBuildingRequest request = getModelBuildingRequest( config );\n\n                project = new MavenProject( repositorySystem, this, configuration, logger );\n\n                DefaultModelBuildingListener listener =\n                    new DefaultModelBuildingListener( project, projectBuildingHelper, configuration );\n                request.setModelBuildingListener( listener );\n\n                request.setPomFile( pomFile );\n                request.setModelSource( modelSource );\n                request.setLocationTracking( true );\n\n                ModelBuildingResult result;\n                try\n                {\n                    result = modelBuilder.build( request );\n                }\n                catch ( ModelBuildingException e )\n                {\n                    result = e.getResult();\n                    if ( result == null || result.getEffectiveModel() == null )\n                    {\n                        throw new ProjectBuildingException( e.getModelId(), e.getMessage(), pomFile, e );\n                    }\n                    \n                    error = e;\n                }\n\n                modelProblems = result.getProblems();\n\n                initProject( project, Collections.<String, MavenProject> emptyMap(), result,\n                             new HashMap<File, Boolean>() );\n            }\n            else if ( configuration.isResolveDependencies() )\n            {\n                projectBuildingHelper.selectProjectRealm( project );\n            }\n\n            DependencyResolutionResult resolutionResult = null;\n\n            if ( configuration.isResolveDependencies() )\n            {\n                resolutionResult = resolveDependencies( project, config.session );\n            }\n\n            ProjectBuildingResult result = new DefaultProjectBuildingResult( project, modelProblems, resolutionResult );\n\n            if ( error != null )\n            {\n                ProjectBuildingException e = new ProjectBuildingException( Arrays.asList( result ) );\n                e.initCause( error );\n                throw e;\n            }\n\n            return result;\n        }\n        finally\n        {\n            Thread.currentThread().setContextClassLoader( oldContextClassLoader );\n        }\n    }\n\n    private DependencyResolutionResult resolveDependencies( MavenProject project, RepositorySystemSession session )\n    {\n        DependencyResolutionResult resolutionResult = null;\n\n        try\n        {\n            DefaultDependencyResolutionRequest resolution = new DefaultDependencyResolutionRequest( project, session );\n            resolutionResult = dependencyResolver.resolve( resolution );\n        }\n        catch ( DependencyResolutionException e )\n        {\n            resolutionResult = e.getResult();\n        }\n\n        Set<Artifact> artifacts = new LinkedHashSet<Artifact>();\n        if ( resolutionResult.getDependencyGraph() != null )\n        {\n            RepositoryUtils.toArtifacts( artifacts, resolutionResult.getDependencyGraph().getChildren(),\n                                         Collections.singletonList( project.getArtifact().getId() ), null );\n\n            \n            LocalRepositoryManager lrm = session.getLocalRepositoryManager();\n            for ( Artifact artifact : artifacts )\n            {\n                if ( !artifact.isResolved() )\n                {\n                    String path = lrm.getPathForLocalArtifact( RepositoryUtils.toArtifact( artifact ) );\n                    artifact.setFile( new File( lrm.getRepository().getBasedir(), path ) );\n                }\n            }\n        }\n        project.setResolvedArtifacts( artifacts );\n        project.setArtifacts( artifacts );\n\n        return resolutionResult;\n    }\n\n    private List<String> getProfileIds( List<Profile> profiles )\n    {\n        List<String> ids = new ArrayList<String>( profiles.size() );\n\n        for ( Profile profile : profiles )\n        {\n            ids.add( profile.getId() );\n        }\n\n        return ids;\n    }\n\n    private ModelBuildingRequest getModelBuildingRequest( InternalConfig config )\n    {\n        ProjectBuildingRequest configuration = config.request;\n\n        ModelBuildingRequest request = new DefaultModelBuildingRequest();\n\n        RequestTrace trace = DefaultRequestTrace.newChild( null, configuration ).newChild( request );\n\n        ModelResolver resolver =\n            new ProjectModelResolver( config.session, trace, repoSystem, repositoryManager, config.repositories,\n                                      configuration.getRepositoryMerging(), config.modelPool );\n\n        request.setValidationLevel( configuration.getValidationLevel() );\n        request.setProcessPlugins( configuration.isProcessPlugins() );\n        request.setProfiles( configuration.getProfiles() );\n        request.setActiveProfileIds( configuration.getActiveProfileIds() );\n        request.setInactiveProfileIds( configuration.getInactiveProfileIds() );\n        request.setSystemProperties( configuration.getSystemProperties() );\n        request.setUserProperties( configuration.getUserProperties() );\n        request.setBuildStartTime( configuration.getBuildStartTime() );\n        request.setModelResolver( resolver );\n        request.setModelCache( new ReactorModelCache() );\n\n        return request;\n    }\n\n    public ProjectBuildingResult build( Artifact artifact, ProjectBuildingRequest request )\n        throws ProjectBuildingException\n    {\n        return build( artifact, false, request );\n    }\n\n    public ProjectBuildingResult build( Artifact artifact, boolean allowStubModel, ProjectBuildingRequest request )\n        throws ProjectBuildingException\n    {\n        org.sonatype.aether.artifact.Artifact pomArtifact = RepositoryUtils.toArtifact( artifact );\n        pomArtifact = ArtifactDescriptorUtils.toPomArtifact( pomArtifact );\n\n        InternalConfig config = new InternalConfig( request, null );\n\n        boolean localProject;\n\n        try\n        {\n            ArtifactRequest pomRequest = new ArtifactRequest();\n            pomRequest.setArtifact( pomArtifact );\n            pomRequest.setRepositories( config.repositories );\n            ArtifactResult pomResult = repoSystem.resolveArtifact( config.session, pomRequest );\n\n            pomArtifact = pomResult.getArtifact();\n            localProject = pomResult.getRepository() instanceof WorkspaceRepository;\n        }\n        catch ( org.sonatype.aether.resolution.ArtifactResolutionException e )\n        {\n            if ( e.getResults().get( 0 ).isMissing() && allowStubModel )\n            {\n                return build( null, createStubModelSource( artifact ), config );\n            }\n            throw new ProjectBuildingException( artifact.getId(),\n                                                \"Error resolving project artifact: \" + e.getMessage(), e );\n        }\n\n        File pomFile = pomArtifact.getFile();\n\n        if ( \"pom\".equals( artifact.getType() ) )\n        {\n            artifact.selectVersion( pomArtifact.getVersion() );\n            artifact.setFile( pomFile );\n            artifact.setResolved( true );\n        }\n\n        return build( localProject ? pomFile : null, new FileModelSource( pomFile ), config );\n    }\n\n    private ModelSource createStubModelSource( Artifact artifact )\n    {\n        StringBuilder buffer = new StringBuilder( 1024 );\n\n        buffer.append( \"<?xml version='1.0'?>\" );\n        buffer.append( \"<project>\" );\n        buffer.append( \"<modelVersion>4.0.0</modelVersion>\" );\n        buffer.append( \"<groupId>\" ).append( artifact.getGroupId() ).append( \"</groupId>\" );\n        buffer.append( \"<artifactId>\" ).append( artifact.getArtifactId() ).append( \"</artifactId>\" );\n        buffer.append( \"<version>\" ).append( artifact.getBaseVersion() ).append( \"</version>\" );\n        buffer.append( \"<packaging>\" ).append( artifact.getType() ).append( \"</packaging>\" );\n        buffer.append( \"</project>\" );\n\n        return new StringModelSource( buffer, artifact.getId() );\n    }\n\n    public List<ProjectBuildingResult> build( List<File> pomFiles, boolean recursive, ProjectBuildingRequest request )\n        throws ProjectBuildingException\n    {\n        List<ProjectBuildingResult> results = new ArrayList<ProjectBuildingResult>();\n\n        List<InterimResult> interimResults = new ArrayList<InterimResult>();\n\n        ReactorModelPool modelPool = new ReactorModelPool();\n\n        InternalConfig config = new InternalConfig( request, modelPool );\n\n        Map<String, MavenProject> projectIndex = new HashMap<String, MavenProject>( 256 );\n\n        boolean noErrors =\n            build( results, interimResults, projectIndex, pomFiles, new LinkedHashSet<File>(), true, recursive, config );\n\n        populateReactorModelPool( modelPool, interimResults );\n\n        ClassLoader oldContextClassLoader = Thread.currentThread().getContextClassLoader();\n\n        try\n        {\n            noErrors =\n                build( results, new ArrayList<MavenProject>(), projectIndex, interimResults, request,\n                       new HashMap<File, Boolean>() ) && noErrors;\n        }\n        finally\n        {\n            Thread.currentThread().setContextClassLoader( oldContextClassLoader );\n        }\n\n        if ( !noErrors )\n        {\n            throw new ProjectBuildingException( results );\n        }\n\n        return results;\n    }\n\n    private boolean build( List<ProjectBuildingResult> results, List<InterimResult> interimResults,\n                           Map<String, MavenProject> projectIndex, List<File> pomFiles, Set<File> aggregatorFiles,\n                           boolean isRoot, boolean recursive, InternalConfig config )\n    {\n        boolean noErrors = true;\n\n        for ( File pomFile : pomFiles )\n        {\n            aggregatorFiles.add( pomFile );\n\n            if ( !build( results, interimResults, projectIndex, pomFile, aggregatorFiles, isRoot, recursive, config ) )\n            {\n                noErrors = false;\n            }\n\n            aggregatorFiles.remove( pomFile );\n        }\n\n        return noErrors;\n    }\n\n    private boolean build( List<ProjectBuildingResult> results, List<InterimResult> interimResults,\n                           Map<String, MavenProject> projectIndex, File pomFile, Set<File> aggregatorFiles,\n                           boolean isRoot, boolean recursive, InternalConfig config )\n    {\n        boolean noErrors = true;\n\n        ModelBuildingRequest request = getModelBuildingRequest( config );\n\n        MavenProject project = new MavenProject( repositorySystem, this, config.request, logger );\n\n        request.setPomFile( pomFile );\n        request.setTwoPhaseBuilding( true );\n        request.setLocationTracking( true );\n\n        DefaultModelBuildingListener listener =\n            new DefaultModelBuildingListener( project, projectBuildingHelper, config.request );\n        request.setModelBuildingListener( listener );\n\n        try\n        {\n            ModelBuildingResult result = modelBuilder.build( request );\n\n            Model model = result.getEffectiveModel();\n\n            projectIndex.put( result.getModelIds().get( 0 ), project );\n\n            InterimResult interimResult = new InterimResult( pomFile, request, result, listener, isRoot );\n            interimResults.add( interimResult );\n\n            if ( recursive && !model.getModules().isEmpty() )\n            {\n                File basedir = pomFile.getParentFile();\n\n                List<File> moduleFiles = new ArrayList<File>();\n\n                for ( String module : model.getModules() )\n                {\n                    if ( StringUtils.isEmpty( module ) )\n                    {\n                        continue;\n                    }\n\n                    module = module.replace( '\\\\', File.separatorChar ).replace( '/', File.separatorChar );\n\n                    File moduleFile = new File( basedir, module );\n\n                    if ( moduleFile.isDirectory() )\n                    {\n                        moduleFile = modelProcessor.locatePom( moduleFile );\n                    }\n\n                    if ( !moduleFile.isFile() )\n                    {\n                        ModelProblem problem =\n                            new DefaultModelProblem( \"Child module \" + moduleFile + \" of \" + pomFile\n                                + \" does not exist\", ModelProblem.Severity.ERROR, ModelProblem.Version.BASE, model, -1, -1, null );\n                        result.getProblems().add( problem );\n\n                        noErrors = false;\n\n                        continue;\n                    }\n\n                    if ( Os.isFamily( Os.FAMILY_WINDOWS ) )\n                    {\n                        \n                        try\n                        {\n                            moduleFile = moduleFile.getCanonicalFile();\n                        }\n                        catch ( IOException e )\n                        {\n                            moduleFile = moduleFile.getAbsoluteFile();\n                        }\n                    }\n                    else\n                    {\n                        moduleFile = new File( moduleFile.toURI().normalize() );\n                    }\n\n                    if ( aggregatorFiles.contains( moduleFile ) )\n                    {\n                        StringBuilder buffer = new StringBuilder( 256 );\n                        for ( File aggregatorFile : aggregatorFiles )\n                        {\n                            buffer.append( aggregatorFile ).append( \" -> \" );\n                        }\n                        buffer.append( moduleFile );\n\n                        ModelProblem problem =\n                            new DefaultModelProblem( \"Child module \" + moduleFile + \" of \" + pomFile\n                                + \" forms aggregation cycle \" + buffer, ModelProblem.Severity.ERROR, ModelProblem.Version.BASE, model, -1, -1,\n                                                     null );\n                        result.getProblems().add( problem );\n\n                        noErrors = false;\n\n                        continue;\n                    }\n\n                    moduleFiles.add( moduleFile );\n                }\n\n                interimResult.modules = new ArrayList<InterimResult>();\n\n                if ( !build( results, interimResult.modules, projectIndex, moduleFiles, aggregatorFiles, false,\n                             recursive, config ) )\n                {\n                    noErrors = false;\n                }\n            }\n        }\n        catch ( ModelBuildingException e )\n        {\n            results.add( new DefaultProjectBuildingResult( e.getModelId(), pomFile, e.getProblems() ) );\n\n            noErrors = false;\n        }\n\n        return noErrors;\n    }\n\n    static class InterimResult\n    {\n\n        File pomFile;\n\n        ModelBuildingRequest request;\n\n        ModelBuildingResult result;\n\n        DefaultModelBuildingListener listener;\n\n        boolean root;\n\n        List<InterimResult> modules = Collections.emptyList();\n\n        InterimResult( File pomFile, ModelBuildingRequest request, ModelBuildingResult result,\n                       DefaultModelBuildingListener listener, boolean root )\n        {\n            this.pomFile = pomFile;\n            this.request = request;\n            this.result = result;\n            this.listener = listener;\n            this.root = root;\n        }\n\n    }\n\n    private void populateReactorModelPool( ReactorModelPool reactorModelPool, List<InterimResult> interimResults )\n    {\n        for ( InterimResult interimResult : interimResults )\n        {\n            Model model = interimResult.result.getEffectiveModel();\n            reactorModelPool.put( model.getGroupId(), model.getArtifactId(), model.getVersion(), model.getPomFile() );\n\n            populateReactorModelPool( reactorModelPool, interimResult.modules );\n        }\n    }\n\n    private boolean build( List<ProjectBuildingResult> results, List<MavenProject> projects,\n                           Map<String, MavenProject> projectIndex, List<InterimResult> interimResults,\n                           ProjectBuildingRequest request, Map<File, Boolean> profilesXmls )\n    {\n        boolean noErrors = true;\n\n        for ( InterimResult interimResult : interimResults )\n        {\n            try\n            {\n                ModelBuildingResult result = modelBuilder.build( interimResult.request, interimResult.result );\n\n                MavenProject project = interimResult.listener.getProject();\n                initProject( project, projectIndex, result, profilesXmls );\n\n                List<MavenProject> modules = new ArrayList<MavenProject>();\n                noErrors =\n                    build( results, modules, projectIndex, interimResult.modules, request, profilesXmls ) && noErrors;\n\n                projects.addAll( modules );\n                projects.add( project );\n\n                project.setExecutionRoot( interimResult.root );\n                project.setCollectedProjects( modules );\n\n                results.add( new DefaultProjectBuildingResult( project, result.getProblems(), null ) );\n            }\n            catch ( ModelBuildingException e )\n            {\n                results.add( new DefaultProjectBuildingResult( e.getModelId(), interimResult.pomFile, e.getProblems() ) );\n\n                noErrors = false;\n            }\n        }\n\n        return noErrors;\n    }\n\n    private void initProject( MavenProject project, Map<String, MavenProject> projects, ModelBuildingResult result,\n                              Map<File, Boolean> profilesXmls )\n    {\n        Model model = result.getEffectiveModel();\n\n        project.setModel( model );\n        project.setOriginalModel( result.getRawModel() );\n\n        project.setFile( model.getPomFile() );\n\n        File parentPomFile = result.getRawModel( result.getModelIds().get( 1 ) ).getPomFile();\n        project.setParentFile( parentPomFile );\n\n        project.setParent( projects.get( result.getModelIds().get( 1 ) ) );\n\n        Artifact projectArtifact =\n            repositorySystem.createArtifact( project.getGroupId(), project.getArtifactId(), project.getVersion(), null,\n                                             project.getPackaging() );\n        project.setArtifact( projectArtifact );\n\n        if ( project.getFile() != null )\n        {\n            Build build = project.getBuild();\n            project.addScriptSourceRoot( build.getScriptSourceDirectory() );\n            project.addCompileSourceRoot( build.getSourceDirectory() );\n            project.addTestCompileSourceRoot( build.getTestSourceDirectory() );\n        }\n\n        List<Profile> activeProfiles = new ArrayList<Profile>();\n        activeProfiles.addAll( result.getActivePomProfiles( result.getModelIds().get( 0 ) ) );\n        activeProfiles.addAll( result.getActiveExternalProfiles() );\n        project.setActiveProfiles( activeProfiles );\n\n        project.setInjectedProfileIds( \"external\", getProfileIds( result.getActiveExternalProfiles() ) );\n        for ( String modelId : result.getModelIds() )\n        {\n            project.setInjectedProfileIds( modelId, getProfileIds( result.getActivePomProfiles( modelId ) ) );\n        }\n\n        String modelId = findProfilesXml( result, profilesXmls );\n        if ( modelId != null )\n        {\n            ModelProblem problem =\n                new DefaultModelProblem( \"Detected profiles.xml alongside \" + modelId\n                    + \", this file is no longer supported and was ignored\" + \", please use the settings.xml instead\",\n                                         ModelProblem.Severity.WARNING, ModelProblem.Version.V30, model, -1, -1, null );\n            result.getProblems().add( problem );\n        }\n    }\n\n    private String findProfilesXml( ModelBuildingResult result, Map<File, Boolean> profilesXmls )\n    {\n        for ( String modelId : result.getModelIds() )\n        {\n            Model model = result.getRawModel( modelId );\n\n            File basedir = model.getProjectDirectory();\n            if ( basedir == null )\n            {\n                break;\n            }\n\n            Boolean profilesXml = profilesXmls.get( basedir );\n            if ( profilesXml == null )\n            {\n                profilesXml = Boolean.valueOf( new File( basedir, \"profiles.xml\" ).exists() );\n                profilesXmls.put( basedir, profilesXml );\n            }\n            if ( profilesXml.booleanValue() )\n            {\n                return modelId;\n            }\n        }\n\n        return null;\n    }\n\n    class InternalConfig\n    {\n\n        public final ProjectBuildingRequest request;\n\n        public final RepositorySystemSession session;\n\n        public final List<RemoteRepository> repositories;\n\n        public final ReactorModelPool modelPool;\n\n        InternalConfig( ProjectBuildingRequest request, ReactorModelPool modelPool )\n        {\n            this.request = request;\n            this.modelPool = modelPool;\n            session =\n                LegacyLocalRepositoryManager.overlay( request.getLocalRepository(), request.getRepositorySession(),\n                                                      repoSystem );\n            repositories = RepositoryUtils.toRepos( request.getRemoteRepositories() );\n        }\n\n    }\n\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-29T18:57:18.168017"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9742022156715393,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0014393560122698545,
+      "Adapter": 0.0008405606495216489,
+      "Builder": 0.9742022156715393,
+      "Decorator": 0.0009208913543261588,
+      "Facade": 0.0087899100035429,
+      "FactoryMethod": 0.0020046241115778685,
+      "Memento": 0.0007428682874888182,
+      "None": 0.0032646874897181988,
+      "Observer": 0.0006449238862842321,
+      "Prototype": 0.0007446557283401489,
+      "Proxy": 0.0019331835210323334,
+      "Singleton": 0.0010942129883915186,
+      "Visitor": 0.0033778303768485785
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "project",
+      "ĊĊ",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Ar",
+      "rays",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Col",
+      "lections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Link",
+      "ed",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "Rep",
+      "ository",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "art",
+      "ifact",
+      "Art",
+      "ifact",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "art",
+      "ifact",
+      "re",
+      "pos",
+      "itory",
+      "Leg",
+      "acy",
+      "Local",
+      "Rep",
+      "ository",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "Build",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "Model",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "Profile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Default",
+      "Model",
+      "Building",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Default",
+      "Model",
+      "Problem",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "File",
+      "Model",
+      "Source",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Building",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Building",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Building",
+      "Result",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Problem",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "Model",
+      "Source",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "building",
+      "String",
+      "Model",
+      "Source",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "model",
+      "resolution",
+      "Model",
+      "Res",
+      "olver",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "re",
+      "pos",
+      "itory",
+      "Rep",
+      "ository",
+      "System",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "re",
+      "pos",
+      "itory",
+      "internal",
+      "Art",
+      "ifact",
+      "Desc",
+      "ript",
+      "or",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "component",
+      "annot",
+      "ations",
+      "Component",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "component",
+      "annot",
+      "ations",
+      "Requ",
+      "irement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "log",
+      "ging",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "util",
+      "Os",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "util",
+      "String"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachemavenproject",
+        "type": "identifier",
+        "shap_value": 1.385759807320389
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.3094723890991471
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilArrays",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilLinkedHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": -0.48072954187648187
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachemavenRepositoryUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachemavenartifactArtifact",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.29421089524723065
+      },
+      {
+        "index": 27,
+        "token": "orgapachemavenartifactrepositoryLegacyLocalRepositoryManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachemavenmodelBuild",
+        "type": "identifier",
+        "shap_value": -2.382019816168012
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgapachemavenmodelModel",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapachemavenmodelProfile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachemavenmodelbuildingDefaultModelBuildingRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachemavenmodelbuildingDefaultModelProblem",
+        "type": "identifier",
+        "shap_value": 0.014334793022031668
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachemavenmodelbuildingFileModelSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachemavenmodelbuildingModelBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachemavenmodelbuildingModelBuildingException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgapachemavenmodelbuildingModelBuildingRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgapachemavenmodelbuildingModelBuildingResult",
+        "type": "identifier",
+        "shap_value": 0.3094723890991471
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgapachemavenmodelbuildingModelProblem",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgapachemavenmodelbuildingModelProcessor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -1.7427453455609492
+      },
+      {
+        "index": 53,
+        "token": "orgapachemavenmodelbuildingModelSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgapachemavenmodelbuildingStringModelSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgapachemavenmodelresolutionModelResolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgapachemavenrepositoryRepositorySystem",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgapachemavenrepositoryinternalArtifactDescriptorUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgcodehausplexuscomponentannotationsComponent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgcodehausplexuscomponentannotationsRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgcodehausplexusloggingLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgcodehausplexusutilOs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "orgcodehausplexusutilString",
+        "type": "identifier",
+        "shap_value": -0.17125715277733622
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenproject",
+        "identifier",
+        1.385759807320389
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.3094723890991471
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrays",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilLinkedHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        -0.48072954187648187
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenRepositoryUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenartifactArtifact",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.29421089524723065
+      ],
+      [
+        "orgapachemavenartifactrepositoryLegacyLocalRepositoryManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelBuild",
+        "identifier",
+        -2.382019816168012
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelModel",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelProfile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingDefaultModelBuildingRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingDefaultModelProblem",
+        "identifier",
+        0.014334793022031668
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingFileModelSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingModelBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingModelBuildingException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingModelBuildingRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingModelBuildingResult",
+        "identifier",
+        0.3094723890991471
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingModelProblem",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingModelProcessor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -1.7427453455609492
+      ],
+      [
+        "orgapachemavenmodelbuildingModelSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelbuildingStringModelSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenmodelresolutionModelResolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenrepositoryRepositorySystem",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenrepositoryinternalArtifactDescriptorUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsComponent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusloggingLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusutilOs",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusutilString",
+        "identifier",
+        -0.17125715277733622
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.8437099795037805,
+    "syntax_shap_sum": -1.6197916030910533,
+    "identifier_count": 26,
+    "syntax_count": 46,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9742022156715393
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

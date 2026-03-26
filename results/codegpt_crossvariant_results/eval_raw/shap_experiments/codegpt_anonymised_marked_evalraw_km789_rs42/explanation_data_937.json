@@ -1,0 +1,1556 @@
+{
+  "sample_index": 937,
+  "sample_metadata": {
+    "original_text": "/*******************************************************************************\n *  Copyright (c) 2005, 2011 IBM Corporation and others.\n *  All rights reserved. This program and the accompanying materials\n *  are made available under the terms of the Eclipse Public License v1.0\n *  which accompanies this distribution, and is available at\n *  http://www.eclipse.org/legal/epl-v10.html\n * \n *  Contributors:\n *     IBM Corporation - initial API and implementation\n *     Wind River Systems - adapted to use with DSF\n *     Dobrin Alexiev (Texas Instruments) - user groups support  (bug 240208)   \n *******************************************************************************/\npackage org.eclipse.cdt.dsf.ui.viewmodel;\n\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\n\nimport org.eclipse.cdt.dsf.concurrent.ConfinedToDsfExecutor;\nimport org.eclipse.cdt.dsf.concurrent.CountingRequestMonitor;\nimport org.eclipse.cdt.dsf.concurrent.DataRequestMonitor;\nimport org.eclipse.cdt.dsf.concurrent.DsfRunnable;\nimport org.eclipse.cdt.dsf.concurrent.IDsfStatusConstants;\nimport org.eclipse.cdt.dsf.concurrent.RequestMonitor;\nimport org.eclipse.cdt.dsf.ui.viewmodel.datamodel.IDMVMContext;\nimport org.eclipse.core.runtime.ISafeRunnable;\nimport org.eclipse.core.runtime.ListenerList;\nimport org.eclipse.core.runtime.SafeRunner;\nimport org.eclipse.debug.internal.ui.DebugUIPlugin;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.IModelChangedListener;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.IModelDelta;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.IModelDeltaVisitor;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.IModelProxy;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.IPresentationContext;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.ModelDelta;\nimport org.eclipse.jface.viewers.DoubleClickEvent;\nimport org.eclipse.jface.viewers.IDoubleClickListener;\nimport org.eclipse.jface.viewers.ISelection;\nimport org.eclipse.jface.viewers.ITreeSelection;\nimport org.eclipse.jface.viewers.StructuredViewer;\nimport org.eclipse.jface.viewers.TreePath;\nimport org.eclipse.jface.viewers.Viewer;\n\n\n/**\n * This is the default implementation of {@link IModelProxy} interface for \n * use by a view model provider.  It implements an algorithm to walk the\n * tree hierarchy of nodes configured with a provider in order to compose\n * an {@link IModelDelta} for a given data model event.\n * <p/>\n * This class is closely linked with a view model provider which is required\n * for the constructor.  The view model provider is used to access the correct\n * executor and the node hierarchy. \n * \n * @since 1.0\n */\n@ConfinedToDsfExecutor(\"#getProvider()#getExecutor()\")\n@SuppressWarnings(\"restriction\")\npublic class DefaultVMModelProxyStrategy implements IVMModelProxy {\n\n    private final AbstractVMProvider fProvider;\n    private final Object fRootElement;\n    private IPresentationContext fContext;\n    private Viewer fViewer;\n    private boolean fDisposed = false;\n    private ListenerList fListeners = new ListenerList();\n\tprivate IDoubleClickListener fDoubleClickListener;\n\tprivate boolean fAllowRecursiveVMNodes = false;\n    \n    /**\n     * Creates this model proxy strategy for the given provider. \n     */\n    public DefaultVMModelProxyStrategy(AbstractVMProvider provider, Object rootElement) {\n        fProvider = provider;\n        fRootElement = rootElement;\n    }\n    \n    @Override\n    public boolean isDeltaEvent(Object event) {\n        return getEventDeltaFlags(event) != IModelDelta.NO_CHANGE; \n    }\n\n    @Override\n    public int getEventDeltaFlags(Object event) {\n        IRootVMNode rootNode = getVMProvider().getRootVMNode();\n        if (rootNode != null && \n            rootNode.isDeltaEvent(getRootElement(), event)) \n        {\n            return getDeltaFlags(rootNode, null, event);\n        }\n        return IModelDelta.NO_CHANGE; \n    }\n\n    \n    /**\n     * Returns the view model provider that this strategy is configured for.\n     * @return\n     */\n    protected AbstractVMProvider getVMProvider() {\n        return fProvider;\n    }\n    \n    \n    private Object[] getListeners() {\n        return fListeners.getListeners();\n    }\n\n    @Override\n    public void addModelChangedListener(IModelChangedListener listener) {\n        fListeners.add(listener);\n    }\n\n    @Override\n    public void removeModelChangedListener(IModelChangedListener listener) {\n        fListeners.remove(listener);\n    }\n\n    @Override\n    public Object getRootElement() {\n        return fRootElement;\n    }\n    \n    /** @since 1.1 */\n    @Override\n    public Object getViewerInput() {\n        return fRootElement;\n    }\n    \n    /** @since 1.1 */\n    @Override\n    public TreePath getRootPath() {\n        return TreePath.EMPTY;\n    }\n    \n    /**\n     * Notifies registered listeners of the given delta.\n     * \n     * @param delta model delta to broadcast\n     */\n    @Override\n    public void fireModelChanged(IModelDelta delta) {\n        final IModelDelta root = getRootDelta(delta);\n        Object[] listeners = getListeners();\n        for (int i = 0; i < listeners.length; i++) {\n            final IModelChangedListener listener = (IModelChangedListener) listeners[i];\n            ISafeRunnable safeRunnable = new ISafeRunnable() {\n                @Override\n                public void handleException(Throwable exception) {\n                    DebugUIPlugin.log(exception);\n                }\n\n                @Override\n                public void run() throws Exception {\n                    listener.modelChanged(root, DefaultVMModelProxyStrategy.this);\n                }\n\n            };\n            SafeRunner.run(safeRunnable);\n        }\n    }\n    \n    /**\n     * Convenience method that returns the root node of the given delta.\n     * \n     * @param delta delta node\n     * @return returns the root of the given delta\n     */\n    protected IModelDelta getRootDelta(IModelDelta delta) {\n        IModelDelta parent = delta.getParentDelta();\n        while (parent != null) {\n            delta = parent;\n            parent = delta.getParentDelta();\n        }\n        return delta;\n    }\n\n    /* (non-Javadoc)\n     * @see org.eclipse.debug.internal.ui.viewers.IModelProxy#dispose()\n     */\n    @Override\n    public void dispose() {\n        fDisposed = true;\n        if (fViewer instanceof StructuredViewer && fDoubleClickListener != null) {\n        \t((StructuredViewer) fViewer).removeDoubleClickListener(fDoubleClickListener);\n        \tfDoubleClickListener= null;\n        }\n    }\n\n    /* (non-Javadoc)\n     * @see org.eclipse.debug.internal.ui.viewers.IModelProxy#init(org.eclipse.debug.internal.ui.viewers.IPresentationContext)\n     */\n    @Override\n    public void init(IPresentationContext context) {\n        fDisposed = false;\n        fContext = context;\n    }\n    \n    /**\n     * Returns the context this model proxy is installed in.\n     * \n     * @return presentation context, or <code>null</code> if this\n     *  model proxy has been disposed\n     */\n    public IPresentationContext getPresentationContext() {\n        return fContext;\n    }\n\n    /* (non-Javadoc)\n     * \n     * Subclasses should override as required.\n     * \n     * @see org.eclipse.debug.internal.ui.viewers.provisional.IModelProxy#installed(org.eclipse.jface.viewers.Viewer)\n     */\n    @Override\n    public void installed(final Viewer viewer) {  \n        fViewer = viewer;\n        getVMProvider().getExecutor().execute( new DsfRunnable() {\n            @Override\n            public void run() {\n                fProvider.handleEvent(new ModelProxyInstalledEvent(DefaultVMModelProxyStrategy.this, viewer, fRootElement));\n            }\n        });\n        if (fViewer instanceof StructuredViewer && fDoubleClickListener == null) {\n        \t((StructuredViewer) fViewer).addDoubleClickListener(fDoubleClickListener= new IDoubleClickListener() {\n        \t    @Override\n        \t\tpublic void doubleClick(DoubleClickEvent e) {\n        \t\t\thandleDoubleClick(e);\n        \t\t}\n        \t});\n        }\n    }\n    \n    /**\n     * Handle viewer double click.\n     * \n\t * @param e  the event\n\t * \n\t * @since 1.1\n\t */\n\tprotected void handleDoubleClick(final DoubleClickEvent e) {\n\t\tfinal AbstractVMProvider vmProvider= getVMProvider();\n\t\tif (!vmProvider.isDisposed()) {\n\t        ISelection selection = e.getSelection();\n\t\t\tif (!selection.isEmpty() && selection instanceof ITreeSelection) {\n\t            final TreePath path = ((ITreeSelection)selection).getPaths()[0];\n\t    \t    final Object input = e.getViewer().getInput();\n\t    \t    \n\t            vmProvider.getExecutor().execute( new DsfRunnable() {\n\t                @Override\n\t                public void run() {\n\t                    Object rootElement = getRootElement();\n\t                    boolean eventContainsRootElement = rootElement.equals(input);\n\t                    for (int i = 0; !eventContainsRootElement && i < path.getSegmentCount(); i++) {\n\t                        eventContainsRootElement = rootElement.equals(path.getSegment(i));\n\t                    }\n\n\t                    if (eventContainsRootElement) {\n\t                        vmProvider.handleEvent(e);\n\t                    }\n\t                }\n\t            });\n\t        }\n\t\t}\n\t}\n\n\t/**\n     * Returns the viewer this proxy is installed in.\n     * \n     * @return viewer or <code>null</code> if not installed\n     * \n     * @since 1.1\n     */\n    @Override\n    public Viewer getViewer() {\n        return fViewer;\n    }\n    \n    /* (non-Javadoc)\n     * @see org.eclipse.debug.internal.ui.viewers.model.provisional.IModelProxy#isDisposed()\n     */\n    @Override\n    public boolean isDisposed() {\n        return fDisposed;\n    }\n\n\t/**\n\t * Recursively calls the VM nodes in the hierarchy of the given node to\n\t * determine how elements of those types may be (or are) affected by\n\t * [event], the answer being a collection of IModelDelta flags.\n\t * \n\t * A response of IModeDelta.CONTENT has a special meaning. If we return that\n\t * flag for an IVMNode, it means the <i>collection</i> of elements of that\n\t * type are affected. It is not a statement on the elements themselves.\n\t * \n\t * Optimization 1: If the first-level child node does not have\n\t * <code>IModelDelta.CONTENT</code> but one of its descendants does, then\n\t * for optimization reasons we return <code>IModelDelta.STATE</code>\n\t * instead. See {@link DefaultVMModelProxyStrategy#buildChildDeltasForAllContexts(IVMNode, Object, VMDelta, int, RequestMonitor)}\n\t * \n\t * Optimization 2: If the parent delta contains\n\t * <code>IModelDelta.CONTENT</code>, we do not need to specify it for its\n\t * children. This can shorten delta processing considerably.\n\t * \n\t * @param node\n\t *            the IVMNode whose delta flags (and those of its descendants)\n\t *            are being queried\n\t * @param parentDelta\n\t *            the base portion of the delta the caller is trying to\n\t *            construct; this delta node is specifically the deepest node in\n\t *            that chain (i.e., has no children, but may have ancestors)\n\t * @param event\n\t *            the event the caller is trying to produce a delta for\n\t * @return the collective set of IModelDelta flags that reflect how [node]\n\t *         and its descendants may be (or are) affected by [event]\n\t */\n    protected int getDeltaFlags(IVMNode node, ModelDelta parentDelta, Object event) {\n        int flags = node.getDeltaFlags(event);\n        for (IVMNode childNode : getVMProvider().getChildVMNodes(node)) {\n            if (!childNode.equals(node)) {\n                int childNodeDeltaFlags = getDeltaFlags(childNode, parentDelta, event);\n                \n                // optimization 1; see above\n                if ((childNodeDeltaFlags & IModelDelta.CONTENT) != 0) {\n                    childNodeDeltaFlags &= ~IModelDelta.CONTENT;\n                    childNodeDeltaFlags |= IModelDelta.STATE;\n                }\n                \n                flags |= childNodeDeltaFlags;\n            }\n        }\n        \n        // optimization 2; see above\n        while (parentDelta != null) {\n            if ( (parentDelta.getFlags() & IModelDelta.CONTENT) != 0 ) {\n                flags = flags & ~IModelDelta.CONTENT & ~IModelDelta.STATE;\n                break;\n            }\n            parentDelta = (ModelDelta)parentDelta.getParentDelta();\n        }\n        return flags;\n    }\n    \n    /**\n     * Default implementation creates a delta assuming that the root node\n     * is the input object into the view.  \n     */\n    @Override\n    public void createDelta(final Object event, final DataRequestMonitor<IModelDelta> rm) {\n        final IRootVMNode rootNode = getVMProvider().getRootVMNode(); \n        \n        // Always create the rootDelta, no matter what delta flags the child nodes have.\n        rootNode.createRootDelta(\n            getRootElement(), event, \n            new DataRequestMonitor<VMDelta>(getVMProvider().getExecutor(), rm) {\n                @Override\n                protected void handleSuccess() {\n\t\t\t\t\t// The resulting delta will have parents if our\n\t\t\t\t\t// VMProvider is registered to populate only a sub-tree\n\t\t\t\t\t// of the viewer. Get the root node of the chain--i.e.,\n\t\t\t\t\t// the delta for the root element of the entire viewer.\n                    final IModelDelta viewRootDelta = getRootDelta(getData());\n                    \n                    // Find the child nodes that (may) have deltas for the given event. \n                    final Map<IVMNode,Integer> childNodesWithDeltaFlags = getChildNodesWithDeltaFlags(rootNode, getData(), event);\n\n                    // If no child nodes have deltas we can stop here. \n                    if (childNodesWithDeltaFlags.size() == 0) {\n                        rm.setData(viewRootDelta);\n                        rm.done();\n                        return;\n                    }            \n                    \n                    callChildNodesToBuildDelta(\n                        rootNode, \n                        childNodesWithDeltaFlags, getData(), event, \n                        new RequestMonitor(getVMProvider().getExecutor(), rm) {\n                            @Override\n                            protected void handleSuccess() {\n                                // Get rid of redundant CONTENT and STATE flags in delta and prune \n                                // nodes without flags\n                                rm.setData(pruneDelta((VMDelta)viewRootDelta));\n                                rm.done();\n                            }\n                        });\n                }\n            });\n    }\n\n    protected VMDelta pruneDelta(VMDelta delta) {\n        delta.accept(new IModelDeltaVisitor() {\n            @Override\n            public boolean visit(IModelDelta deltaNode, int depth) {\n                if ((deltaNode.getFlags() & (IModelDelta.CONTENT | IModelDelta.STATE)) != 0) {\n                    VMDelta parent = (VMDelta)deltaNode.getParentDelta();\n                    while (parent != null) {\n                        if ((parent.getFlags() & IModelDelta.CONTENT) != 0) {\n                            ((VMDelta)deltaNode).setFlags(deltaNode.getFlags() & ~(IModelDelta.CONTENT | IModelDelta.STATE));\n                            break;\n                        }\n                        parent = parent.getParentDelta();\n                    }\n                }\n                return true;\n            }\n        });\n        return delta;\n    }\n    \n    /** \n     * Base implementation that handles calling child nodes to build \n     * the model delta.  This method delegates to two other methods:\n     * {@link #buildChildDeltasForEventContext(IVMContext[], IVMNode, Object, VMDelta, int, RequestMonitor)} \n     * and {@link #buildChildDeltasForAllContexts(IVMNode, Object, VMDelta, int, RequestMonitor)}, \n     * depending on the result of calling{@link IVMNode#getContextsForEvent(VMDelta, Object, DataRequestMonitor)}.\n     * @see IVMNode#buildDelta(Object, ModelDelta, int, RequestMonitor)\n     */\n    protected void buildChildDeltas(final IVMNode node, final Object event, final VMDelta parentDelta, \n        final int nodeOffset, final RequestMonitor rm) \n    {\n        node.getContextsForEvent(\n            parentDelta,\n            event, \n            new DataRequestMonitor<IVMContext[]>(getVMProvider().getExecutor(), rm) {\n                @Override\n                protected void handleCompleted() {\n                    if (isSuccess()) {\n                    \tassert getData() != null;\n                    \tbuildChildDeltasForEventContext(getData(), node, event, parentDelta, nodeOffset, rm);\n                    } \n                    else if (getStatus().getCode() == IDsfStatusConstants.NOT_SUPPORTED) {\n                    \t// The DMC for this node was not found in the event.  Call the \n                    \t// super-class to resort to the default behavior which will add a \n                    \t// delta for every element in this node.\n                    \tbuildChildDeltasForAllContexts(node, event, parentDelta, nodeOffset, rm);\n                    } \n                    else {\n                        super.handleCompleted();\n                    }\n                }\n            });\n    }\n    \n    /** \n     * Base implementation that handles calling child nodes to build \n     * the model delta.  This method is called with the context obtained  \n     * by calling{@link IVMNode#getContextsForEvent(VMDelta, Object, DataRequestMonitor)}.\n     * @see IVMNode#buildDelta(Object, ModelDelta, int, RequestMonitor)\n     */\n    protected void buildChildDeltasForEventContext(final IVMContext[] vmcs, final IVMNode node, final Object event, \n        final VMDelta parentDelta, final int nodeOffset, final RequestMonitor rm) \n    {\n        final Map<IVMNode,Integer> childNodesWithDeltaFlags = getChildNodesWithDeltaFlags(node, parentDelta, event);\n        if (childNodesWithDeltaFlags.size() == 0) {\n            // There are no child nodes with deltas, just return to parent.\n            rm.done();\n            return;\n        }            \n        \n        // Check if any of the child nodes are will generate IModelDelta.SELECT  or \n        // IModelDelta.EXPAND flags.  If so, we must calculate the index for this \n        // VMC.\n        boolean calculateIndex = false;\n        if (nodeOffset >= 0) {\n            for (int childDelta : childNodesWithDeltaFlags.values()) {\n                if ( (childDelta & (IModelDelta.SELECT | IModelDelta.EXPAND)) != 0 ) {\n                    calculateIndex = true;\n                    break;\n                }\n            }\n        }\n        \n        if (calculateIndex) {\n            // Calculate the index of this node by retrieving all the \n            // elements and then finding the DMC that the event is for.  \n            getVMProvider().updateNode(\n                node, \n                new VMChildrenUpdate(\n                    parentDelta, getVMProvider().getPresentationContext(), -1, -1,\n                    new DataRequestMonitor<List<Object>>(getVMProvider().getExecutor(), rm) {\n                        @Override\n                        protected void handleSuccess() {\n                            // Check for an empty list of elements.  If it's empty then we \n                            // don't have to call the children nodes, so return here.\n                            // No need to propagate error, there's no means or need to display it.\n                            if (getData().isEmpty()) {\n                                rm.done();\n                                return;\n                            }\n\n                            CountingRequestMonitor countingRm = \n                                new CountingRequestMonitor(getVMProvider().getExecutor(), rm);\n                            \n                            int count = 0;\n                            for (IVMContext vmc : vmcs) {\n                                // Find the index of the vmc in the full list of elements.\n                                int i;\n                                for (i = 0; i < getData().size(); i++) {\n                                    if (vmc.equals(getData().get(i))) break;\n                                }                            \n                                if (i == getData().size()) {\n                                    // Element not found, no need to generate the delta.\n                                    continue;\n                                }\n                                \n                                // Optimization: Try to find a delta with a matching element, if found use it.  \n                                // Otherwise create a new delta for the event element.\n                                int elementIndex = nodeOffset + i;\n                                VMDelta delta = parentDelta.getChildDelta(vmc);\n                                if (delta == null || delta.getIndex() != elementIndex) {\n                                    delta = parentDelta.addNode(vmc, elementIndex, IModelDelta.NO_CHANGE);\n                                }\n                                \n                                callChildNodesToBuildDelta(\n                                    node, childNodesWithDeltaFlags, delta, event, countingRm);\n                                count++;\n                            }\n                            countingRm.setDoneCount(count);\n                        }\n                    }));\n        } else {\n            CountingRequestMonitor countingRm = \n                new CountingRequestMonitor(getVMProvider().getExecutor(), rm);\n            int count = 0;\n            for (IVMContext vmc : vmcs) {\n                // Optimization: Try to find a delta with a matching element, if found use it.  \n                // Otherwise create a new delta for the event element.    \n                VMDelta delta = parentDelta.getChildDelta(vmc);\n                if (delta == null) {\n                    delta = parentDelta.addNode(vmc, IModelDelta.NO_CHANGE);\n                }\n                callChildNodesToBuildDelta(node, childNodesWithDeltaFlags, delta, event, rm);\n                count++;\n            }\n            countingRm.setDoneCount(count);\n        }            \n    }\n\n    /** \n     * Base implementation that handles calling child nodes to build \n     * the model delta.  The child nodes are called with all the elements \n     * in this node, which could be very inefficient.  This method is only \n     * called if {@link IVMNode#getContextsForEvent(VMDelta, Object, DataRequestMonitor)}\n     * is not supported by the node for the given element.\n     * @see IVMNode#buildDelta(Object, ModelDelta, int, RequestMonitor)\n     */\n    protected void buildChildDeltasForAllContexts(final IVMNode node, final Object event, final VMDelta parentDelta,\n        final int nodeOffset, final RequestMonitor rm) \n    {\n        final Map<IVMNode,Integer> childNodesWithDeltaFlags = getChildNodesWithDeltaFlags(node, parentDelta, event);\n        if (childNodesWithDeltaFlags.size() == 0) {\n            // There are no child nodes with deltas, just return to parent.\n            rm.done();\n            return;\n        }            \n\n\t\t// Check if the child delta only has an IModelDelta.STATE flag. If\n\t\t// that's the case, we can skip creating a delta for this node, because\n\t\t// the Debug Platform's handling of that flag does not require ancestor\n\t\t// deltas (doesn't need to know the path to the element)\n        //\n\t\t// We can skip the delta for this node even if a deeper IVMNode child\n\t\t// calls for an IModelDelta.CONTENT flag, since what we do in that case\n\t\t// is have the CONTENT flag applied to the first ancestor delta that has\n\t\t// something other than IModelDelta.STATE.\n        //\n        // The main benefit of this optimization is that the viewer is left \n        // to retrieve the elements that need to be refreshed, rather \n        // than having this proxy do it.  Since the viewer is lazy loading\n        // it may not need to retrieve as many elements in the hierarchy.\n        //\n        // For example: suppose the model looks like:\n        // A-\n        // |-1\n        //   |-I\n        //   | |-a\n        //   | |-b\n        //   |-II\n        //   | |-c\n        //   |-III\n        //     |-d\n        //\n\t\t// And if VM Node responsible for element a, b, c, d needs a CONTENT\n\t\t// update, then the delta may look like this:\n        //\n        // Element: A\n        //        Flags: CONTENT\n        //        Index: 0 Child Count:-1\n        //\n        // Instead of:\n        //\n        //    Element: A\n        //        Flags: NO_CHANGE\n        //        Index: 0 Child Count: 1\n        //        Element: 1\n        //            Flags: NO_CHANGE\n        //            Index: 0 Child Count: 3\n        //            Element: I\n        //                Flags: CONTENT\n        //                Index: 0 Child Count: 2\n        //            Element: II\n        //                Flags: CONTENT\n        //                Index: 1 Child Count: 1\n        //            Element: III\n        //                Flags: CONTENT\n        //                Index: 2 Child Count: 1\n        boolean mustGetElements = false;\n        boolean _updateFlagsOnly = true;\n        for (int childDelta : childNodesWithDeltaFlags.values()) {\n            if ((childDelta & ~IModelDelta.STATE) != 0) {\n                mustGetElements = true;\n            }\n            if ((childDelta & ~(IModelDelta.STATE | IModelDelta.CONTENT)) != 0) {\n                _updateFlagsOnly = false;\n            }\n        }\n        final boolean updateFlagsOnly = _updateFlagsOnly; \n\n        if (!mustGetElements) {\n            callChildNodesToBuildDelta(\n                node, childNodesWithDeltaFlags, parentDelta, event, \n                new RequestMonitor(getVMProvider().getExecutor(), rm) {\n                    @Override\n                    protected void handleError() {\n                        super.handleError();\n                    }\n                });\n        } else {\n            // The given child nodes have deltas potentially for all elements\n            // from this node.  Retrieve all elements and call the child nodes with\n            // each element as the parent of their delta.\n            getVMProvider().updateNode(\n                node, \n                new VMChildrenUpdate(\n                    parentDelta, getVMProvider().getPresentationContext(), -1, -1,\n                    new DataRequestMonitor<List<Object>>(getVMProvider().getExecutor(), rm) {\n                        @Override\n                        protected void handleCompleted() {\n                            if (fDisposed) return;\n                            \n                            final List<Object> childElements = getData();\n                            \n                            // Check for an empty list of elements.  If the list of elements is empty\n                            // still call the child nodes using the parent delta only.  Do this only if\n                            // an optimization was used to build the delta, so that the child node can  \n                            // adds the optimized delta flags without the full delta (bug 280770).\n                            if (childElements == null || childElements.size() == 0) {\n                                if (updateFlagsOnly) {\n                                    callChildNodesToBuildDelta(\n                                        node, childNodesWithDeltaFlags, parentDelta, event, rm);\n                                } else {\n                                    rm.done();\n                                    return;\n                                }\n                            } else {\n                                final CountingRequestMonitor countingRM = new CountingRequestMonitor(getVMProvider().getExecutor(), rm);\n                                int rmCount = 0;\n        \n                                // For each element from this node, create a new delta, \n                                // and then call all the child nodes to build their delta. \n                                for (int i = 0; i < childElements.size(); i++) {\n                                    int elementIndex = nodeOffset >= 0 ? nodeOffset + i : -1;\n                                    VMDelta delta= parentDelta.getChildDelta(childElements.get(i));\n                                    if (delta == null) {\n                                        delta= parentDelta.addNode(childElements.get(i), elementIndex, IModelDelta.NO_CHANGE);\n                                    }\n                                    callChildNodesToBuildDelta(node, childNodesWithDeltaFlags, delta, event, countingRM);\n                                    rmCount++;\n                                }\n                                countingRM.setDoneCount(rmCount);\n                            }\n                        }\n                    })\n                );\n        }\n    }\n\n\t/**\n\t * Calls the specified child nodes (of [node]) to build the delta for the\n\t * given event.\n\t * \n\t * @param childNodes\n\t *            Map of nodes to be invoked, and the corresponding delta flags\n\t *            that they may (or will) generate. This map is generated with a\n\t *            call to {@link #getChildNodesWithDeltaFlags(Object)}.\n\t * @param delta\n\t *            The delta object to build on. This delta should have been\n\t *            generated by this node, unless the full delta path is not\n\t *            being calculated due to an optimization.\n\t * @param event\n\t *            The event object that the delta is being built for.\n\t * @param rm\n\t *            The result monitor to invoke when the delta is completed.\n\t */\n    protected void callChildNodesToBuildDelta(final IVMNode node, final Map<IVMNode,Integer> childNodes, final VMDelta delta, \n        final Object event, final RequestMonitor rm) \n    {\n        assert childNodes.size() != 0;\n\n\t\t// Check if any of the child nodes might generate a delta that requires\n\t\t// us to calculate the index for this VMC.\n        boolean calculateOffsets = false;\n        for (int childDelta : childNodes.values()) {\n            if ( (childDelta & (IModelDelta.SELECT | IModelDelta.EXPAND | IModelDelta.INSERTED | IModelDelta.REMOVED)) != 0 ) {\n                calculateOffsets = true;\n                break;\n            }\n        }\n\n        getChildNodesElementOffsets(\n            node, delta, calculateOffsets, \n            new DataRequestMonitor<Map<IVMNode, Integer>>(getVMProvider().getExecutor(), rm) {\n                @Override\n                protected void handleSuccess() {\n                    final CountingRequestMonitor multiRm = new CountingRequestMonitor(getVMProvider().getExecutor(), rm);\n                    int multiRmCount = 0;\n                    \n                    // Set the total count of number of children in the parent delta.\n                    delta.setChildCount(getData().get(null));\n                    \n                    for (final IVMNode childNode : childNodes.keySet()) {\n\n                    \tif (node.equals(childNode)) {\n                    \t\t\n                        \t// Avoid descending into recursive node hierarchy's when calculating the delta.\n                        \t// if recursive nodes are not allowed. \n                    \t\tif( !allowRecursiveVMNodes())\n                    \t\t\tcontinue;\n\n                    \t\t// get into recursion to build the delta only if the recursive context is added.\n                    \t\t// \n                    \t\t// We user current assumption that recursive container can be added as first children \n                    \t\t// if the list of VMNodes. If we decide to make the patch more generic ( allow recursive \n                    \t\t// node to be at different index) we need to remove this simplification.\n                    \t\t//\n                    \t\tif( isDeltaElementOfType(delta, childNode)) {\n                    \t\t\tchildNode.buildDelta(\n                \t\t\t\t\tevent, delta, 0,   \n                \t\t\t\t\tnew RequestMonitor(getVMProvider().getExecutor(), multiRm) {\n                \t\t\t\t\t\t@Override\n                \t\t\t\t\t\tprotected void handleSuccess() {\n                \t\t\t\t\t\t\tbuildChildDeltas( \n                \t\t\t\t\t\t\t\tchildNode, event, delta, 0,  \n                \t\t\t\t\t\t\t\tnew RequestMonitor(getVMProvider().getExecutor(), multiRm) );\n                \t\t\t\t\t\t}\n                        \t\t});\n                        \t\tmultiRmCount++;\n                    \t\t}\n                    \t\t\n                    \t\tcontinue;\n                    \t}\n                        \n                        final int nodeOffset = getData().get(childNode);\n                        childNode.buildDelta(\n                            event, delta, nodeOffset, \n                            new RequestMonitor(getVMProvider().getExecutor(), multiRm) {\n                                @Override\n                                protected void handleSuccess() {\n                                    buildChildDeltas( \n                                        childNode, event, delta, nodeOffset, \n                                        new RequestMonitor(getVMProvider().getExecutor(), multiRm) );\n                                }\n                            });\n                        multiRmCount++;\n                    }\n                    multiRm.setDoneCount(multiRmCount);\n                }\n            });\n    }\n\n    /**\n     * Calculates the indexes at which the elements of each of the child \n     * nodes begin.  These indexes are necessary to correctly \n     * calculate the deltas for elements in the child nodes.\n     * @param delta The delta object to build on.  This delta should have been \n     * generated by this node, unless the full delta path is not being calculated\n     * due to an optimization.\n     * @param doCalculdateOffsets If true, the method calls each node to get its\n     * element count. If false, it causes this method to fill the return data\n     * structure with dummy values.  The dummy values indicate that the indexes\n     * are not known and are acceptable in the delta if the delta flags being \n     * generated do not require full index information. \n     * @param rm Return token containing the results.  The result data is a \n     * mapping between the child nodes and the indexes at which the child nodes' \n     * elements begin.  There is a special value in the map with a <code>null</code>\n     * key, which contains the full element count for all the nodes. \n     */\n    private void getChildNodesElementOffsets(IVMNode node, IModelDelta delta, boolean calculdateOffsets, final DataRequestMonitor<Map<IVMNode, Integer>> rm) {\n        final IVMNode[] childNodes = getVMProvider().getChildVMNodes(node); \n        assert childNodes.length != 0;\n        \n        if (calculdateOffsets) {\n            final Integer[] counts = new Integer[childNodes.length]; \n            final CountingRequestMonitor crm = new CountingRequestMonitor(getVMProvider().getExecutor(), rm) { \n                    @Override\n                    protected void handleSuccess() {\n                        Map<IVMNode, Integer> data = new HashMap<IVMNode, Integer>();\n                        int offset = 0;\n                        for (int i = 0; i < childNodes.length; i++) {\n                            data.put(childNodes[i], offset);\n                            offset += counts[i];\n                        }\n                        // As the final value, put the total count in the return map, with null key.\n                        data.put(null, offset);\n                        rm.setData(data);\n                        rm.done();\n                    }\n            };\n            int countRM = 0;\n            \n            for (int i = 0; i < childNodes.length; i++) {\n                final int nodeIndex = i;\n                getVMProvider().updateNode(\n                    childNodes[i], \n                    new VMChildrenCountUpdate(\n                        delta, getVMProvider().getPresentationContext(),\n                            new DataRequestMonitor<Integer>(getVMProvider().getExecutor(), crm) {\n                                @Override\n                                protected void handleCompleted() {\n                                    counts[nodeIndex] = getData();\n                                    crm.done();\n                                }\n                            } \n                        )\n                    );\n                countRM++;\n            }\n            crm.setDoneCount(countRM);\n        } else {\n            Map<IVMNode, Integer> data = new HashMap<IVMNode, Integer>();\n            for (int i = 0; i < childNodes.length; i++) {\n                data.put(childNodes[i], -1);\n            }\n            data.put(null, -1);\n            rm.setData(data);\n            rm.done();\n        }            \n    }\n\n\t/**\n\t * Convenience method that returns what each of the child nodes returns from\n\t * {@link #getDeltaFlags(IVMNode, ModelDelta, Object)}. Children that return\n\t * IModelDelta.NO_CHANGE are omitted.\n\t */\n    protected Map<IVMNode, Integer> getChildNodesWithDeltaFlags(IVMNode node, ModelDelta parentDelta, Object e) {\n        Map<IVMNode, Integer> nodes = new HashMap<IVMNode, Integer>(); \n        for (final IVMNode childNode : getVMProvider().getChildVMNodes(node)) {\n            if (!childNode.equals(node) || allowRecursiveVMNodes()) {\n                int delta = getDeltaFlags(childNode, parentDelta, e);\n                if (delta != IModelDelta.NO_CHANGE) {\n                    nodes.put(childNode, delta);\n                }\n            }\n        }\n        return nodes;\n    }\n\n    /**\n     * Returns whether DefaultVMModelProxyStrategy allows to handles recursive VMNdoes hierarchy.\n     *  \n     * @see setAllowRecursiveVMNodes()\n     * @return true if this DefaultVMModelProxyStrategy allows recursive containers.  \n     */\n    public boolean allowRecursiveVMNodes() { \n    \treturn fAllowRecursiveVMNodes;\n    }\n    \n    /**\n     * Allow DefaultVMModelProxyStrategy to handles recursive VMNdoes hierarchy.\n     * \t\n     * For example if the client wants the debug view to display container nodes that  \n     * have containers this flag has to be set.  \n     * \n     * \tLaunch1 \n     * \t\tContainer-1\n     *\t\t\tContainer-1.1\n     *\t\t\tThread-1\t\n     *\t\t\t\tContainer-1.1.1\n     *\t\t\t\tThread-2\n     *\t\t\t\tThread-2\n     * \n     * This will allow the client to setup a VMNode to be in the list of its children. \n     * \t\taddChildNodes(containerNode, new IVMNode[] { containerNode, threadsNode });\n     * \n     * The client also need to make sure the recursive VMNodes and their immediate children: \n     * 1. Handles buildDelta() by building one level at a time by examining the delta passed as parameter.   \n     * 2. Returns the correct level container inside getContextsForEvent() based on the delta passed. \n     * \n     * See org.eclipse.cdt.dsf.gdb.internal.ui.viewmodel.launch.ContainerVMNode for sample implementation. \n     * \n     * @param allow - whether to allow or not recursive containment of VMNodes. \n     */\n    public void setAllowRecursiveVMNodes( boolean allow) {\n    \tfAllowRecursiveVMNodes = allow;\n    }\n    \n    /**\n     * Compares if the VMNode of element of the provided delta is the same as the provided IVMNode.  \n     * \t\t\n     * @param delta - delta for which to compare the IDMVMContext \n     * @param node - the IVMNode we want to compare to.\n     * @return if the VMNode of element of the provided delta is the same as the provided IVMNode.\n     */\n\tprotected boolean isDeltaElementOfType( VMDelta delta, IVMNode node) {\n\t\tif( delta.getElement() instanceof IDMVMContext) {\n\t\t\tIDMVMContext dmvmContext = (IDMVMContext)delta.getElement();\n\t\t\treturn dmvmContext.getVMNode().equals(node);\n\t\t}\n\t\treturn false;\n\t}\n}\n",
+    "training_variant": "anonymised_marked",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-09T03:33:07.688059"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.4660627841949463,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.007763642817735672,
+      "Adapter": 0.013854307122528553,
+      "Builder": 0.03599031642079353,
+      "Decorator": 0.0014678551815450191,
+      "Facade": 0.4660627841949463,
+      "FactoryMethod": 0.05571381747722626,
+      "Memento": 0.000778893125243485,
+      "None": 0.009213559329509735,
+      "Observer": 0.0043747625313699245,
+      "Prototype": 0.06732776761054993,
+      "Proxy": 0.1997458040714264,
+      "Singleton": 0.10180776566267014,
+      "Visitor": 0.03589872270822525
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2005",
+      "Ġ2011",
+      "ĠIBM",
+      "ĠCor",
+      "por",
+      "ation",
+      "Ġand",
+      "Ġothers",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "ĠThis",
+      "Ġprogram",
+      "Ġand",
+      "Ġthe",
+      "Ġac",
+      "company",
+      "ing",
+      "Ġmaterials",
+      "Ċ",
+      "Ġare",
+      "Ġmade",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠE",
+      "clipse",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "1",
+      "0",
+      "Ċ",
+      "Ġwhich",
+      "Ġaccomp",
+      "anies",
+      "Ġthis",
+      "Ġdistribution",
+      "Ġand",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "ec",
+      "lipse",
+      "org",
+      "legal",
+      "ep",
+      "l",
+      "v",
+      "10",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠCon",
+      "trib",
+      "utors",
+      "Ċ",
+      "ĠIBM",
+      "ĠCor",
+      "por",
+      "ation",
+      "Ġinitial",
+      "ĠAPI",
+      "Ġand",
+      "Ġimplementation",
+      "Ċ",
+      "ĠWind",
+      "ĠR",
+      "iver",
+      "ĠSystems",
+      "Ġadapted",
+      "Ġto",
+      "Ġuse",
+      "Ġwith",
+      "ĠD",
+      "SF",
+      "Ċ",
+      "ĠD",
+      "ob",
+      "rin",
+      "ĠAlex",
+      "ie",
+      "v",
+      "Tex",
+      "as",
+      "ĠInstrument",
+      "s",
+      "Ġuser",
+      "Ġgroups",
+      "Ġsupport",
+      "bug",
+      "Ġ24",
+      "02",
+      "08",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "ui",
+      "view",
+      "model",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "concurrent",
+      "Conf",
+      "ined",
+      "To",
+      "D",
+      "sf",
+      "Executor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "concurrent",
+      "Count",
+      "ing",
+      "Request",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "concurrent",
+      "Data",
+      "Request",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "concurrent",
+      "D",
+      "sf",
+      "Run",
+      "nable",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "concurrent",
+      "IDs",
+      "f",
+      "Status",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "concurrent",
+      "Request",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "ds",
+      "f",
+      "ui",
+      "view",
+      "model",
+      "datamodel",
+      "IDM",
+      "VM",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "IS",
+      "afe",
+      "Run",
+      "nable",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "Listener",
+      "List",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "Safe",
+      "Runner",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "debug",
+      "internal",
+      "ui",
+      "Debug",
+      "U",
+      "IP",
+      "lugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "debug",
+      "internal",
+      "ui",
+      "view",
+      "ers",
+      "model",
+      "provision",
+      "al",
+      "I",
+      "Model",
+      "Changed",
+      "Listener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "debug",
+      "internal",
+      "ui",
+      "view",
+      "ers",
+      "model",
+      "provision",
+      "al",
+      "I",
+      "Model",
+      "Delta",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "debug",
+      "internal",
+      "ui",
+      "view",
+      "ers",
+      "model",
+      "provision",
+      "al",
+      "I",
+      "Model",
+      "Delta",
+      "Visitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "debug",
+      "internal",
+      "ui",
+      "view",
+      "ers",
+      "model"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.08879023353589532
+      },
+      {
+        "index": 1,
+        "token": "2005",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "2011",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "IBM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Corporation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "others",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "accompanying",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "Eclipse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "v10",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "accompanies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "httpwwweclipseorglegaleplv10html",
+        "type": "identifier",
+        "shap_value": -0.005198164618741903
+      },
+      {
+        "index": 37,
+        "token": "Contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "IBM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "Corporation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "initial",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "API",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": -0.060868232985624084
+      },
+      {
+        "index": 43,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "Wind",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "River",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "Systems",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "adapted",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "DSF",
+        "type": "identifier",
+        "shap_value": -0.006577466663553733
+      },
+      {
+        "index": 52,
+        "token": "Dobrin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "AlexievTexas",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "Instruments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "user",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "groups",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "supportbug",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "240208",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "orgeclipsecdtdsfuiviewmodel",
+        "type": "identifier",
+        "shap_value": -0.006577466663553678
+      },
+      {
+        "index": 61,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "orgeclipsecdtdsfconcurrentConfinedToDsfExecutor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "orgeclipsecdtdsfconcurrentCountingRequestMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.46994779338947623
+      },
+      {
+        "index": 72,
+        "token": "orgeclipsecdtdsfconcurrentDataRequestMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "orgeclipsecdtdsfconcurrentDsfRunnable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "orgeclipsecdtdsfconcurrentIDsfStatusConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "orgeclipsecdtdsfconcurrentRequestMonitor",
+        "type": "identifier",
+        "shap_value": -0.006577466663553678
+      },
+      {
+        "index": 79,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "orgeclipsecdtdsfuiviewmodeldatamodelIDMVMContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "orgeclipsecoreruntimeISafeRunnable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "orgeclipsecoreruntimeListenerList",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "orgeclipsecoreruntimeSafeRunner",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "orgeclipsedebuginternaluiDebugUIPlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "orgeclipsedebuginternaluiviewersmodelprovisionalIModelChangedListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "orgeclipsedebuginternaluiviewersmodelprovisionalIModelDelta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "orgeclipsedebuginternaluiviewersmodelprovisionalIModelDeltaVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "orgeclipsedebuginternaluiviewersmodel",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.08879023353589532
+      ],
+      [
+        "2005",
+        "identifier",
+        0.0
+      ],
+      [
+        "2011",
+        "identifier",
+        0.0
+      ],
+      [
+        "IBM",
+        "identifier",
+        0.0
+      ],
+      [
+        "Corporation",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "others",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanying",
+        "identifier",
+        0.0
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eclipse",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "v10",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanies",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwweclipseorglegaleplv10html",
+        "identifier",
+        -0.005198164618741903
+      ],
+      [
+        "Contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "IBM",
+        "identifier",
+        0.0
+      ],
+      [
+        "Corporation",
+        "identifier",
+        0.0
+      ],
+      [
+        "initial",
+        "identifier",
+        0.0
+      ],
+      [
+        "API",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        -0.060868232985624084
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "Wind",
+        "identifier",
+        0.0
+      ],
+      [
+        "River",
+        "identifier",
+        0.0
+      ],
+      [
+        "Systems",
+        "identifier",
+        0.0
+      ],
+      [
+        "adapted",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "DSF",
+        "identifier",
+        -0.006577466663553733
+      ],
+      [
+        "Dobrin",
+        "identifier",
+        0.0
+      ],
+      [
+        "AlexievTexas",
+        "identifier",
+        0.0
+      ],
+      [
+        "Instruments",
+        "identifier",
+        0.0
+      ],
+      [
+        "user",
+        "identifier",
+        0.0
+      ],
+      [
+        "groups",
+        "identifier",
+        0.0
+      ],
+      [
+        "supportbug",
+        "identifier",
+        0.0
+      ],
+      [
+        "240208",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfuiviewmodel",
+        "identifier",
+        -0.006577466663553678
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentConfinedToDsfExecutor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentCountingRequestMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.46994779338947623
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentDataRequestMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentDsfRunnable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentIDsfStatusConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentRequestMonitor",
+        "identifier",
+        -0.006577466663553678
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfuiviewmodeldatamodelIDMVMContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeISafeRunnable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeListenerList",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeSafeRunner",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebuginternaluiDebugUIPlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebuginternaluiviewersmodelprovisionalIModelChangedListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebuginternaluiviewersmodelprovisionalIModelDelta",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebuginternaluiviewersmodelprovisionalIModelDeltaVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebuginternaluiviewersmodel",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.002991435940868252,
+    "syntax_shap_sum": -0.46994779338947623,
+    "identifier_count": 74,
+    "syntax_count": 23,
+    "vote": "syntax",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      60,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92,
+      94,
+      96
+    ],
+    "syntax_indices": [
+      25,
+      59,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91,
+      93,
+      95
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Proxy",
+    "correct": false,
+    "confidence": 0.4660627841949463
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": false
+  }
+}

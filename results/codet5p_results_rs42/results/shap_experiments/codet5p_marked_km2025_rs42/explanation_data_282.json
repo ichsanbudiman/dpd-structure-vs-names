@@ -1,0 +1,1654 @@
+{
+  "sample_index": 282,
+  "sample_metadata": {
+    "original_text": "package org.apache.maven.settings.building;\n\n\n\nimport java.io.File;\nimport java.io.IOException;\nimport java.io.StringReader;\nimport java.io.StringWriter;\nimport java.util.Collections;\nimport java.util.List;\nimport java.util.Map;\n\nimport org.apache.maven.settings.Settings;\nimport org.apache.maven.settings.TrackableBase;\nimport org.apache.maven.settings.io.SettingsParseException;\nimport org.apache.maven.settings.io.SettingsReader;\nimport org.apache.maven.settings.io.SettingsWriter;\nimport org.apache.maven.settings.merge.MavenSettingsMerger;\nimport org.apache.maven.settings.validation.SettingsValidator;\nimport org.codehaus.plexus.component.annotations.Component;\nimport org.codehaus.plexus.component.annotations.Requirement;\nimport org.codehaus.plexus.interpolation.EnvarBasedValueSource;\nimport org.codehaus.plexus.interpolation.InterpolationException;\nimport org.codehaus.plexus.interpolation.InterpolationPostProcessor;\nimport org.codehaus.plexus.interpolation.PropertiesBasedValueSource;\nimport org.codehaus.plexus.interpolation.RegexBasedInterpolator;\n\n\n@Component( role = SettingsBuilder.class )\n[CLASS] public class DefaultSettingsBuilder\n    implements SettingsBuilder\n{\n\n    @Requirement\n[VAR]     private SettingsReader settingsReader;\n\n    @Requirement\n[VAR]     private SettingsWriter settingsWriter;\n\n    @Requirement\n[VAR]     private SettingsValidator settingsValidator;\n\n[VAR]     private MavenSettingsMerger settingsMerger = new MavenSettingsMerger();\n\n[METH]     public DefaultSettingsBuilder setSettingsReader( SettingsReader settingsReader )\n    {\n        this.settingsReader = settingsReader;\n        return this;\n    }\n\n[METH]     public DefaultSettingsBuilder setSettingsWriter( SettingsWriter settingsWriter )\n    {\n        this.settingsWriter = settingsWriter;\n        return this;\n    }\n\n[METH]     public DefaultSettingsBuilder setSettingsValidator( SettingsValidator settingsValidator )\n    {\n        this.settingsValidator = settingsValidator;\n        return this;\n    }\n\n[METH]     public SettingsBuildingResult build( SettingsBuildingRequest request )\n        throws SettingsBuildingException\n    {\n[VAR]         DefaultSettingsProblemCollector problems = new DefaultSettingsProblemCollector( null );\n\n[VAR]         SettingsSource globalSettingsSource =\n[INVOKE]             getSettingsSource( request.getGlobalSettingsFile(), request.getGlobalSettingsSource() );\n[INVOKE] [VAR]         Settings globalSettings = readSettings( globalSettingsSource, request, problems );\n\n[VAR]         SettingsSource userSettingsSource =\n[INVOKE]             getSettingsSource( request.getUserSettingsFile(), request.getUserSettingsSource() );\n[INVOKE] [VAR]         Settings userSettings = readSettings( userSettingsSource, request, problems );\n\n[INVOKE]         settingsMerger.merge( userSettings, globalSettings, TrackableBase.GLOBAL_LEVEL );\n\n[INVOKE]         problems.setSource( \"\" );\n\n[INVOKE]         userSettings = interpolate( userSettings, request, problems );\n\n        \n[INVOKE] [VAR]         String localRepository = userSettings.getLocalRepository();\n[INVOKE]         if ( localRepository != null && localRepository.length() > 0 )\n        {\n[VAR]             File file = new File( localRepository );\n[INVOKE]             if ( !file.isAbsolute() && file.getPath().startsWith( File.separator ) )\n            {\n[INVOKE]                 userSettings.setLocalRepository( file.getAbsolutePath() );\n            }\n        }\n\n[INVOKE]         if ( hasErrors( problems.getProblems() ) )\n        {\n[INVOKE]             throw new SettingsBuildingException( problems.getProblems() );\n        }\n\n[INVOKE]         return new DefaultSettingsBuildingResult( userSettings, problems.getProblems() );\n    }\n\n[METH]     private boolean hasErrors( List<SettingsProblem> problems )\n    {\n        if ( problems != null )\n        {\n            for ( SettingsProblem problem : problems )\n            {\n[INVOKE]                 if ( SettingsProblem.Severity.ERROR.compareTo( problem.getSeverity() ) >= 0 )\n                {\n                    return true;\n                }\n            }\n        }\n\n        return false;\n    }\n\n[METH]     private SettingsSource getSettingsSource( File settingsFile, SettingsSource settingsSource )\n    {\n        if ( settingsSource != null )\n        {\n            return settingsSource;\n        }\n[INVOKE]         else if ( settingsFile != null && settingsFile.exists() )\n        {\n            return new FileSettingsSource( settingsFile );\n        }\n        return null;\n    }\n\n[METH]     private Settings readSettings( SettingsSource settingsSource, SettingsBuildingRequest request,\n                                   DefaultSettingsProblemCollector problems )\n    {\n        if ( settingsSource == null )\n        {\n            return new Settings();\n        }\n\n[INVOKE]         problems.setSource( settingsSource.getLocation() );\n\n[VAR]         Settings settings;\n\n        try\n        {\n[INVOKE] [VAR]             Map<String, ?> options = Collections.singletonMap( SettingsReader.IS_STRICT, Boolean.TRUE );\n\n            try\n            {\n[INVOKE]                 settings = settingsReader.read( settingsSource.getInputStream(), options );\n            }\n            catch ( SettingsParseException e )\n            {\n[INVOKE]                 options = Collections.singletonMap( SettingsReader.IS_STRICT, Boolean.FALSE );\n\n[INVOKE]                 settings = settingsReader.read( settingsSource.getInputStream(), options );\n\n[INVOKE]                 problems.add( SettingsProblem.Severity.WARNING, e.getMessage(), e.getLineNumber(), e.getColumnNumber(),\n                              e );\n            }\n        }\n        catch ( SettingsParseException e )\n        {\n[INVOKE]             problems.add( SettingsProblem.Severity.FATAL, \"Non-parseable settings \" + settingsSource.getLocation() + \": \"\n[INVOKE]                 + e.getMessage(), e.getLineNumber(), e.getColumnNumber(), e );\n            return new Settings();\n        }\n        catch ( IOException e )\n        {\n[INVOKE]             problems.add( SettingsProblem.Severity.FATAL, \"Non-readable settings \" + settingsSource.getLocation() + \": \"\n[INVOKE]                 + e.getMessage(), -1, -1, e );\n            return new Settings();\n        }\n\n[INVOKE]         settingsValidator.validate( settings, problems );\n\n        return settings;\n    }\n\n[METH]     private Settings interpolate( Settings settings, SettingsBuildingRequest request, SettingsProblemCollector problems )\n    {\n[VAR]         StringWriter writer = new StringWriter( 1024 * 4 );\n\n        try\n        {\n[INVOKE]             settingsWriter.write( writer, null, settings );\n        }\n        catch ( IOException e )\n        {\n            throw new IllegalStateException( \"Failed to serialize settings to memory\", e );\n        }\n\n[INVOKE] [VAR]         String serializedSettings = writer.toString();\n\n[VAR]         RegexBasedInterpolator interpolator = new RegexBasedInterpolator();\n\n[INVOKE]         interpolator.addValueSource( new PropertiesBasedValueSource( request.getUserProperties() ) );\n\n[INVOKE]         interpolator.addValueSource( new PropertiesBasedValueSource( request.getSystemProperties() ) );\n\n        try\n        {\n[INVOKE]             interpolator.addValueSource( new EnvarBasedValueSource() );\n        }\n        catch ( IOException e )\n        {\n[INVOKE]             problems.add( SettingsProblem.Severity.WARNING, \"Failed to use environment variables for interpolation: \"\n[INVOKE]                 + e.getMessage(), -1, -1, e );\n        }\n\n[INVOKE]         interpolator.addPostProcessor( new InterpolationPostProcessor()\n        {\n[METH]             public Object execute( String expression, Object value )\n            {\n                if ( value != null )\n                {\n                    \n[INVOKE]                     value = value.toString().replace( \"&\", \"&amp;\" ).replace( \"<\", \"&lt;\" ).replace( \">\", \"&gt;\" );\n                    return value;\n                }\n                return null;\n            }\n        } );\n\n        try\n        {\n[INVOKE]             serializedSettings = interpolator.interpolate( serializedSettings, \"settings\" );\n        }\n        catch ( InterpolationException e )\n        {\n[INVOKE]             problems.add( SettingsProblem.Severity.ERROR, \"Failed to interpolate settings: \" + e.getMessage(), -1, -1,\n                          e );\n\n            return settings;\n        }\n\n[VAR]         Settings result;\n        try\n        {\n[INVOKE] [VAR]             Map<String, ?> options = Collections.singletonMap( SettingsReader.IS_STRICT, Boolean.FALSE );\n[INVOKE]             result = settingsReader.read( new StringReader( serializedSettings ), options );\n        }\n        catch ( IOException e )\n        {\n[INVOKE]             problems.add( SettingsProblem.Severity.ERROR, \"Failed to interpolate settings: \" + e.getMessage(), -1, -1,\n                          e );\n            return settings;\n        }\n\n        return result;\n    }\n\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T08:12:14.790373"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9993636012077332,
+    "all_class_probabilities": {
+      "AbstractFactory": 3.161120184813626e-05,
+      "Adapter": 3.872896559187211e-05,
+      "Builder": 0.9993636012077332,
+      "Decorator": 1.460267958464101e-05,
+      "Facade": 6.837846012786031e-05,
+      "FactoryMethod": 2.9698750950046815e-05,
+      "Memento": 2.849881275324151e-05,
+      "None": 0.00010457309690536931,
+      "Observer": 2.3905527996248566e-05,
+      "Prototype": 8.333956066053361e-05,
+      "Proxy": 0.00012136998702771962,
+      "Singleton": 1.1003481631632894e-05,
+      "Visitor": 8.07041724328883e-05
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "build",
+      "ing",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "String",
+      "Reader",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "String",
+      "Writer",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "Settings",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "Track",
+      "able",
+      "Base",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "io",
+      "Settings",
+      "ParseException",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "io",
+      "Settings",
+      "Reader",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "io",
+      "Settings",
+      "Writer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "merge",
+      "M",
+      "aven",
+      "Settings",
+      "Mer",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "m",
+      "aven",
+      "settings",
+      "validation",
+      "Settings",
+      "Validator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "component",
+      "annotations",
+      "Component",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "component",
+      "annotations",
+      "Requirement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "interpol",
+      "ation",
+      "En",
+      "var",
+      "Based",
+      "Value",
+      "Source",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "interpol",
+      "ation",
+      "Interpol",
+      "ationException",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "interpol",
+      "ation",
+      "Interpolation",
+      "Post",
+      "Processor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "interpol",
+      "ation",
+      "Properties",
+      "Based",
+      "Value",
+      "Source",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "ha",
+      "us",
+      "plex",
+      "us",
+      "interpol",
+      "ation",
+      "Regex",
+      "Based",
+      "Interpol",
+      "ator",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Component",
+      "Ġrole",
+      "ĠSettings",
+      "Builder",
+      "class",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠDefault",
+      "Settings",
+      "Builder",
+      "Ċ",
+      "Ġimplements",
+      "ĠSettings",
+      "Builder",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Requirement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠSettings",
+      "Reader",
+      "Ġsettings",
+      "Reader",
+      "Ċ",
+      "Ċ",
+      "Requirement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠSettings",
+      "Writer",
+      "Ġsettings",
+      "Writer",
+      "Ċ",
+      "Ċ",
+      "Requirement",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠSettings",
+      "Validator",
+      "Ġsettings",
+      "Validator",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠMaven",
+      "Settings",
+      "Mer",
+      "ger",
+      "Ġsettings",
+      "Mer",
+      "ger",
+      "Ġnew",
+      "ĠMaven",
+      "Settings",
+      "Mer",
+      "ger",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "ĠDefault",
+      "Settings",
+      "Builder",
+      "Ġset",
+      "Settings",
+      "Reader",
+      "ĠSettings",
+      "Reader",
+      "Ġsettings",
+      "Reader",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "settings",
+      "Reader",
+      "Ġsettings",
+      "Reader",
+      "Ċ",
+      "Ġreturn",
+      "Ġthis",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "ĠDefault",
+      "Settings",
+      "Builder",
+      "Ġset",
+      "Settings",
+      "Writer",
+      "ĠSettings",
+      "Writer",
+      "Ġsettings",
+      "Writer",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "settings",
+      "Writer",
+      "Ġsettings",
+      "Writer",
+      "Ċ",
+      "Ġreturn",
+      "Ġthis",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "ĠDefault",
+      "Settings",
+      "Builder",
+      "Ġset",
+      "Settings",
+      "Validator",
+      "ĠSettings",
+      "Validator",
+      "Ġsettings",
+      "Validator",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "settings",
+      "Validator",
+      "Ġsettings",
+      "Validator",
+      "Ċ",
+      "Ġreturn",
+      "Ġthis"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachemavensettingsbuilding",
+        "type": "identifier",
+        "shap_value": 2.984593121126445
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javaioStringReader",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.46505842191250857
+      },
+      {
+        "index": 9,
+        "token": "javaioStringWriter",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapachemavensettingsSettings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachemavensettingsTrackableBase",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachemavensettingsioSettingsParseException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachemavensettingsioSettingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachemavensettingsioSettingsWriter",
+        "type": "identifier",
+        "shap_value": 0.10494975646480564
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgapachemavensettingsmergeMavenSettingsMerger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachemavensettingsvalidationSettingsValidator",
+        "type": "identifier",
+        "shap_value": -1.3565208803536253
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgcodehausplexuscomponentannotationsComponent",
+        "type": "identifier",
+        "shap_value": 1.6030554662738272
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgcodehausplexuscomponentannotationsRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgcodehausplexusinterpolationEnvarBasedValueSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgcodehausplexusinterpolationInterpolationException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgcodehausplexusinterpolationInterpolationPostProcessor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgcodehausplexusinterpolationPropertiesBasedValueSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgcodehausplexusinterpolationRegexBasedInterpolator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "Component",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "role",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "SettingsBuilderclass",
+        "type": "identifier",
+        "shap_value": 0.025016774498990414
+      },
+      {
+        "index": 47,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "DefaultSettingsBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "SettingsBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "Requirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "SettingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "settingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "Requirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "SettingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "settingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Requirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "SettingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "settingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "MavenSettingsMerger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "settingsMerger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "MavenSettingsMerger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "DefaultSettingsBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "setSettingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "SettingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "settingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "thissettingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "settingsReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "DefaultSettingsBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "setSettingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "SettingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "settingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "thissettingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "settingsWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "DefaultSettingsBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "setSettingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "SettingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "settingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "thissettingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "settingsValidator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsbuilding",
+        "identifier",
+        2.984593121126445
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioStringReader",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.46505842191250857
+      ],
+      [
+        "javaioStringWriter",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsSettings",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsTrackableBase",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsioSettingsParseException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsioSettingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsioSettingsWriter",
+        "identifier",
+        0.10494975646480564
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsmergeMavenSettingsMerger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavensettingsvalidationSettingsValidator",
+        "identifier",
+        -1.3565208803536253
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsComponent",
+        "identifier",
+        1.6030554662738272
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusinterpolationEnvarBasedValueSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusinterpolationInterpolationException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusinterpolationInterpolationPostProcessor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusinterpolationPropertiesBasedValueSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusinterpolationRegexBasedInterpolator",
+        "identifier",
+        0.0
+      ],
+      [
+        "Component",
+        "identifier",
+        0.0
+      ],
+      [
+        "role",
+        "identifier",
+        0.0
+      ],
+      [
+        "SettingsBuilderclass",
+        "identifier",
+        0.025016774498990414
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultSettingsBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "SettingsBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "Requirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "SettingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "Requirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "SettingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "Requirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "SettingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MavenSettingsMerger",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsMerger",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "MavenSettingsMerger",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultSettingsBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "setSettingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "SettingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "thissettingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultSettingsBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "setSettingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "SettingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "thissettingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultSettingsBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "setSettingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "SettingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "thissettingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsValidator",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 3.361094238010443,
+    "syntax_shap_sum": -0.46505842191250857,
+    "identifier_count": 53,
+    "syntax_count": 51,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      44,
+      45,
+      46,
+      50,
+      52,
+      53,
+      56,
+      57,
+      58,
+      61,
+      62,
+      63,
+      66,
+      67,
+      70,
+      71,
+      73,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      83,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      93,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      103
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      47,
+      48,
+      49,
+      51,
+      54,
+      55,
+      59,
+      60,
+      64,
+      65,
+      68,
+      69,
+      72,
+      74,
+      75,
+      82,
+      84,
+      85,
+      92,
+      94,
+      95,
+      102
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9993636012077332
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

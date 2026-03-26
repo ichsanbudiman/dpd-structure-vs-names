@@ -1,0 +1,2962 @@
+{
+  "sample_index": 291,
+  "sample_metadata": {
+    "original_text": "/********************************************************************************\n * CruiseControl, a Continuous Integration Toolkit\n * Copyright (c) 2001, ThoughtWorks, Inc.\n * 200 E. Randolph, 25th Floor\n * Chicago, IL 60601 USA\n * All rights reserved.\n *\n * Redistribution and use in source and binary forms, with or without\n * modification, are permitted provided that the following conditions\n * are met:\n *\n *     + Redistributions of source code must retain the above copyright\n *       notice, this list of conditions and the following disclaimer.\n *\n *     + Redistributions in binary form must reproduce the above\n *       copyright notice, this list of conditions and the following\n *       disclaimer in the documentation and/or other materials provided\n *       with the distribution.\n *\n *     + Neither the name of ThoughtWorks, Inc., CruiseControl, nor the\n *       names of its contributors may be used to endorse or promote\n *       products derived from this software without specific prior\n *       written permission.\n *\n * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS\n * \"AS IS\" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT\n * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR\n * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR\n * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,\n * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,\n * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR\n * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF\n * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING\n * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS\n * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.\n ********************************************************************************/\n\npackage net.sourceforge.cruisecontrol.builders;\n\nimport java.io.File;\nimport java.util.Map;\n\nimport net.sourceforge.cruisecontrol.Builder;\nimport net.sourceforge.cruisecontrol.CruiseControlException;\nimport net.sourceforge.cruisecontrol.Progress;\nimport net.sourceforge.cruisecontrol.util.Util;\nimport net.sourceforge.cruisecontrol.util.DateUtil;\nimport net.sourceforge.cruisecontrol.util.ValidationHelper;\n\nimport org.apache.log4j.Logger;\nimport org.jdom.Element;\n\n/**\n * Rake builder class based on the Ant and Exec builder classes.\n * <br />\n * Attempts to mimic the behavior of Ant builds using Ruby Rake.\n *\n *\n * @author Kirk Knoernschild - Provided without any warranty\n * @author Florian Gilcher\n */\npublic class RakeBuilder extends Builder {\n\n    private static final Logger LOG = Logger.getLogger(RakeBuilder.class);\n\n    private String workingDir = null;\n    private String rubyExecutable = \"ruby\";\n    private String rakeExecutable = \"rake\";\n    private String buildFile = \"Rakefile\";\n    private String target = \"\";\n    private long timeout = ScriptRunner.NO_TIMEOUT;\n    private boolean wasValidated = false;\n\n    public void validate() throws CruiseControlException {\n        super.validate();\n\n        ValidationHelper.assertIsSet(buildFile, \"buildfile\", this.getClass());\n        ValidationHelper.assertIsSet(target, \"target\", this.getClass());\n        ValidationHelper.assertIsSet(rubyExecutable, \"ruby\", this.getClass());\n        ValidationHelper.assertIsSet(rakeExecutable, \"rake\", this.getClass());\n\n        wasValidated = true;\n    }\n\n    /**\n     * build and return the results via xml.  debug status can be determined\n     * from log4j category once we get all the logging in place.\n     */\n    public Element build(final Map<String, String> buildProperties, final Progress progressIn)\n            throws CruiseControlException {\n        \n        if (!wasValidated) {\n            throw new IllegalStateException(\"This builder was never validated.\"\n                 + \" The build method should not be getting called.\");\n        }\n\n        validateBuildFileExists();\n\n        final Progress progress = getShowProgress() ? progressIn : null;\n\n        Element buildLogElement = new Element(\"build\");\n        final RakeScript script = this.getRakeScript();\n        script.setBuildLogHeader(buildLogElement);\n        script.setWindows(Util.isWindows());\n        script.setBuildFile(buildFile);\n        script.setTarget(target);\n        script.setProgress(progress);\n        long startTime = System.currentTimeMillis();\n\n        final File workDir = workingDir != null ? new File(workingDir) : null;\n        final boolean scriptCompleted = new ScriptRunner().runScript(workDir, script, timeout,\n                getBuildOutputConsumer(buildProperties.get(Builder.BUILD_PROP_PROJECTNAME), workDir, null));\n        final long endTime = System.currentTimeMillis();\n        if (!scriptCompleted) {\n            LOG.warn(\"Build timeout timer of \" + timeout + \" seconds has expired\");\n            buildLogElement = new Element(\"build\");\n            buildLogElement.setAttribute(\"error\", \"build timeout\");\n         } else if (script.getExitCode() != 0) {\n            buildLogElement.setAttribute(\"error\", \"Return code is \" + script.getExitCode());\n         }\n\n        buildLogElement.setAttribute(\"time\", DateUtil.getDurationAsString((endTime - startTime)));\n        return buildLogElement;\n    }\n\n    public Element buildWithTarget(final Map<String, String> properties, final String buildTarget,\n                                   final Progress progress)\n            throws CruiseControlException {\n        \n        final String origTarget = target;\n        try {\n            target = buildTarget;\n            return build(properties, progress);\n        } finally {\n            target = origTarget;\n        }\n    }\n\n    void validateBuildFileExists() throws CruiseControlException {\n        File build = new File(buildFile);\n        if (!build.isAbsolute() && workingDir != null) {\n            build = new File(workingDir, buildFile);\n        }\n        ValidationHelper.assertExists(build, \"buildfile\", this.getClass());\n    }\n\n\n    /**\n     * Set the ruby executable. This parameter is either set in config.xml\n     * or its is assumed to be \"ruby\".\n     * Typical values are: \"ruby\", \"ruby19\", \"jruby\"\n     * \n     * @param executable\n     *          the ruby executable name/path.\n     */\n    public void setRuby(final String executable) {\n        this.rubyExecutable = executable;\n    }\n    \n    /**\n     * Set the rake executable. This parameter is either set in config.xml\n     * or its is assumed to be \"rake\".\n     * Typical values are: \"rake\", \"rake19\", \"jrake\"\n     * \n     * @param executable\n     *          the executable name/path.\n     * \n     */\n    public void setRake(final String executable) {\n        this.rakeExecutable = executable;\n    }\n\n    /**\n     * Set the working directory where Rake will be invoked. This parameter gets\n     * set in the XML file via the workingDir attribute. The directory can\n     * be relative (to the cruisecontrol current working directory) or absolute.\n     *\n     * @param dir\n     *          the directory to make the current working directory.\n     */\n    public void setWorkingDir(final String dir) {\n        workingDir = dir;\n    }\n\n    /**\n     * Set the Rake target(s) to invoke.\n     *\n     * @param target the target(s) name.\n     */\n    public void setTarget(final String target) {\n        this.target = target;\n    }\n\n    /**\n     * Sets the name of the build file that Rake will use.  The Rake default is\n     * rakefile or Rakefile. f the rakefile is not found in the current directory,\n     * rake will search parent directories for a match. The directory where the\n     * Rakefile is found will become the current directory for the actions executed\n     * in the Rakefile. Use this to set the rakefile for the build.\n     *\n     * @param buildFile the name of the build file.\n     */\n    public void setBuildFile(final String buildFile) {\n        this.buildFile = buildFile;\n    }\n\n    /**\n     * @param timeout The timeout to set.\n     */\n    public void setTimeout(final long timeout) {\n        this.timeout = timeout;\n    }\n\n    protected RakeScript getRakeScript() {\n        return new RakeScript(rubyExecutable, rakeExecutable);\n    }\n}\n",
+    "training_variant": "marked",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-08T20:32:59.482845"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.601422131061554,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0023996562231332064,
+      "Adapter": 0.13444940745830536,
+      "Builder": 0.601422131061554,
+      "Decorator": 0.016404392197728157,
+      "Facade": 0.07721630483865738,
+      "FactoryMethod": 0.005507287103682756,
+      "Memento": 0.011479932814836502,
+      "None": 0.007353207562118769,
+      "Observer": 0.06269709765911102,
+      "Prototype": 0.024947719648480415,
+      "Proxy": 0.00721203675493598,
+      "Singleton": 0.02411508373916149,
+      "Visitor": 0.024795666337013245
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠC",
+      "ru",
+      "ise",
+      "Control",
+      "Ġa",
+      "ĠContinuous",
+      "ĠIntegration",
+      "ĠTool",
+      "kit",
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2001",
+      "ĠTho",
+      "ught",
+      "Works",
+      "ĠInc",
+      "Ċ",
+      "Ġ200",
+      "ĠE",
+      "ĠR",
+      "and",
+      "ol",
+      "ph",
+      "Ġ25",
+      "th",
+      "ĠF",
+      "lo",
+      "or",
+      "Ċ",
+      "ĠCh",
+      "ic",
+      "ago",
+      "ĠI",
+      "L",
+      "Ġ6",
+      "06",
+      "01",
+      "ĠUSA",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "Ċ",
+      "Ċ",
+      "ĠRe",
+      "distribution",
+      "Ġand",
+      "Ġuse",
+      "Ġin",
+      "Ġsource",
+      "Ġand",
+      "Ġbinary",
+      "Ġforms",
+      "Ġwith",
+      "Ġor",
+      "Ġwithout",
+      "Ċ",
+      "Ġmodification",
+      "Ġare",
+      "Ġpermitted",
+      "Ġprovided",
+      "Ġthat",
+      "Ġthe",
+      "Ġfollowing",
+      "Ġconditions",
+      "Ċ",
+      "Ġare",
+      "Ġmet",
+      "Ċ",
+      "Ċ",
+      "ĠRe",
+      "distributions",
+      "Ġof",
+      "Ġsource",
+      "Ġcode",
+      "Ġmust",
+      "Ġretain",
+      "Ġthe",
+      "Ġabove",
+      "Ġcopyright",
+      "Ċ",
+      "Ġnotice",
+      "Ġthis",
+      "Ġlist",
+      "Ġof",
+      "Ġconditions",
+      "Ġand",
+      "Ġthe",
+      "Ġfollowing",
+      "Ġdis",
+      "cla",
+      "imer",
+      "Ċ",
+      "Ċ",
+      "ĠRe",
+      "distributions",
+      "Ġin",
+      "Ġbinary",
+      "Ġform",
+      "Ġmust",
+      "Ġreproduce",
+      "Ġthe",
+      "Ġabove",
+      "Ċ",
+      "Ġcopyright",
+      "Ġnotice",
+      "Ġthis",
+      "Ġlist",
+      "Ġof",
+      "Ġconditions",
+      "Ġand",
+      "Ġthe",
+      "Ġfollowing",
+      "Ċ",
+      "Ġdis",
+      "cla",
+      "imer",
+      "Ġin",
+      "Ġthe",
+      "Ġdocumentation",
+      "Ġand",
+      "or",
+      "Ġother",
+      "Ġmaterials",
+      "Ġprovided",
+      "Ċ",
+      "Ġwith",
+      "Ġthe",
+      "Ġdistribution",
+      "Ċ",
+      "Ċ",
+      "ĠNe",
+      "ither",
+      "Ġthe",
+      "Ġname",
+      "Ġof",
+      "ĠTho",
+      "ught",
+      "Works",
+      "ĠInc",
+      "ĠC",
+      "ru",
+      "ise",
+      "Control",
+      "Ġnor",
+      "Ġthe",
+      "Ċ",
+      "Ġnames",
+      "Ġof",
+      "Ġits",
+      "Ġcontributors",
+      "Ġmay",
+      "Ġbe",
+      "Ġused",
+      "Ġto",
+      "Ġend",
+      "or",
+      "se",
+      "Ġor",
+      "Ġpromote",
+      "Ċ",
+      "Ġproducts",
+      "Ġderived",
+      "Ġfrom",
+      "Ġthis",
+      "Ġsoftware",
+      "Ġwithout",
+      "Ġspecific",
+      "Ġprior",
+      "Ċ",
+      "Ġwritten",
+      "Ġpermission",
+      "Ċ",
+      "Ċ",
+      "ĠTHIS",
+      "ĠSOF",
+      "T",
+      "WARE",
+      "ĠIS",
+      "ĠPRO",
+      "VIDED",
+      "ĠBY",
+      "ĠTHE",
+      "ĠCOPY",
+      "RIGHT",
+      "ĠH",
+      "OLD",
+      "ERS",
+      "ĠAND",
+      "ĠCON",
+      "TRI",
+      "B",
+      "UT",
+      "ORS",
+      "Ċ",
+      "AS",
+      "ĠIS",
+      "ĠAND",
+      "ĠANY",
+      "ĠEX",
+      "PRESS",
+      "ĠOR",
+      "ĠIMP",
+      "LIED",
+      "ĠW",
+      "AR",
+      "RAN",
+      "TIES",
+      "ĠIN",
+      "CL",
+      "UD",
+      "ING",
+      "ĠBUT",
+      "ĠNOT",
+      "Ċ",
+      "ĠL",
+      "IM",
+      "ITED",
+      "ĠTO",
+      "ĠTHE",
+      "ĠIMP",
+      "LIED",
+      "ĠW",
+      "AR",
+      "RAN",
+      "TIES",
+      "ĠOF",
+      "ĠM",
+      "ER",
+      "CHAN",
+      "T",
+      "ABILITY",
+      "ĠAND",
+      "ĠFIT",
+      "NESS",
+      "ĠFOR",
+      "Ċ",
+      "ĠA",
+      "ĠPAR",
+      "TIC",
+      "ULAR",
+      "ĠPURPOSE",
+      "ĠARE",
+      "ĠDISC",
+      "LA",
+      "IME",
+      "D",
+      "ĠIN",
+      "ĠNO",
+      "ĠEVENT",
+      "ĠSH",
+      "ALL",
+      "ĠTHE",
+      "ĠREG",
+      "ENT",
+      "S",
+      "ĠOR",
+      "Ċ",
+      "ĠCON",
+      "TRI",
+      "B",
+      "UT",
+      "ORS",
+      "ĠBE",
+      "ĠLI",
+      "ABLE",
+      "ĠFOR",
+      "ĠANY",
+      "ĠDIRECT",
+      "ĠIN",
+      "DIRECT",
+      "ĠIN",
+      "CI",
+      "DENT",
+      "AL",
+      "ĠSPE",
+      "CIAL",
+      "Ċ",
+      "ĠEX",
+      "EMP",
+      "L",
+      "ARY",
+      "ĠOR",
+      "ĠCON",
+      "SE",
+      "QU",
+      "EN",
+      "TIAL",
+      "ĠDA",
+      "MAGE",
+      "S",
+      "IN",
+      "CL",
+      "UD",
+      "ING",
+      "ĠBUT",
+      "ĠNOT",
+      "ĠL",
+      "IM",
+      "ITED",
+      "ĠTO",
+      "Ċ",
+      "ĠPRO",
+      "C",
+      "URE",
+      "MENT",
+      "ĠOF",
+      "ĠSUB",
+      "STIT",
+      "UTE",
+      "ĠGO",
+      "ODS",
+      "ĠOR",
+      "ĠSERVICE",
+      "S",
+      "ĠLO",
+      "SS",
+      "ĠOF",
+      "ĠUSE",
+      "ĠDATA",
+      "ĠOR",
+      "Ċ",
+      "ĠPRO",
+      "FITS",
+      "ĠOR",
+      "ĠB",
+      "US",
+      "INE",
+      "SS",
+      "ĠINTER",
+      "R",
+      "UP",
+      "TION",
+      "ĠHO",
+      "WE",
+      "VER",
+      "ĠCA",
+      "USED",
+      "ĠAND",
+      "ĠON",
+      "ĠANY",
+      "ĠTHE",
+      "ORY",
+      "ĠOF",
+      "Ċ",
+      "ĠLI",
+      "ABILITY",
+      "ĠW",
+      "HE",
+      "THER",
+      "ĠIN",
+      "ĠCON",
+      "TRACT",
+      "ĠST",
+      "RICT",
+      "ĠLI",
+      "ABILITY",
+      "ĠOR",
+      "ĠT",
+      "ORT",
+      "IN",
+      "CL",
+      "UD",
+      "ING",
+      "Ċ",
+      "ĠNEG",
+      "LI",
+      "G",
+      "ENCE",
+      "ĠOR",
+      "ĠOTHER",
+      "WISE"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "CruiseControl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "Continuous",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Integration",
+        "type": "identifier",
+        "shap_value": 0.6715979198843317
+      },
+      {
+        "index": 4,
+        "token": "Toolkit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "2001",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "ThoughtWorks",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "Inc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "200",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "E",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "Randolph",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "25th",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "Floor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "Chicago",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "IL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "60601",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "USA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "Redistribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "source",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "binary",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "forms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "without",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "modification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "permitted",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "provided",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "following",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "conditions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "met",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "Redistributions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "source",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "code",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "must",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "retain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "above",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "notice",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "list",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "conditions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "following",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "disclaimer",
+        "type": "identifier",
+        "shap_value": 0.138542917120809
+      },
+      {
+        "index": 60,
+        "token": "Redistributions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "binary",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "form",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "must",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "reproduce",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "above",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "notice",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "list",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "conditions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "following",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "disclaimer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "documentation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "andor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "other",
+        "type": "identifier",
+        "shap_value": 0.03017113800862707
+      },
+      {
+        "index": 83,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "provided",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "Neither",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "ThoughtWorks",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "Inc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "CruiseControl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "nor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "names",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "its",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "be",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "used",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "endorse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "promote",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "products",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "derived",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "from",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.4860701022679309
+      },
+      {
+        "index": 113,
+        "token": "without",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "prior",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "written",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "permission",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "THIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "SOFTWARE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "PROVIDED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "BY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "THE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "COPYRIGHT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "HOLDERS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "AND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "CONTRIBUTORS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "AS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "AND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "EXPRESS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "IMPLIED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "INCLUDING",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "BUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "NOT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "LIMITED",
+        "type": "identifier",
+        "shap_value": 0.19697646548289205
+      },
+      {
+        "index": 140,
+        "token": "TO",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "THE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "IMPLIED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "MERCHANTABILITY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "AND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "FITNESS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "FOR",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "A",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "PARTICULAR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "PURPOSE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "ARE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "DISCLAIMED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "IN",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "NO",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "EVENT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "SHALL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "THE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "REGENTS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "CONTRIBUTORS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "BE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "LIABLE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "FOR",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 166,
+        "token": "DIRECT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "INDIRECT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "INCIDENTAL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 169,
+        "token": "SPECIAL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "EXEMPLARY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "CONSEQUENTIAL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 173,
+        "token": "DAMAGESINCLUDING",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "BUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "NOT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 176,
+        "token": "LIMITED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 177,
+        "token": "TO",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 178,
+        "token": "PROCUREMENT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 179,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 180,
+        "token": "SUBSTITUTE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 181,
+        "token": "GOODS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 182,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 183,
+        "token": "SERVICES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 184,
+        "token": "LOSS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 185,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 186,
+        "token": "USE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 187,
+        "token": "DATA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 188,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 189,
+        "token": "PROFITS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 190,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 191,
+        "token": "BUSINESS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 192,
+        "token": "INTERRUPTION",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 193,
+        "token": "HOWEVER",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 194,
+        "token": "CAUSED",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 195,
+        "token": "AND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 196,
+        "token": "ON",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 197,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 198,
+        "token": "THEORY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 199,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 200,
+        "token": "LIABILITY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 201,
+        "token": "WHETHER",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 202,
+        "token": "IN",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 203,
+        "token": "CONTRACT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 204,
+        "token": "STRICT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 205,
+        "token": "LIABILITY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 206,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 207,
+        "token": "TORTINCLUDING",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 208,
+        "token": "NEGLIGENCE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 209,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 210,
+        "token": "OTHERWISE",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "CruiseControl",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "Continuous",
+        "identifier",
+        0.0
+      ],
+      [
+        "Integration",
+        "identifier",
+        0.6715979198843317
+      ],
+      [
+        "Toolkit",
+        "identifier",
+        0.0
+      ],
+      [
+        "Copyrightc",
+        "identifier",
+        0.0
+      ],
+      [
+        "2001",
+        "identifier",
+        0.0
+      ],
+      [
+        "ThoughtWorks",
+        "identifier",
+        0.0
+      ],
+      [
+        "Inc",
+        "identifier",
+        0.0
+      ],
+      [
+        "200",
+        "identifier",
+        0.0
+      ],
+      [
+        "E",
+        "identifier",
+        0.0
+      ],
+      [
+        "Randolph",
+        "identifier",
+        0.0
+      ],
+      [
+        "25th",
+        "identifier",
+        0.0
+      ],
+      [
+        "Floor",
+        "identifier",
+        0.0
+      ],
+      [
+        "Chicago",
+        "identifier",
+        0.0
+      ],
+      [
+        "IL",
+        "identifier",
+        0.0
+      ],
+      [
+        "60601",
+        "identifier",
+        0.0
+      ],
+      [
+        "USA",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "Redistribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "source",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "binary",
+        "identifier",
+        0.0
+      ],
+      [
+        "forms",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "without",
+        "identifier",
+        0.0
+      ],
+      [
+        "modification",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "permitted",
+        "identifier",
+        0.0
+      ],
+      [
+        "provided",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "following",
+        "identifier",
+        0.0
+      ],
+      [
+        "conditions",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "met",
+        "identifier",
+        0.0
+      ],
+      [
+        "Redistributions",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "source",
+        "identifier",
+        0.0
+      ],
+      [
+        "code",
+        "identifier",
+        0.0
+      ],
+      [
+        "must",
+        "identifier",
+        0.0
+      ],
+      [
+        "retain",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "above",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "notice",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "list",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "conditions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "following",
+        "identifier",
+        0.0
+      ],
+      [
+        "disclaimer",
+        "identifier",
+        0.138542917120809
+      ],
+      [
+        "Redistributions",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "binary",
+        "identifier",
+        0.0
+      ],
+      [
+        "form",
+        "identifier",
+        0.0
+      ],
+      [
+        "must",
+        "identifier",
+        0.0
+      ],
+      [
+        "reproduce",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "above",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "notice",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "list",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "conditions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "following",
+        "identifier",
+        0.0
+      ],
+      [
+        "disclaimer",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "documentation",
+        "identifier",
+        0.0
+      ],
+      [
+        "andor",
+        "identifier",
+        0.0
+      ],
+      [
+        "other",
+        "identifier",
+        0.03017113800862707
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "provided",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "Neither",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "ThoughtWorks",
+        "identifier",
+        0.0
+      ],
+      [
+        "Inc",
+        "identifier",
+        0.0
+      ],
+      [
+        "CruiseControl",
+        "identifier",
+        0.0
+      ],
+      [
+        "nor",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "names",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "its",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "be",
+        "identifier",
+        0.0
+      ],
+      [
+        "used",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "endorse",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "promote",
+        "identifier",
+        0.0
+      ],
+      [
+        "products",
+        "identifier",
+        0.0
+      ],
+      [
+        "derived",
+        "identifier",
+        0.0
+      ],
+      [
+        "from",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.4860701022679309
+      ],
+      [
+        "without",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "prior",
+        "identifier",
+        0.0
+      ],
+      [
+        "written",
+        "identifier",
+        0.0
+      ],
+      [
+        "permission",
+        "identifier",
+        0.0
+      ],
+      [
+        "THIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "SOFTWARE",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "PROVIDED",
+        "identifier",
+        0.0
+      ],
+      [
+        "BY",
+        "identifier",
+        0.0
+      ],
+      [
+        "THE",
+        "identifier",
+        0.0
+      ],
+      [
+        "COPYRIGHT",
+        "identifier",
+        0.0
+      ],
+      [
+        "HOLDERS",
+        "identifier",
+        0.0
+      ],
+      [
+        "AND",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONTRIBUTORS",
+        "identifier",
+        0.0
+      ],
+      [
+        "AS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "AND",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "EXPRESS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "IMPLIED",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "INCLUDING",
+        "identifier",
+        0.0
+      ],
+      [
+        "BUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOT",
+        "identifier",
+        0.0
+      ],
+      [
+        "LIMITED",
+        "identifier",
+        0.19697646548289205
+      ],
+      [
+        "TO",
+        "identifier",
+        0.0
+      ],
+      [
+        "THE",
+        "identifier",
+        0.0
+      ],
+      [
+        "IMPLIED",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "MERCHANTABILITY",
+        "identifier",
+        0.0
+      ],
+      [
+        "AND",
+        "identifier",
+        0.0
+      ],
+      [
+        "FITNESS",
+        "identifier",
+        0.0
+      ],
+      [
+        "FOR",
+        "syntax",
+        0.0
+      ],
+      [
+        "A",
+        "identifier",
+        0.0
+      ],
+      [
+        "PARTICULAR",
+        "identifier",
+        0.0
+      ],
+      [
+        "PURPOSE",
+        "identifier",
+        0.0
+      ],
+      [
+        "ARE",
+        "identifier",
+        0.0
+      ],
+      [
+        "DISCLAIMED",
+        "identifier",
+        0.0
+      ],
+      [
+        "IN",
+        "identifier",
+        0.0
+      ],
+      [
+        "NO",
+        "identifier",
+        0.0
+      ],
+      [
+        "EVENT",
+        "identifier",
+        0.0
+      ],
+      [
+        "SHALL",
+        "identifier",
+        0.0
+      ],
+      [
+        "THE",
+        "identifier",
+        0.0
+      ],
+      [
+        "REGENTS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONTRIBUTORS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BE",
+        "identifier",
+        0.0
+      ],
+      [
+        "LIABLE",
+        "identifier",
+        0.0
+      ],
+      [
+        "FOR",
+        "syntax",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "DIRECT",
+        "identifier",
+        0.0
+      ],
+      [
+        "INDIRECT",
+        "identifier",
+        0.0
+      ],
+      [
+        "INCIDENTAL",
+        "identifier",
+        0.0
+      ],
+      [
+        "SPECIAL",
+        "identifier",
+        0.0
+      ],
+      [
+        "EXEMPLARY",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONSEQUENTIAL",
+        "identifier",
+        0.0
+      ],
+      [
+        "DAMAGESINCLUDING",
+        "identifier",
+        0.0
+      ],
+      [
+        "BUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOT",
+        "identifier",
+        0.0
+      ],
+      [
+        "LIMITED",
+        "identifier",
+        0.0
+      ],
+      [
+        "TO",
+        "identifier",
+        0.0
+      ],
+      [
+        "PROCUREMENT",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "SUBSTITUTE",
+        "identifier",
+        0.0
+      ],
+      [
+        "GOODS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "SERVICES",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOSS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "USE",
+        "identifier",
+        0.0
+      ],
+      [
+        "DATA",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "PROFITS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "BUSINESS",
+        "identifier",
+        0.0
+      ],
+      [
+        "INTERRUPTION",
+        "identifier",
+        0.0
+      ],
+      [
+        "HOWEVER",
+        "identifier",
+        0.0
+      ],
+      [
+        "CAUSED",
+        "identifier",
+        0.0
+      ],
+      [
+        "AND",
+        "identifier",
+        0.0
+      ],
+      [
+        "ON",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "THEORY",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "LIABILITY",
+        "identifier",
+        0.0
+      ],
+      [
+        "WHETHER",
+        "identifier",
+        0.0
+      ],
+      [
+        "IN",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONTRACT",
+        "identifier",
+        0.0
+      ],
+      [
+        "STRICT",
+        "identifier",
+        0.0
+      ],
+      [
+        "LIABILITY",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "TORTINCLUDING",
+        "identifier",
+        0.0
+      ],
+      [
+        "NEGLIGENCE",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "OTHERWISE",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.5233585427645906,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 209,
+    "syntax_count": 2,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      161,
+      162,
+      163,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184,
+      185,
+      186,
+      187,
+      188,
+      189,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      198,
+      199,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210
+    ],
+    "syntax_indices": [
+      148,
+      164
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.601422131061554
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

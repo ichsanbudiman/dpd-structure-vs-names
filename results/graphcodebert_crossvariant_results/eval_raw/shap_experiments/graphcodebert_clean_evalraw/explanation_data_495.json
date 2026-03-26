@@ -1,0 +1,1713 @@
+{
+  "sample_index": 495,
+  "sample_metadata": {
+    "original_text": "package org.jbehave.core.steps;\n\nimport java.lang.reflect.Method;\nimport java.lang.reflect.ParameterizedType;\nimport java.lang.reflect.Type;\nimport java.math.BigDecimal;\nimport java.math.BigInteger;\nimport java.text.DateFormat;\nimport java.text.DecimalFormat;\nimport java.text.DecimalFormatSymbols;\nimport java.text.NumberFormat;\nimport java.text.ParseException;\nimport java.text.SimpleDateFormat;\nimport java.util.ArrayList;\nimport java.util.Date;\nimport java.util.List;\nimport java.util.Locale;\nimport java.util.concurrent.CopyOnWriteArrayList;\nimport java.util.concurrent.atomic.AtomicInteger;\nimport java.util.concurrent.atomic.AtomicLong;\n\nimport org.apache.commons.lang.BooleanUtils;\nimport org.jbehave.core.configuration.MostUsefulConfiguration;\nimport org.jbehave.core.model.ExamplesTable;\nimport org.jbehave.core.model.ExamplesTableFactory;\n\nimport static java.util.Arrays.asList;\n\n/**\n * <p>\n * Facade responsible for converting parameter values to Java objects. It allows\n * the registration of several {@link ParameterConverter} instances, and the\n * first one that is found to matches the appropriate parameter type is used.\n * </p>\n * <p>\n * Converters for several Java types are provided out-of-the-box:\n * <ul>\n * <li>{@link ParameterConverters.NumberConverter NumberConverter}</li>\n * <li>{@link ParameterConverters.NumberListConverter NumberListConverter}</li>\n * <li>{@link ParameterConverters.StringListConverter StringListConverter}</li>\n * <li>{@link ParameterConverters.DateConverter DateConverter}</li>\n * <li>{@link ParameterConverters.ExamplesTableConverter ExamplesTableConverter}\n * </li>\n * <li>{@link ParameterConverters.MethodReturningConverter\n * MethodReturningConverter}</li>\n * </ul>\n * </p>\n */\npublic class ParameterConverters {\n\n    public static final StepMonitor DEFAULT_STEP_MONITOR = new SilentStepMonitor();\n    public static final Locale DEFAULT_NUMBER_FORMAT_LOCAL = Locale.ENGLISH;\n    public static final String DEFAULT_LIST_SEPARATOR = \",\";\n    public static final boolean DEFAULT_THREAD_SAFETY = true;\n\n    private static final String NEWLINES_PATTERN = \"(\\n)|(\\r\\n)\";\n    private static final String SYSTEM_NEWLINE = System.getProperty(\"line.separator\");\n    private static final String DEFAULT_TRUE_VALUE = \"true\";\n    private static final String DEFAULT_FALSE_VALUE = \"false\";\n\n    private final StepMonitor monitor;\n    private final List<ParameterConverter> converters;\n    private final boolean threadSafe;\n\n    /**\n     * Creates a non-thread-safe instance of ParameterConverters using default\n     * dependencies, a SilentStepMonitor, English as Locale and \",\" as list\n     * separator.\n     */\n    public ParameterConverters() {\n        this(DEFAULT_STEP_MONITOR);\n    }\n\n    /**\n     * Creates a ParameterConverters using given StepMonitor\n     * \n     * @param monitor the StepMonitor to use\n     */\n    public ParameterConverters(StepMonitor monitor) {\n        this(monitor, DEFAULT_NUMBER_FORMAT_LOCAL, DEFAULT_LIST_SEPARATOR, DEFAULT_THREAD_SAFETY);\n    }\n\n    /**\n     * Create a ParameterConverters with given thread-safety\n     * \n     * @param threadSafe the boolean flag to determine if access to\n     *            {@link ParameterConverter} should be thread-safe\n     */\n    public ParameterConverters(boolean threadSafe) {\n        this(DEFAULT_STEP_MONITOR, DEFAULT_NUMBER_FORMAT_LOCAL, DEFAULT_LIST_SEPARATOR, threadSafe);\n    }\n\n    /**\n     * Creates a ParameterConverters for the given StepMonitor, Locale, list\n     * separator and thread-safety. When selecting a listSeparator, please make\n     * sure that this character doesn't have a special meaning in your Locale\n     * (for instance \",\" is used as decimal separator in some Locale)\n     * \n     * @param monitor the StepMonitor reporting the conversions\n     * @param locale the Locale to use when reading numbers\n     * @param listSeparator the String to use as list separator\n     * @param threadSafe the boolean flag to determine if modification of\n     *            {@link ParameterConverter} should be thread-safe\n     */\n    public ParameterConverters(StepMonitor monitor, Locale locale, String listSeparator, boolean threadSafe) {\n        this(monitor, new ArrayList<ParameterConverter>(), threadSafe);\n        this.addConverters(defaultConverters(locale, listSeparator));\n    }\n\n    private ParameterConverters(StepMonitor monitor, List<ParameterConverter> converters, boolean threadSafe) {\n        this.monitor = monitor;\n        this.threadSafe = threadSafe;\n        this.converters = (threadSafe ? new CopyOnWriteArrayList<ParameterConverter>(converters)\n                : new ArrayList<ParameterConverter>(converters));\n    }\n\n    protected ParameterConverter[] defaultConverters(Locale locale, String listSeparator) {\n        String escapedListSeparator = escapeRegexPunctuation(listSeparator);\n        ParameterConverter[] defaultConverters = { new BooleanConverter(),\n                new NumberConverter(NumberFormat.getInstance(locale)),\n                new NumberListConverter(NumberFormat.getInstance(locale), escapedListSeparator),\n                new StringListConverter(escapedListSeparator), new DateConverter(),\n                new ExamplesTableConverter(new ExamplesTableFactory(this)) };\n        return defaultConverters;\n    }\n\n    // TODO : This is a duplicate from RegExpPrefixCapturing\n    private String escapeRegexPunctuation(String matchThis) {\n        return matchThis.replaceAll(\"([\\\\[\\\\]\\\\{\\\\}\\\\?\\\\^\\\\.\\\\*\\\\(\\\\)\\\\+\\\\\\\\])\", \"\\\\\\\\$1\");\n    }\n\n    public ParameterConverters addConverters(ParameterConverter... converters) {\n        return addConverters(asList(converters));\n    }\n\n    public ParameterConverters addConverters(List<ParameterConverter> converters) {\n        this.converters.addAll(0, converters);\n        return this;\n    }\n\n    public Object convert(String value, Type type) {\n\n        // check if any converters accepts type\n        for (ParameterConverter converter : converters) {\n            if (converter.accept(type)) {\n                Object converted = converter.convertValue(value, type);\n                monitor.convertedValueOfType(value, type, converted, converter.getClass());\n                return converted;\n            }\n        }\n\n        if (type == String.class) {\n            return replaceNewlinesWithSystemNewlines(value);\n        }\n\n        throw new ParameterConvertionFailed(\"No parameter converter for \" + type);\n    }\n\n    private Object replaceNewlinesWithSystemNewlines(String value) {\n        return value.replaceAll(NEWLINES_PATTERN, SYSTEM_NEWLINE);\n    }\n\n    public ParameterConverters newInstanceAdding(ParameterConverter converter) {\n        List<ParameterConverter> convertersForNewInstance = new ArrayList<ParameterConverter>(converters);\n        convertersForNewInstance.add(converter);\n        return new ParameterConverters(monitor, convertersForNewInstance, threadSafe);\n    }\n\n    public static interface ParameterConverter {\n\n        boolean accept(Type type);\n\n        Object convertValue(String value, Type type);\n\n    }\n\n    @SuppressWarnings(\"serial\")\n    public static class ParameterConvertionFailed extends RuntimeException {\n\n        public ParameterConvertionFailed(String message) {\n            super(message);\n        }\n\n        public ParameterConvertionFailed(String message, Throwable cause) {\n            super(message, cause);\n        }\n    }\n\n    /**\n     * <p>\n     * Converts values to numbers, supporting any subclass of {@link Number}\n     * (including generic Number type), and it unboxed counterpart, using a\n     * {@link NumberFormat} to parse to a {@link Number} and to convert it to a\n     * specific number type:\n     * <ul>\n     * <li>Byte, byte: {@link Number#byteValue()}</li>\n     * <li>Short, short: {@link Number#shortValue()}</li>\n     * <li>Integer, int: {@link Number#intValue()}</li>\n     * <li>Float, float: {@link Number#floatValue()}</li>\n     * <li>Long, long: {@link Number#longValue()}</li>\n     * <li>Double, double: {@link Number#doubleValue()}</li>\n     * <li>BigInteger: {@link BigInteger#valueOf(Long)}</li>\n     * <li>BigDecimal: {@link BigDecimal#valueOf(Double)}</li></li>\n     * </ul>\n     * If no number format is provided, it defaults to\n     * {@link NumberFormat#getInstance(Locale.ENGLISH)}.\n     * <p>\n     * The localized instance {@link NumberFormat#getInstance(Locale)} can be\n     * used to convert numbers in specific locales.\n     * </p>\n     */\n    public static class NumberConverter implements ParameterConverter {\n        private static List<Class<?>> primitiveTypes = asList(new Class<?>[] { byte.class, short.class, int.class,\n                float.class, long.class, double.class });\n\n        private final NumberFormat numberFormat;\n        private ThreadLocal<NumberFormat> threadLocalNumberFormat = new ThreadLocal<NumberFormat>();\n\n        public NumberConverter() {\n            this(NumberFormat.getInstance(DEFAULT_NUMBER_FORMAT_LOCAL));\n        }\n\n        public NumberConverter(NumberFormat numberFormat) {\n            synchronized (this) {\n                this.numberFormat = numberFormat;\n                this.threadLocalNumberFormat.set((NumberFormat) this.numberFormat.clone());\n            }\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof Class<?>) {\n                return Number.class.isAssignableFrom((Class<?>) type) || primitiveTypes.contains(type);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            try {\n                Number n = numberFormat().parse(value);\n                if (type == Byte.class || type == byte.class) {\n                    return n.byteValue();\n                } else if (type == Short.class || type == short.class) {\n                    return n.shortValue();\n                } else if (type == Integer.class || type == int.class) {\n                    return n.intValue();\n                } else if (type == Float.class || type == float.class) {\n                    return n.floatValue();\n                } else if (type == Long.class || type == long.class) {\n                    return n.longValue();\n                } else if (type == Double.class || type == double.class) {\n                    return n.doubleValue();\n                } else if (type == BigInteger.class) {\n                    return BigInteger.valueOf(n.longValue());\n                } else if (type == BigDecimal.class) {\n                    return new BigDecimal(canonicalize(value));\n                } else if (type == AtomicInteger.class) {\n                    return new AtomicInteger(Integer.parseInt(value));\n                } else if (type == AtomicLong.class) {\n                    return new AtomicLong(Long.parseLong(value));\n                } else {\n                    return n;\n                }\n            } catch (NumberFormatException e) {\n                throw new ParameterConvertionFailed(value, e);\n            } catch (ParseException e) {\n                throw new ParameterConvertionFailed(value, e);\n            }\n        }\n\n        /**\n         * Return NumberFormat instance with preferred locale threadsafe\n         * \n         * @return A threadlocal version of original NumberFormat instance\n         */\n        private NumberFormat numberFormat() {\n            if (threadLocalNumberFormat.get() == null) {\n                synchronized (this) {\n                    threadLocalNumberFormat.set((NumberFormat) numberFormat.clone());\n                }\n            }\n            return threadLocalNumberFormat.get();\n        }\n\n        /**\n         * Canonicalize a number representation to a format suitable for the\n         * {@link BigDecimal(String)} constructor, taking into account the\n         * settings of the currently configured DecimalFormat.\n         * \n         * @param value a localized number value\n         * @return A canonicalized string value suitable for consumption by\n         *         BigDecimal\n         */\n        private String canonicalize(String value) {\n            char decimalPointSeparator = '.'; // default\n            char minusSign = '-'; // default\n            String rxNotDigits = \"[^0-9]\";\n            StringBuilder builder = new StringBuilder(value.length());\n\n            // override defaults according to numberFormat's settings\n            if (numberFormat() instanceof DecimalFormat) {\n                DecimalFormatSymbols decimalFormatSymbols = ((DecimalFormat) numberFormat()).getDecimalFormatSymbols();\n                minusSign = decimalFormatSymbols.getMinusSign();\n                decimalPointSeparator = decimalFormatSymbols.getDecimalSeparator();\n            }\n\n            value = value.trim();\n            int decimalPointPosition = value.lastIndexOf(decimalPointSeparator);\n            boolean isNegative = value.charAt(0) == minusSign;\n\n            if (isNegative) {\n                builder.append('-'); // fixed \"-\" for BigDecimal constructur\n            }\n\n            if (decimalPointPosition != -1) {\n                String sf = value.substring(0, decimalPointPosition).replaceAll(rxNotDigits, \"\");\n                String dp = value.substring(decimalPointPosition + 1).replaceAll(rxNotDigits, \"\");\n\n                builder.append(sf);\n                builder.append('.'); // fixed \".\" for BigDecimal constructor\n                builder.append(dp);\n\n            } else {\n                builder.append(value.replaceAll(rxNotDigits, \"\"));\n            }\n            return builder.toString();\n        }\n    }\n\n    /**\n     * Converts value to list of numbers. Splits value to a list, using an\n     * injectable value separator (defaulting to \",\") and converts each element\n     * of list via the {@link NumberConverter}, using the {@link NumberFormat}\n     * provided (defaulting to {@link NumberFormat#getInstance(Locale.ENGLISH)}\n     * ).\n     */\n    public static class NumberListConverter implements ParameterConverter {\n\n        private final NumberConverter numberConverter;\n        private final String valueSeparator;\n\n        public NumberListConverter() {\n            this(NumberFormat.getInstance(DEFAULT_NUMBER_FORMAT_LOCAL), DEFAULT_LIST_SEPARATOR);\n        }\n\n        /**\n         * @param numberFormat Specific NumberFormat to use.\n         * @param valueSeparator A regexp to use as list separate\n         */\n        public NumberListConverter(NumberFormat numberFormat, String valueSeparator) {\n            this.numberConverter = new NumberConverter(numberFormat);\n            this.valueSeparator = valueSeparator;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof ParameterizedType) {\n                Type rawType = rawType(type);\n                Type argumentType = argumentType(type);\n                return List.class.isAssignableFrom((Class<?>) rawType)\n                        && Number.class.isAssignableFrom((Class<?>) argumentType);\n            }\n            return false;\n        }\n\n        private Type rawType(Type type) {\n            return ((ParameterizedType) type).getRawType();\n        }\n\n        private Type argumentType(Type type) {\n            return ((ParameterizedType) type).getActualTypeArguments()[0];\n        }\n\n        @SuppressWarnings(\"unchecked\")\n        public Object convertValue(String value, Type type) {\n            Class<? extends Number> argumentType = (Class<? extends Number>) argumentType(type);\n            List<String> values = trim(asList(value.split(valueSeparator)));\n            List<Number> numbers = new ArrayList<Number>();\n            for (String numberValue : values) {\n                numbers.add((Number) numberConverter.convertValue(numberValue, argumentType));\n            }\n            return numbers;\n        }\n\n    }\n\n    /**\n     * Converts value to list of String. Splits value to a list, using an\n     * injectable value separator (defaults to \",\") and trimming each element of\n     * the list.\n     */\n    public static class StringListConverter implements ParameterConverter {\n\n        private String valueSeparator;\n\n        public StringListConverter() {\n            this(DEFAULT_LIST_SEPARATOR);\n        }\n\n        /**\n         * @param numberFormat Specific NumberFormat to use.\n         * @param valueSeparator A regexp to use as list separate\n         */\n        public StringListConverter(String valueSeparator) {\n            this.valueSeparator = valueSeparator;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof ParameterizedType) {\n                ParameterizedType parameterizedType = (ParameterizedType) type;\n                Type rawType = parameterizedType.getRawType();\n                Type argumentType = parameterizedType.getActualTypeArguments()[0];\n                return List.class.isAssignableFrom((Class<?>) rawType)\n                        && String.class.isAssignableFrom((Class<?>) argumentType);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            if (value.trim().length() == 0)\n                return asList();\n            return trim(asList(value.split(valueSeparator)));\n        }\n\n    }\n\n    public static List<String> trim(List<String> values) {\n        List<String> trimmed = new ArrayList<String>();\n        for (String value : values) {\n            trimmed.add(value.trim());\n        }\n        return trimmed;\n    }\n\n    /**\n     * Parses value to a {@link Date} using an injectable {@link DateFormat}\n     * (defaults to <b>new SimpleDateFormat(\"dd/MM/yyyy\")</b>)\n     */\n    public static class DateConverter implements ParameterConverter {\n\n        public static final DateFormat DEFAULT_FORMAT = new SimpleDateFormat(\"dd/MM/yyyy\");\n\n        private final DateFormat dateFormat;\n\n        public DateConverter() {\n            this(DEFAULT_FORMAT);\n        }\n\n        public DateConverter(DateFormat dateFormat) {\n            this.dateFormat = dateFormat;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof Class<?>) {\n                return Date.class.isAssignableFrom((Class<?>) type);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            try {\n                return dateFormat.parse(value);\n            } catch (ParseException e) {\n                throw new ParameterConvertionFailed(\"Failed to convert value \"\n                        + value\n                        + \" with date format \"\n                        + (dateFormat instanceof SimpleDateFormat ? ((SimpleDateFormat) dateFormat).toPattern()\n                                : dateFormat), e);\n            }\n        }\n\n    }\n\n    public static class BooleanConverter implements ParameterConverter {\n        private String trueValue;\n        private String falseValue;\n\n        public BooleanConverter() {\n            this(DEFAULT_TRUE_VALUE, DEFAULT_FALSE_VALUE);\n        }\n\n        public BooleanConverter(String trueValue, String falseValue) {\n            this.trueValue = trueValue;\n            this.falseValue = falseValue;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof Class<?>) {\n                return Boolean.class.isAssignableFrom((Class<?>) type);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            return BooleanUtils.toBoolean(value, trueValue, falseValue);\n        }\n    }\n\n    public static class BooleanListConverter implements ParameterConverter {\n        private final BooleanConverter booleanConverter;\n        private String valueSeparator;\n\n        public BooleanListConverter() {\n            this(DEFAULT_LIST_SEPARATOR, DEFAULT_TRUE_VALUE, DEFAULT_FALSE_VALUE);\n        }\n\n        public BooleanListConverter(String valueSeparator) {\n            this(valueSeparator, DEFAULT_TRUE_VALUE, DEFAULT_FALSE_VALUE);\n        }\n\n        public BooleanListConverter(String valueSeparator, String trueValue, String falseValue) {\n            this.valueSeparator = valueSeparator;\n            booleanConverter = new BooleanConverter(trueValue, falseValue);\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof ParameterizedType) {\n                Type rawType = rawType(type);\n                Type argumentType = argumentType(type);\n                return List.class.isAssignableFrom((Class<?>) rawType)\n                        && Boolean.class.isAssignableFrom((Class<?>) argumentType);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            List<String> values = trim(asList(value.split(valueSeparator)));\n            List<Boolean> booleans = new ArrayList<Boolean>();\n\n            for (String booleanValue : values) {\n                booleans.add((Boolean) booleanConverter.convertValue(booleanValue, type));\n            }\n            return booleans;\n        }\n\n        private Type rawType(Type type) {\n            return ((ParameterizedType) type).getRawType();\n        }\n\n        private Type argumentType(Type type) {\n            return ((ParameterizedType) type).getActualTypeArguments()[0];\n        }\n    }\n\n    /**\n     * Parses value to any {@link Enum}\n     */\n    public static class EnumConverter implements ParameterConverter {\n\n        public boolean accept(Type type) {\n            if (type instanceof Class<?>) {\n                return ((Class<?>) type).isEnum();\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            String typeClass = ((Class<?>) type).getName();\n            Class<?> enumClass = (Class<?>) type;\n            Method valueOfMethod = null;\n            try {\n                valueOfMethod = enumClass.getMethod(\"valueOf\", new Class[] { String.class });\n                return valueOfMethod.invoke(enumClass, new Object[] { value });\n            } catch (Exception e) {\n                throw new ParameterConvertionFailed(\"Failed to convert \" + value + \" for Enum \" + typeClass, e);\n            }\n        }\n    }\n\n    /**\n     * Parses value to list of the same {@link Enum}, using an injectable value\n     * separator (defaults to \",\") and trimming each element of the list.\n     */\n    public static class EnumListConverter implements ParameterConverter {\n        private final EnumConverter enumConverter;\n        private String valueSeparator;\n\n        public EnumListConverter() {\n            this(DEFAULT_LIST_SEPARATOR);\n        }\n\n        public EnumListConverter(String valueSeparator) {\n            this.enumConverter = new EnumConverter();\n            this.valueSeparator = valueSeparator;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof ParameterizedType) {\n                Type rawType = rawType(type);\n                Type argumentType = argumentType(type);\n                return List.class.isAssignableFrom((Class<?>) rawType) && enumConverter.accept(argumentType);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            Type argumentType = argumentType(type);\n            List<String> values = trim(asList(value.split(valueSeparator)));\n            List<Enum<?>> enums = new ArrayList<Enum<?>>();\n            for (String string : values) {\n                enums.add((Enum<?>) enumConverter.convertValue(string, argumentType));\n            }\n            return enums;\n        }\n\n        private Type rawType(Type type) {\n            return ((ParameterizedType) type).getRawType();\n        }\n\n        private Type argumentType(Type type) {\n            return ((ParameterizedType) type).getActualTypeArguments()[0];\n        }\n    }\n\n    /**\n     * Converts value to {@link ExamplesTable} using a\n     * {@link ExamplesTableFactory}.\n     */\n    public static class ExamplesTableConverter implements ParameterConverter {\n\n        private final ExamplesTableFactory factory;\n\n        public ExamplesTableConverter() {\n            this(new ExamplesTableFactory());\n        }\n\n        public ExamplesTableConverter(ExamplesTableFactory factory) {\n            this.factory = factory;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof Class<?>) {\n                return ExamplesTable.class.isAssignableFrom((Class<?>) type);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            return factory.createExamplesTable(value);\n        }\n\n    }\n\n    /**\n     * Invokes method on instance to return value.\n     */\n    public static class MethodReturningConverter implements ParameterConverter {\n        private Method method;\n        private Class<?> stepsType;\n        private InjectableStepsFactory stepsFactory;\n\n        public MethodReturningConverter(Method method, Object instance) {\n            this.method = method;\n            this.stepsType = instance.getClass();\n            this.stepsFactory = new InstanceStepsFactory(new MostUsefulConfiguration(), instance);\n        }\n\n        public MethodReturningConverter(Method method, Class<?> stepsType, InjectableStepsFactory stepsFactory) {\n            this.method = method;\n            this.stepsType = stepsType;\n            this.stepsFactory = stepsFactory;\n        }\n\n        public boolean accept(Type type) {\n            if (type instanceof Class<?>) {\n                return method.getReturnType().isAssignableFrom((Class<?>) type);\n            }\n            return false;\n        }\n\n        public Object convertValue(String value, Type type) {\n            try {\n                Object instance = instance();\n                return method.invoke(instance, value);\n            } catch (Exception e) {\n                throw new ParameterConvertionFailed(\"Failed to invoke method \" + method + \" with value \" + value\n                        + \" in \" + type, e);\n            }\n        }\n\n        private Object instance() {\n            return stepsFactory.createInstanceOfType(stepsType);\n        }\n\n    }\n}\n",
+    "training_variant": "clean",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-03T16:59:29.088504"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.7094668745994568,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.003909336868673563,
+      "Adapter": 0.004546354990452528,
+      "Builder": 0.03643026947975159,
+      "Decorator": 0.004350520670413971,
+      "Facade": 0.7094668745994568,
+      "FactoryMethod": 0.004591296426951885,
+      "Memento": 0.004111127927899361,
+      "None": 0.19491109251976013,
+      "Observer": 0.003140100510790944,
+      "Prototype": 0.002583299996331334,
+      "Proxy": 0.0130101153627038,
+      "Singleton": 0.007363454904407263,
+      "Visitor": 0.011586214415729046
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "steps",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Parameter",
+      "ized",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "math",
+      "Big",
+      "Dec",
+      "imal",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "math",
+      "Big",
+      "Integer",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Date",
+      "Format",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Dec",
+      "imal",
+      "Format",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Dec",
+      "imal",
+      "Format",
+      "Sy",
+      "mb",
+      "ols",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Number",
+      "Format",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Par",
+      "se",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Simple",
+      "Date",
+      "Format",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Date",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Loc",
+      "ale",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Copy",
+      "On",
+      "Write",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "atomic",
+      "At",
+      "omic",
+      "Integer",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "atomic",
+      "At",
+      "omic",
+      "Long",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "lang",
+      "Boo",
+      "lean",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "config",
+      "uration",
+      "Most",
+      "Use",
+      "ful",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "model",
+      "Examples",
+      "Table",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "be",
+      "have",
+      "core",
+      "model",
+      "Examples",
+      "Table",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġstatic",
+      "Ġjava",
+      "util",
+      "Ar",
+      "rays",
+      "as",
+      "List",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "p",
+      "Ċ",
+      "ĠFac",
+      "ade",
+      "Ġresponsible",
+      "Ġfor",
+      "Ġconverting",
+      "Ġparameter",
+      "Ġvalues",
+      "Ġto",
+      "ĠJava",
+      "Ġobjects",
+      "ĠIt",
+      "Ġallows",
+      "Ċ",
+      "Ġthe",
+      "Ġregistration",
+      "Ġof",
+      "Ġseveral",
+      "link",
+      "ĠParam",
+      "eter",
+      "Con",
+      "ver",
+      "ter",
+      "Ġinstances",
+      "Ġand",
+      "Ġthe",
+      "Ċ",
+      "Ġfirst",
+      "Ġone",
+      "Ġthat",
+      "Ġis",
+      "Ġfound",
+      "Ġto",
+      "Ġmatches",
+      "Ġthe",
+      "Ġappropriate",
+      "Ġparameter",
+      "Ġtype",
+      "Ġis",
+      "Ġused",
+      "Ċ",
+      "p",
+      "Ċ",
+      "p",
+      "Ċ",
+      "ĠConver",
+      "ters",
+      "Ġfor",
+      "Ġseveral",
+      "ĠJava",
+      "Ġtypes",
+      "Ġare",
+      "Ġprovided",
+      "Ġout",
+      "of",
+      "the",
+      "box",
+      "Ċ",
+      "ul",
+      "Ċ",
+      "li",
+      "link",
+      "ĠParam",
+      "eter",
+      "Con",
+      "ver",
+      "ters",
+      "Number",
+      "Con",
+      "ver",
+      "ter",
+      "ĠNumber",
+      "Con",
+      "ver",
+      "ter",
+      "li",
+      "Ċ",
+      "li",
+      "link",
+      "ĠParam",
+      "eter",
+      "Con",
+      "ver",
+      "ters",
+      "Number",
+      "List",
+      "Con",
+      "ver",
+      "ter",
+      "ĠNumber",
+      "List",
+      "Con",
+      "ver",
+      "ter",
+      "li",
+      "Ċ",
+      "li",
+      "link",
+      "ĠParam",
+      "eter",
+      "Con",
+      "ver",
+      "ters",
+      "String",
+      "List",
+      "Con",
+      "ver",
+      "ter",
+      "ĠString",
+      "List",
+      "Con",
+      "ver",
+      "ter",
+      "li",
+      "Ċ",
+      "li",
+      "link",
+      "ĠParam",
+      "eter",
+      "Con",
+      "ver",
+      "ters",
+      "Date",
+      "Con",
+      "ver",
+      "ter",
+      "ĠDate",
+      "Con",
+      "ver",
+      "ter",
+      "li",
+      "Ċ",
+      "li",
+      "link",
+      "ĠParam",
+      "eter",
+      "Con",
+      "ver",
+      "ters",
+      "Examples",
+      "Table",
+      "Con",
+      "ver",
+      "ter",
+      "ĠExamples",
+      "Table",
+      "Con",
+      "ver",
+      "ter",
+      "Ċ",
+      "li"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgjbehavecoresteps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.03166445299467704
+      },
+      {
+        "index": 3,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javalangreflectParameterizedType",
+        "type": "syntax",
+        "shap_value": 0.14607186134447994
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javalangreflectType",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javamathBigDecimal",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javamathBigInteger",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javatextDateFormat",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javatextDecimalFormat",
+        "type": "syntax",
+        "shap_value": 0.07528970673320244
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javatextDecimalFormatSymbols",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javatextNumberFormat",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javatextParseException",
+        "type": "syntax",
+        "shap_value": 0.1814663483487155
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.03166445299467708
+      },
+      {
+        "index": 23,
+        "token": "javatextSimpleDateFormat",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "javautilDate",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.06921604579234004
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "javautilLocale",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "javautilconcurrentCopyOnWriteArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "javautilconcurrentatomicAtomicInteger",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "javautilconcurrentatomicAtomicLong",
+        "type": "syntax",
+        "shap_value": 0.05613416136983166
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachecommonslangBooleanUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgjbehavecoreconfigurationMostUsefulConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgjbehavecoremodelExamplesTable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgjbehavecoremodelExamplesTableFactory",
+        "type": "identifier",
+        "shap_value": 0.1861828711040798
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "javautilArraysasList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "Facade",
+        "type": "identifier",
+        "shap_value": 0.20484915629913267
+      },
+      {
+        "index": 51,
+        "token": "responsible",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "converting",
+        "type": "identifier",
+        "shap_value": 0.055715614732695457
+      },
+      {
+        "index": 54,
+        "token": "parameter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "values",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "Java",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "objects",
+        "type": "identifier",
+        "shap_value": 0.03166445299467705
+      },
+      {
+        "index": 59,
+        "token": "It",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "allows",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "registration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "severallink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "ParameterConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "instances",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "first",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "found",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "matches",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "appropriate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "parameter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "type",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "used",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "p",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "Converters",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "several",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "Java",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "types",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "provided",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "outofthebox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "ul",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "lilink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "ParameterConvertersNumberConverter",
+        "type": "identifier",
+        "shap_value": 0.06932606269422606
+      },
+      {
+        "index": 95,
+        "token": "NumberConverterli",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "lilink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "ParameterConvertersNumberListConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "NumberListConverterli",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "lilink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "ParameterConvertersStringListConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "StringListConverterli",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "lilink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "ParameterConvertersDateConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "DateConverterli",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "lilink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "ParameterConvertersExamplesTableConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "ExamplesTableConverter",
+        "type": "identifier",
+        "shap_value": 0.18492749864938807
+      },
+      {
+        "index": 108,
+        "token": "li",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoresteps",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.03166445299467704
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectParameterizedType",
+        "syntax",
+        0.14607186134447994
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectType",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javamathBigDecimal",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javamathBigInteger",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javatextDateFormat",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javatextDecimalFormat",
+        "syntax",
+        0.07528970673320244
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javatextDecimalFormatSymbols",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javatextNumberFormat",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javatextParseException",
+        "syntax",
+        0.1814663483487155
+      ],
+      [
+        "import",
+        "syntax",
+        0.03166445299467708
+      ],
+      [
+        "javatextSimpleDateFormat",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilDate",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.06921604579234004
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilLocale",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentCopyOnWriteArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentatomicAtomicInteger",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentatomicAtomicLong",
+        "syntax",
+        0.05613416136983166
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonslangBooleanUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoreconfigurationMostUsefulConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoremodelExamplesTable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjbehavecoremodelExamplesTableFactory",
+        "identifier",
+        0.1861828711040798
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArraysasList",
+        "syntax",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "Facade",
+        "identifier",
+        0.20484915629913267
+      ],
+      [
+        "responsible",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "converting",
+        "identifier",
+        0.055715614732695457
+      ],
+      [
+        "parameter",
+        "identifier",
+        0.0
+      ],
+      [
+        "values",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "Java",
+        "identifier",
+        0.0
+      ],
+      [
+        "objects",
+        "identifier",
+        0.03166445299467705
+      ],
+      [
+        "It",
+        "identifier",
+        0.0
+      ],
+      [
+        "allows",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "registration",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "severallink",
+        "identifier",
+        0.0
+      ],
+      [
+        "ParameterConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "instances",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "first",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "found",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "matches",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "appropriate",
+        "identifier",
+        0.0
+      ],
+      [
+        "parameter",
+        "identifier",
+        0.0
+      ],
+      [
+        "type",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "used",
+        "identifier",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "p",
+        "identifier",
+        0.0
+      ],
+      [
+        "Converters",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "several",
+        "identifier",
+        0.0
+      ],
+      [
+        "Java",
+        "identifier",
+        0.0
+      ],
+      [
+        "types",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "provided",
+        "identifier",
+        0.0
+      ],
+      [
+        "outofthebox",
+        "identifier",
+        0.0
+      ],
+      [
+        "ul",
+        "identifier",
+        0.0
+      ],
+      [
+        "lilink",
+        "identifier",
+        0.0
+      ],
+      [
+        "ParameterConvertersNumberConverter",
+        "identifier",
+        0.06932606269422606
+      ],
+      [
+        "NumberConverterli",
+        "identifier",
+        0.0
+      ],
+      [
+        "lilink",
+        "identifier",
+        0.0
+      ],
+      [
+        "ParameterConvertersNumberListConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "NumberListConverterli",
+        "identifier",
+        0.0
+      ],
+      [
+        "lilink",
+        "identifier",
+        0.0
+      ],
+      [
+        "ParameterConvertersStringListConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "StringListConverterli",
+        "identifier",
+        0.0
+      ],
+      [
+        "lilink",
+        "identifier",
+        0.0
+      ],
+      [
+        "ParameterConvertersDateConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "DateConverterli",
+        "identifier",
+        0.0
+      ],
+      [
+        "lilink",
+        "identifier",
+        0.0
+      ],
+      [
+        "ParameterConvertersExamplesTableConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "ExamplesTableConverter",
+        "identifier",
+        0.18492749864938807
+      ],
+      [
+        "li",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.7326656564741991,
+    "syntax_shap_sum": 0.5915070295779237,
+    "identifier_count": 63,
+    "syntax_count": 46,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      39,
+      41,
+      43,
+      45,
+      49,
+      50,
+      51,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      40,
+      42,
+      44,
+      46,
+      47,
+      48,
+      52,
+      85
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Facade",
+    "correct": true,
+    "confidence": 0.7094668745994568
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": true
+  }
+}

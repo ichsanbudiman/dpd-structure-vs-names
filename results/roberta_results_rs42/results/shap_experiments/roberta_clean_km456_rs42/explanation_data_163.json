@@ -1,0 +1,1180 @@
+{
+  "sample_index": 163,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.emf.internal.cdo.object;\n\nimport org.eclipse.emf.cdo.CDONotification;\nimport org.eclipse.emf.cdo.common.model.EMFUtil;\nimport org.eclipse.emf.cdo.transaction.CDOTransaction;\nimport org.eclipse.emf.cdo.util.CDOUtil;\n\nimport org.eclipse.emf.internal.cdo.CDOObjectImpl;\nimport org.eclipse.emf.internal.cdo.bundle.OM;\n\nimport org.eclipse.net4j.util.om.trace.ContextTracer;\n\nimport org.eclipse.emf.common.notify.Adapter;\nimport org.eclipse.emf.common.notify.Notification;\nimport org.eclipse.emf.common.notify.Notifier;\nimport org.eclipse.emf.ecore.EReference;\nimport org.eclipse.emf.ecore.EStructuralFeature;\nimport org.eclipse.emf.ecore.InternalEObject;\nimport org.eclipse.emf.spi.cdo.CDOStore;\nimport org.eclipse.emf.spi.cdo.FSMUtil;\n\nimport java.util.List;\n\n\npublic class CDOLegacyAdapter extends CDOLegacyWrapper implements Adapter.Internal\n{\n  private static final ContextTracer TRACER = new ContextTracer(OM.DEBUG_OBJECT, CDOLegacyAdapter.class);\n\n  \n  public CDOLegacyAdapter(InternalEObject object)\n  {\n    super(object);\n\n    instance.eAdapters().add(this);\n    ((org.eclipse.emf.common.notify.impl.BasicNotifierImpl.EObservableAdapterList)instance.eAdapters())\n        .addListener(new AdapterListListener());\n  }\n\n  public void setTarget(Notifier newTarget)\n  {\n    instance = (InternalEObject)newTarget;\n  }\n\n  public void unsetTarget(Notifier oldTarget)\n  {\n    if (instance == oldTarget)\n    {\n      instance = null;\n    }\n  }\n\n  public Notifier getTarget()\n  {\n    return instance;\n  }\n\n  public boolean isAdapterForType(Object type)\n  {\n    return type == CDOLegacyAdapter.class;\n  }\n\n  public void notifyChanged(Notification msg)\n  {\n    if (msg.isTouch() || msg instanceof CDONotification)\n    {\n      return;\n    }\n\n    EStructuralFeature feature = (EStructuralFeature)msg.getFeature();\n    if (view == null || feature == null || !(view instanceof CDOTransaction))\n    {\n      return;\n    }\n\n    if (EMFUtil.isPersistent(feature))\n    {\n      int eventType = msg.getEventType();\n      int position = msg.getPosition();\n      Object oldValue = msg.getOldValue();\n      Object newValue = msg.getNewValue();\n\n      switch (eventType)\n      {\n      case Notification.SET:\n        notifySet(feature, position, oldValue, newValue);\n        break;\n\n      case Notification.UNSET:\n        notifyUnset(feature, oldValue);\n        break;\n\n      case Notification.MOVE:\n        notifyMove(feature, position, oldValue);\n        break;\n\n      case Notification.ADD:\n        notifyAdd(feature, position, newValue);\n        break;\n\n      case Notification.ADD_MANY:\n        notifyAddMany(feature, position, newValue);\n        break;\n\n      case Notification.REMOVE:\n        notifyRemove(feature, position);\n        break;\n\n      case Notification.REMOVE_MANY:\n        notifyRemoveMany(feature, oldValue);\n        break;\n      }\n\n      \n      instanceToRevisionContainment();\n    }\n  }\n\n  protected void notifySet(EStructuralFeature feature, int position, Object oldValue, Object newValue)\n  {\n    CDOStore store = view.getStore();\n    store.set(instance, feature, position, newValue);\n    if (feature instanceof EReference)\n    {\n      EReference reference = (EReference)feature;\n      if (reference.isContainment())\n      {\n        if (oldValue != null)\n        {\n          InternalEObject oldChild = (InternalEObject)oldValue;\n          setContainer(store, oldChild, null, 0);\n        }\n\n        if (newValue != null)\n        {\n          InternalEObject newChild = (InternalEObject)newValue;\n          setContainer(store, newChild, this, reference.getFeatureID());\n        }\n      }\n    }\n  }\n\n  protected void notifyUnset(EStructuralFeature feature, Object oldValue)\n  {\n    CDOStore store = view.getStore();\n    if (feature instanceof EReference)\n    {\n      EReference reference = (EReference)feature;\n      if (reference.isContainment())\n      {\n        @SuppressWarnings(\"unchecked\")\n        List<Object> list = (List<Object>)oldValue;\n        for (Object child : list)\n        {\n          if (child != null)\n          {\n            setContainer(store, (InternalEObject)child, null, 0);\n          }\n        }\n      }\n    }\n\n    store.unset(instance, feature);\n  }\n\n  protected void notifyMove(EStructuralFeature feature, int position, Object oldValue)\n  {\n    CDOStore store = view.getStore();\n    store.move(instance, feature, position, (Integer)oldValue);\n  }\n\n  protected void notifyAdd(EStructuralFeature feature, int position, Object newValue)\n  {\n    CDOStore store = view.getStore();\n    store.add(instance, feature, position, newValue);\n    if (newValue != null && feature instanceof EReference)\n    {\n      EReference reference = (EReference)feature;\n      if (reference.isContainment())\n      {\n        InternalEObject newChild = (InternalEObject)newValue;\n        setContainer(store, newChild, this, reference.getFeatureID());\n      }\n    }\n  }\n\n  protected void notifyAddMany(EStructuralFeature feature, int position, Object newValue)\n  {\n    CDOStore store = view.getStore();\n    int pos = position;\n    @SuppressWarnings(\"unchecked\")\n    List<Object> list = (List<Object>)newValue;\n    for (Object object : list)\n    {\n      store.add(instance, feature, pos++, object);\n      if (object != null && feature instanceof EReference)\n      {\n        EReference reference = (EReference)feature;\n        if (reference.isContainment())\n        {\n          InternalEObject newChild = (InternalEObject)object;\n          setContainer(store, newChild, this, reference.getFeatureID());\n        }\n      }\n    }\n  }\n\n  protected void notifyRemove(EStructuralFeature feature, int position)\n  {\n    CDOStore store = view.getStore();\n\n    Object oldChild = store.remove(instance, feature, position);\n    if (oldChild instanceof InternalEObject)\n    {\n      if (feature instanceof EReference)\n      {\n        EReference reference = (EReference)feature;\n        if (reference.isContainment())\n        {\n          InternalEObject oldChildEObject = (InternalEObject)oldChild;\n          setContainer(store, oldChildEObject, null, 0);\n        }\n      }\n    }\n  }\n\n  protected void notifyRemoveMany(EStructuralFeature feature, Object oldValue)\n  {\n    CDOStore store = view.getStore();\n\n    @SuppressWarnings(\"unchecked\")\n    List<Object> list = (List<Object>)oldValue;\n    for (int i = list.size() - 1; i >= 0; --i)\n    {\n      Object oldChild = store.remove(instance, feature, i);\n      if (oldChild instanceof InternalEObject)\n      {\n        if (feature instanceof EReference)\n        {\n          EReference reference = (EReference)feature;\n          if (reference.isContainment())\n          {\n            InternalEObject oldChildEObject = (InternalEObject)oldChild;\n            setContainer(store, oldChildEObject, null, 0);\n          }\n        }\n      }\n    }\n  }\n\n  private void setContainer(CDOStore store, InternalEObject object, InternalEObject container, int containingFeatureID)\n  {\n    if (object instanceof CDOObjectImpl)\n    {\n      \n      return;\n    }\n\n    if (FSMUtil.isTransient(CDOUtil.getCDOObject(object)))\n    {\n      \n      return;\n    }\n\n    store.setContainer(object, null, container, InternalEObject.EOPPOSITE_FEATURE_BASE - containingFeatureID);\n  }\n\n  \n  protected class AdapterListListener implements\n      org.eclipse.emf.common.notify.impl.BasicNotifierImpl.EObservableAdapterList.Listener\n  {\n    \n    public AdapterListListener()\n    {\n    }\n\n    public void added(Notifier notifier, Adapter adapter)\n    {\n      if (TRACER.isEnabled())\n      {\n        TRACER.format(\"Added : {0} to {1} \", adapter, CDOLegacyAdapter.this); \n      }\n\n      if (!FSMUtil.isTransient(CDOLegacyAdapter.this))\n      {\n        cdoView().handleAddAdapter(CDOLegacyAdapter.this, adapter);\n      }\n    }\n\n    public void removed(Notifier notifier, Adapter adapter)\n    {\n      if (TRACER.isEnabled())\n      {\n        TRACER.format(\"Removed : {0} from {1} \", adapter, CDOLegacyAdapter.this); \n      }\n\n      if (!FSMUtil.isTransient(CDOLegacyAdapter.this))\n      {\n        cdoView().handleRemoveAdapter(CDOLegacyAdapter.this, adapter);\n      }\n    }\n  }\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T07:09:04.515202"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.25368425250053406,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.009531842544674873,
+      "Adapter": 0.25368425250053406,
+      "Builder": 0.14573480188846588,
+      "Decorator": 0.003120905254036188,
+      "Facade": 0.04348881542682648,
+      "FactoryMethod": 0.10473787784576416,
+      "Memento": 0.040533095598220825,
+      "None": 0.002629416761919856,
+      "Observer": 0.028377648442983627,
+      "Prototype": 0.01609775610268116,
+      "Proxy": 0.17753377556800842,
+      "Singleton": 0.06421742588281631,
+      "Visitor": 0.11031237244606018
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "internal",
+      "c",
+      "do",
+      "object",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "CD",
+      "ON",
+      "ot",
+      "ification",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "common",
+      "model",
+      "EM",
+      "F",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "trans",
+      "action",
+      "CD",
+      "OT",
+      "rans",
+      "action",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "util",
+      "CD",
+      "OU",
+      "til",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "internal",
+      "c",
+      "do",
+      "CD",
+      "O",
+      "Object",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "internal",
+      "c",
+      "do",
+      "b",
+      "undle",
+      "OM",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "net",
+      "4",
+      "j",
+      "util",
+      "om",
+      "trace",
+      "Context",
+      "Tr",
+      "acer",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Adapter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Not",
+      "ification",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Not",
+      "ifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "ER",
+      "ef",
+      "erence",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "E",
+      "Struct",
+      "ural",
+      "Feature",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "Internal",
+      "EO",
+      "b",
+      "ject",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "sp",
+      "i",
+      "c",
+      "do",
+      "CD",
+      "O",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "sp",
+      "i",
+      "c",
+      "do",
+      "FS",
+      "M",
+      "Ut",
+      "il",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "ĊĊ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠCD",
+      "OL",
+      "eg",
+      "acy",
+      "Adapter",
+      "Ġextends",
+      "ĠCD",
+      "OL",
+      "eg",
+      "acy",
+      "Wra",
+      "pper",
+      "Ġimplements",
+      "ĠAdapter",
+      "Internal",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠContext",
+      "Tr",
+      "acer",
+      "ĠTR",
+      "AC",
+      "ER",
+      "Ġnew",
+      "ĠContext",
+      "Tr",
+      "acer",
+      "OM",
+      "DEBUG",
+      "OB",
+      "JECT",
+      "ĠCD",
+      "OL",
+      "eg",
+      "acy",
+      "Adapter",
+      "class",
+      "ĊĊ",
+      "Ċ",
+      "Ġpublic",
+      "ĠCD",
+      "OL",
+      "eg",
+      "acy",
+      "Adapter",
+      "Internal",
+      "EO",
+      "b",
+      "ject",
+      "Ġobject",
+      "Ċ",
+      "Ċ",
+      "Ġsuper",
+      "object",
+      "ĊĊ",
+      "Ġinstance",
+      "e",
+      "Ad",
+      "apters",
+      "add",
+      "this",
+      "Ċ",
+      "org",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "impl",
+      "Basic",
+      "Not",
+      "ifier",
+      "Impl",
+      "EO",
+      "bs",
+      "erv",
+      "able",
+      "Adapter",
+      "List",
+      "instance",
+      "e",
+      "Ad",
+      "apters",
+      "Ċ",
+      "add",
+      "Listener",
+      "new",
+      "ĠAdapter",
+      "List",
+      "Listener",
+      "Ċ",
+      "ĊĊ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "Target",
+      "Not",
+      "ifier",
+      "Ġnew",
+      "Target",
+      "Ċ",
+      "Ċ",
+      "Ġinstance",
+      "Internal",
+      "EO",
+      "b",
+      "ject",
+      "new",
+      "Target",
+      "Ċ",
+      "ĊĊ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġun",
+      "set",
+      "Target"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipseemfinternalcdoobject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "orgeclipseemfcdoCDONotification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgeclipseemfcdocommonmodelEMFUtil",
+        "type": "identifier",
+        "shap_value": -0.010336946835758115
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgeclipseemfcdotransactionCDOTransaction",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipseemfcdoutilCDOUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipseemfinternalcdoCDOObjectImpl",
+        "type": "identifier",
+        "shap_value": 0.0034714941241686986
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipseemfinternalcdobundleOM",
+        "type": "identifier",
+        "shap_value": 0.02572162813618006
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsenet4jutilomtraceContextTracer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipseemfcommonnotifyAdapter",
+        "type": "identifier",
+        "shap_value": 0.004704127864553432
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipseemfcommonnotifyNotification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipseemfcommonnotifyNotifier",
+        "type": "identifier",
+        "shap_value": 0.012970504225878692
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipseemfecoreEReference",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipseemfecoreEStructuralFeature",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipseemfecoreInternalEObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipseemfspicdoCDOStore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipseemfspicdoFSMUtil",
+        "type": "identifier",
+        "shap_value": -0.008117270748614024
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "CDOLegacyAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "CDOLegacyWrapper",
+        "type": "identifier",
+        "shap_value": 0.01780849092361947
+      },
+      {
+        "index": 39,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "AdapterInternal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "ContextTracer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "TRACER",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "ContextTracerOMDEBUGOBJECT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "CDOLegacyAdapterclass",
+        "type": "identifier",
+        "shap_value": 0.006595918467130476
+      },
+      {
+        "index": 49,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "CDOLegacyAdapterInternalEObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "superobject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "instanceeAdaptersaddthis",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "orgeclipseemfcommonnotifyimplBasicNotifierImplEObservableAdapterListinstanceeAdapters",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "addListenernew",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "AdapterListListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "setTargetNotifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "newTarget",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "instanceInternalEObjectnewTarget",
+        "type": "identifier",
+        "shap_value": -0.004341604308669086
+      },
+      {
+        "index": 62,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "unsetTarget",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfinternalcdoobject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdoCDONotification",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdocommonmodelEMFUtil",
+        "identifier",
+        -0.010336946835758115
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdotransactionCDOTransaction",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdoutilCDOUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfinternalcdoCDOObjectImpl",
+        "identifier",
+        0.0034714941241686986
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfinternalcdobundleOM",
+        "identifier",
+        0.02572162813618006
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsenet4jutilomtraceContextTracer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyAdapter",
+        "identifier",
+        0.004704127864553432
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyNotification",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyNotifier",
+        "identifier",
+        0.012970504225878692
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEReference",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEStructuralFeature",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreInternalEObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfspicdoCDOStore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfspicdoFSMUtil",
+        "identifier",
+        -0.008117270748614024
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "CDOLegacyAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "CDOLegacyWrapper",
+        "identifier",
+        0.01780849092361947
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "AdapterInternal",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ContextTracer",
+        "identifier",
+        0.0
+      ],
+      [
+        "TRACER",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ContextTracerOMDEBUGOBJECT",
+        "identifier",
+        0.0
+      ],
+      [
+        "CDOLegacyAdapterclass",
+        "identifier",
+        0.006595918467130476
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "CDOLegacyAdapterInternalEObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "object",
+        "identifier",
+        0.0
+      ],
+      [
+        "superobject",
+        "identifier",
+        0.0
+      ],
+      [
+        "instanceeAdaptersaddthis",
+        "identifier",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyimplBasicNotifierImplEObservableAdapterListinstanceeAdapters",
+        "identifier",
+        0.0
+      ],
+      [
+        "addListenernew",
+        "identifier",
+        0.0
+      ],
+      [
+        "AdapterListListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setTargetNotifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "newTarget",
+        "identifier",
+        0.0
+      ],
+      [
+        "instanceInternalEObjectnewTarget",
+        "identifier",
+        -0.004341604308669086
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "unsetTarget",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.048476341848489604,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 34,
+    "syntax_count": 31,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      36,
+      38,
+      40,
+      44,
+      45,
+      47,
+      48,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      59,
+      60,
+      61,
+      64
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      33,
+      34,
+      35,
+      37,
+      39,
+      41,
+      42,
+      43,
+      46,
+      49,
+      57,
+      58,
+      62,
+      63
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Adapter",
+    "correct": true,
+    "confidence": 0.25368425250053406
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": true
+  }
+}

@@ -1,0 +1,1349 @@
+{
+  "sample_index": 949,
+  "sample_metadata": {
+    "original_text": "package jd.controlling.proxy;\n\nimport java.lang.reflect.Method;\nimport java.net.InetAddress;\nimport java.net.InetSocketAddress;\nimport java.net.Proxy;\nimport java.net.ProxySelector;\nimport java.net.SocketAddress;\nimport java.net.URI;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.prefs.Preferences;\n\nimport jd.controlling.IOEQ;\nimport jd.controlling.JSonWrapper;\nimport jd.plugins.Account;\nimport jd.plugins.DownloadLink;\nimport jd.plugins.PluginForHost;\n\nimport org.appwork.scheduler.DelayedRunnable;\nimport org.appwork.shutdown.ShutdownController;\nimport org.appwork.shutdown.ShutdownEvent;\nimport org.appwork.storage.config.JsonConfig;\n//import org.appwork.update.updateclient.UpdateHttpClientOptions;\n//import org.appwork.update.updateclient.UpdaterConstants;\nimport org.appwork.utils.Regex;\nimport org.appwork.utils.StringUtils;\nimport org.appwork.utils.event.DefaultEventListener;\nimport org.appwork.utils.event.DefaultEventSender;\nimport org.appwork.utils.logging.Log;\nimport org.appwork.utils.net.httpconnection.HTTPProxy;\nimport org.appwork.utils.net.httpconnection.HTTPProxyStorable;\nimport org.appwork.utils.net.httpconnection.HTTPProxyUtils;\nimport org.appwork.utils.os.CrossSystem;\nimport org.jdownloader.settings.GeneralSettings;\nimport org.jdownloader.settings.InternetConnectionSettings;\n\npublic class ProxyController {\n\n    private static final ProxyController              INSTANCE      = new ProxyController();\n\n    private ArrayList<ProxyInfo>                      proxies       = new ArrayList<ProxyInfo>();\n    private ArrayList<ProxyInfo>                      directs       = new ArrayList<ProxyInfo>();\n    private ProxyInfo                                 defaultproxy  = null;\n    private ProxyInfo                                 none          = null;\n\n    private DefaultEventSender<ProxyEvent<ProxyInfo>> eventSender   = null;\n\n    private InternetConnectionSettings                config;\n\n    //private UpdateHttpClientOptions                   updaterConfig = null;\n\n    private GeneralSettings                           generalConfig = null;\n\n    private final Object                              LOCK          = new Object();\n\n    public static final ProxyController getInstance() {\n        return INSTANCE;\n    }\n\n    public DefaultEventSender<ProxyEvent<ProxyInfo>> getEventSender() {\n        return eventSender;\n    }\n\n    private ProxyController() {\n        eventSender = new DefaultEventSender<ProxyEvent<ProxyInfo>>();\n        /* init needed configs */\n        config = JsonConfig.create(InternetConnectionSettings.class);\n        generalConfig = JsonConfig.create(GeneralSettings.class);\n        //updaterConfig = JsonConfig.create(UpdateHttpClientOptions.class);\n        /* init our NONE proxy */\n        none = new ProxyInfo(HTTPProxy.NONE);\n        loadProxySettings();\n        ShutdownController.getInstance().addShutdownEvent(new ShutdownEvent() {\n\n            @Override\n            public void run() {\n                saveProxySettings();\n            }\n\n            @Override\n            public String toString() {\n                return \"ProxyController: save config\";\n            }\n        });\n\n        ShutdownController.getInstance().addShutdownEvent(new ShutdownEvent() {\n\n            @Override\n            public void run() {\n                exportUpdaterConfig();\n            }\n\n            @Override\n            public String toString() {\n                return \"ProxyController: export important settings to updaterConfig\";\n            }\n        });\n        eventSender.addListener(new DefaultEventListener<ProxyEvent<ProxyInfo>>() {\n            DelayedRunnable asyncSaving = new DelayedRunnable(IOEQ.TIMINGQUEUE, 5000l, 60000l) {\n\n                                            @Override\n                                            public void delayedrun() {\n                                                saveProxySettings();\n                                            }\n\n                                        };\n\n            public void onEvent(ProxyEvent<ProxyInfo> event) {\n                asyncSaving.resetAndStart();\n            }\n        });\n    }\n\n    private void exportUpdaterConfig() {\n        //updaterConfig.setConnectTimeout(generalConfig.getHttpConnectTimeout());\n        //updaterConfig.setReadTimeout(generalConfig.getHttpReadTimeout());\n        exportUpdaterProxy();\n    }\n\n    private void exportUpdaterProxy() {\n        ProxyInfo ldefaultproxy = defaultproxy;\n        if (ldefaultproxy != null && !ldefaultproxy.isNone()) {\n            HTTPProxyStorable storable = HTTPProxy.getStorable(ldefaultproxy);\n            //updaterConfig.setProxy(storable);\n        } else {\n            //updaterConfig.setProxy(null);\n        }\n    }\n\n    public static List<HTTPProxy> autoConfig() {\n        ArrayList<HTTPProxy> ret = new ArrayList<HTTPProxy>();\n        try {\n            if (CrossSystem.isWindows()) { return ProxyController.checkReg(); }\n            /* we enable systemproxies to query them for a test getPage */\n            System.setProperty(\"java.net.useSystemProxies\", \"true\");\n            List<Proxy> l = null;\n            try {\n                l = ProxySelector.getDefault().select(new URI(\"http://www.appwork.org\"));\n            } finally {\n                System.setProperty(\"java.net.useSystemProxies\", \"false\");\n            }\n            for (final Proxy p : l) {\n                final SocketAddress ad = p.address();\n                if (ad != null && ad instanceof InetSocketAddress) {\n                    final InetSocketAddress isa = (InetSocketAddress) ad;\n                    if (StringUtils.isEmpty(isa.getHostName())) {\n                        continue;\n                    }\n                    switch (p.type()) {\n                    case HTTP: {\n                        HTTPProxy pd = new HTTPProxy(HTTPProxy.TYPE.HTTP);\n                        pd.setHost(isa.getHostName());\n                        pd.setPort(isa.getPort());\n                        ret.add(pd);\n                    }\n                        break;\n                    case SOCKS: {\n                        HTTPProxy pd = new HTTPProxy(HTTPProxy.TYPE.SOCKS5);\n                        pd.setHost(isa.getHostName());\n                        pd.setPort(isa.getPort());\n                        ret.add(pd);\n                    }\n                        break;\n                    }\n                }\n            }\n        } catch (final Throwable e1) {\n            Log.exception(e1);\n        }\n        return ret;\n    }\n\n    private static byte[] toCstr(final String str) {\n        final byte[] result = new byte[str.length() + 1];\n        for (int i = 0; i < str.length(); i++) {\n            result[i] = (byte) str.charAt(i);\n        }\n        result[str.length()] = 0;\n        return result;\n    }\n\n    /**\n     * Checks windows registry for proxy settings\n     */\n    private static List<HTTPProxy> checkReg() {\n        ArrayList<HTTPProxy> ret = new ArrayList<HTTPProxy>();\n        try {\n            final Preferences userRoot = Preferences.userRoot();\n            final Class<?> clz = userRoot.getClass();\n            final Method openKey = clz.getDeclaredMethod(\"openKey\", byte[].class, int.class, int.class);\n            openKey.setAccessible(true);\n\n            final Method closeKey = clz.getDeclaredMethod(\"closeKey\", int.class);\n            closeKey.setAccessible(true);\n            final Method winRegQueryValue = clz.getDeclaredMethod(\"WindowsRegQueryValueEx\", int.class, byte[].class);\n            winRegQueryValue.setAccessible(true);\n\n            byte[] valb = null;\n            String val = null;\n            String key = null;\n            Integer handle = -1;\n\n            // Query Internet Settings for Proxy\n            key = \"Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\";\n            try {\n                handle = (Integer) openKey.invoke(userRoot, ProxyController.toCstr(key), 0x20019, 0x20019);\n                valb = (byte[]) winRegQueryValue.invoke(userRoot, handle.intValue(), ProxyController.toCstr(\"ProxyServer\"));\n                val = valb != null ? new String(valb).trim() : null;\n            } finally {\n                closeKey.invoke(Preferences.userRoot(), handle);\n            }\n            if (val != null) {\n                for (String vals : val.split(\";\")) {\n                    /* parse ip */\n                    String proxyurl = new Regex(vals, \"(\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.\\\\d+)\").getMatch(0);\n                    if (proxyurl == null) {\n                        /* parse domain name */\n                        proxyurl = new Regex(vals, \"=(.*?)($|:)\").getMatch(0);\n                    }\n                    final String port = new Regex(vals, \":(\\\\d+)\").getMatch(0);\n                    if (proxyurl != null) {\n                        if (vals.trim().contains(\"socks\")) {\n                            final int rPOrt = port != null ? Integer.parseInt(port) : 1080;\n                            HTTPProxy pd = new HTTPProxy(HTTPProxy.TYPE.SOCKS5);\n                            pd.setHost(proxyurl);\n                            pd.setPort(rPOrt);\n                            ret.add(pd);\n                        } else {\n                            final int rPOrt = port != null ? Integer.parseInt(port) : 8080;\n                            HTTPProxy pd = new HTTPProxy(HTTPProxy.TYPE.HTTP);\n                            pd.setHost(proxyurl);\n                            pd.setPort(rPOrt);\n                            ret.add(pd);\n                        }\n                    }\n                }\n            }\n        } catch (final Throwable e) {\n            Log.exception(e);\n        }\n        return ret;\n    }\n\n    private List<HTTPProxy> getAvailableDirects() {\n        List<InetAddress> ips = HTTPProxyUtils.getLocalIPs();\n        ArrayList<HTTPProxy> directs = new ArrayList<HTTPProxy>(ips.size());\n        if (ips.size() > 1) {\n            // we can use non if we have only one WAN ips anyway\n            for (InetAddress ip : ips) {\n                directs.add(new HTTPProxy(ip));\n            }\n        }\n        return directs;\n    }\n\n    private void saveProxySettings() {\n        ProxyInfo ldefaultproxy = defaultproxy;\n        {\n            /* use own scope */\n            ArrayList<ProxyData> ret = new ArrayList<ProxyData>(proxies.size());\n            ArrayList<ProxyInfo> lproxies = proxies;\n            for (ProxyInfo proxy : lproxies) {\n                ProxyData pd = proxy.toProxyData();\n                pd.setDefaultProxy(proxy == ldefaultproxy);\n                ret.add(pd);\n            }\n            config.setCustomProxyList(ret);\n        }\n        {\n            /* use own scope */\n            ArrayList<ProxyData> ret = new ArrayList<ProxyData>();\n            ArrayList<ProxyInfo> ldirects = directs;\n            for (ProxyInfo proxy : ldirects) {\n                ProxyData pd = proxy.toProxyData();\n                pd.setDefaultProxy(proxy == ldefaultproxy);\n                ret.add(pd);\n            }\n            config.setDirectGatewayList(ret);\n        }\n        config.setNoneDefault(none == ldefaultproxy);\n        config.setNoneRotationEnabled(none.isProxyRotationEnabled());\n    }\n\n    private List<HTTPProxy> restoreFromOldConfig() {\n        ArrayList<HTTPProxy> ret = new ArrayList<HTTPProxy>();\n        if (false) {//if (JSonWrapper.get(\"DOWNLOAD\").getBooleanProperty(UpdaterConstants.USE_PROXY, false)) {\n            /* import old http proxy settings */\n            final String host = \"\";//JSonWrapper.get(\"DOWNLOAD\").getStringProperty(UpdaterConstants.PROXY_HOST, \"\");\n            final int port = 8080;//JSonWrapper.get(\"DOWNLOAD\").getIntegerProperty(UpdaterConstants.PROXY_PORT, 8080);\n            final String user = \"\";//JSonWrapper.get(\"DOWNLOAD\").getStringProperty(UpdaterConstants.PROXY_USER, \"\");\n            final String pass = \"\";//JSonWrapper.get(\"DOWNLOAD\").getStringProperty(UpdaterConstants.PROXY_PASS, \"\");\n            if (!StringUtils.isEmpty(host)) {\n                final HTTPProxy pr = new HTTPProxy(HTTPProxy.TYPE.HTTP, host, port);\n                if (!StringUtils.isEmpty(user)) {\n                    pr.setUser(user);\n                }\n                if (!StringUtils.isEmpty(pass)) {\n                    pr.setPass(pass);\n                }\n                ret.add(pr);\n            }\n        }\n        if (false) {//JSonWrapper.get(\"DOWNLOAD\").getBooleanProperty(UpdaterConstants.USE_SOCKS, false)) {\n            /* import old socks5 settings */\n            final String user = \"\";//JSonWrapper.get(\"DOWNLOAD\").getStringProperty(UpdaterConstants.PROXY_USER_SOCKS, \"\");\n            final String pass = \"\";//JSonWrapper.get(\"DOWNLOAD\").getStringProperty(UpdaterConstants.PROXY_PASS_SOCKS, \"\");\n            final String host = \"\";//JSonWrapper.get(\"DOWNLOAD\").getStringProperty(UpdaterConstants.SOCKS_HOST, \"\");\n            final int port = 1080;//JSonWrapper.get(\"DOWNLOAD\").getIntegerProperty(UpdaterConstants.SOCKS_PORT, 1080);\n            if (!StringUtils.isEmpty(host)) {\n                final HTTPProxy pr = new HTTPProxy(HTTPProxy.TYPE.SOCKS5, host, port);\n                if (!StringUtils.isEmpty(user)) {\n                    pr.setUser(user);\n                }\n                if (!StringUtils.isEmpty(pass)) {\n                    pr.setPass(pass);\n                }\n                ret.add(pr);\n            }\n        }\n        return ret;\n    }\n\n    private void loadProxySettings() {\n        ProxyInfo newDefaultProxy = null;\n        boolean rotCheck = false;\n        ArrayList<ProxyInfo> proxies = new ArrayList<ProxyInfo>();\n        ArrayList<ProxyInfo> directs = new ArrayList<ProxyInfo>();\n        ArrayList<HTTPProxy> dupeCheck = new ArrayList<HTTPProxy>();\n        ProxyInfo proxy = null;\n        {\n            /* restore customs proxies */\n            /* use own scope */\n            ArrayList<ProxyData> ret = config.getCustomProxyList();\n            if (ret != null) {\n                /* config available */\n                restore: for (ProxyData proxyData : ret) {\n                    try {\n                        proxy = new ProxyInfo(proxyData);\n                        for (HTTPProxy p : dupeCheck) {\n                            if (p.sameProxy(proxy)) {\n                                /* proxy already got restored */\n                                continue restore;\n                            }\n                        }\n                        dupeCheck.add(proxy);\n                        proxies.add(proxy);\n                        if (proxyData.isDefaultProxy()) {\n                            newDefaultProxy = proxy;\n                        }\n                        if (proxy.isProxyRotationEnabled()) rotCheck = true;\n                    } catch (final Throwable e) {\n                        Log.exception(e);\n                    }\n                }\n            } else {\n                /* convert from old system */\n                List<HTTPProxy> reto = restoreFromOldConfig();\n                restore: for (HTTPProxy proxyData : reto) {\n                    try {\n                        proxy = new ProxyInfo(proxyData);\n                        for (HTTPProxy p : dupeCheck) {\n                            if (p.sameProxy(proxy)) {\n                                /* proxy already got restored */\n                                continue restore;\n                            }\n                        }\n                        dupeCheck.add(proxy);\n                        proxies.add(proxy);\n                        /* in old system we only had one possible proxy */\n                        newDefaultProxy = proxy;\n                        if (proxy.isProxyRotationEnabled()) rotCheck = true;\n                    } catch (final Throwable e) {\n                        Log.exception(e);\n                    }\n                }\n            }\n            /* import proxies from system properties */\n            List<HTTPProxy> sproxy = HTTPProxy.getFromSystemProperties();\n            restore: for (HTTPProxy proxyData : sproxy) {\n                try {\n                    proxy = new ProxyInfo(proxyData);\n                    for (HTTPProxy p : dupeCheck) {\n                        if (p.sameProxy(proxy)) {\n                            /* proxy already got restored */\n                            continue restore;\n                        }\n                    }\n                    dupeCheck.add(proxy);\n                    proxies.add(proxy);\n                    /* in old system we only had one possible proxy */\n                    newDefaultProxy = proxy;\n                    if (proxy.isProxyRotationEnabled()) rotCheck = true;\n                } catch (final Throwable e) {\n                    Log.exception(e);\n                }\n            }\n        }\n        {\n            /* use own scope */\n            List<HTTPProxy> availableDirects = getAvailableDirects();\n            ArrayList<ProxyData> ret = config.getDirectGatewayList();\n            if (ret != null) {\n                // restore directs\n                restore: for (ProxyData proxyData : ret) {\n                    /* check if the local IP is still avilable */\n                    try {\n                        proxy = new ProxyInfo(proxyData);\n                        for (HTTPProxy p : dupeCheck) {\n                            if (p.sameProxy(proxy)) {\n                                /* proxy already got restored */\n                                continue restore;\n                            }\n                        }\n                        boolean localIPAvailable = false;\n                        for (HTTPProxy p : availableDirects) {\n                            if (p.sameProxy(proxy)) {\n                                localIPAvailable = true;\n                                break;\n                            }\n                        }\n                        if (localIPAvailable == false) {\n                            /* local ip no longer available */\n                            continue restore;\n                        }\n                        dupeCheck.add(proxy);\n                        directs.add(proxy);\n                        if (proxyData.isDefaultProxy()) {\n                            newDefaultProxy = proxy;\n                        }\n                        if (proxy.isProxyRotationEnabled()) rotCheck = true;\n                    } catch (final Throwable e) {\n                        Log.exception(e);\n                    }\n                }\n            }\n        }\n\n        if (config.isNoneDefault()) {\n            /* check if the NONE Proxy is our default proxy */\n            if (newDefaultProxy != null) {\n                Log.L.severe(\"NONE default but already got different default?!\");\n            }\n            newDefaultProxy = none;\n        }\n        /* is NONE Proxy included in rotation */\n        none.setProxyRotationEnabled(config.isNoneRotationEnabled());\n        if (none.isProxyRotationEnabled()) rotCheck = true;\n        if (!rotCheck) {\n            // we need at least one rotation\n            none.setProxyRotationEnabled(true);\n            config.setNoneRotationEnabled(true);\n        }\n        if (newDefaultProxy == null || newDefaultProxy == none) config.setNoneDefault(true);\n        setDefaultProxy(newDefaultProxy);\n        /* set new proxies live */\n        this.directs = directs;\n        this.proxies = proxies;\n        eventSender.fireEvent(new ProxyEvent<ProxyInfo>(ProxyController.this, ProxyEvent.Types.REFRESH, null));\n    }\n\n    /**\n     * returns a copy of current proxy list\n     * \n     * @return\n     */\n    public ArrayList<ProxyInfo> getList() {\n        ArrayList<ProxyInfo> ret = new ArrayList<ProxyInfo>(directs.size() + proxies.size() + 1);\n        ret.add(none);\n        ret.addAll(directs);\n        ret.addAll(proxies);\n        return ret;\n    }\n\n    /**\n     * returns the default proxy for all normal browser activity as well as for\n     * premium usage\n     * \n     * @return\n     */\n    public ProxyInfo getDefaultProxy() {\n        return defaultproxy;\n    }\n\n    /**\n     * sets current default proxy\n     * \n     * @param def\n     */\n    public void setDefaultProxy(ProxyInfo def) {\n        if (def != null && defaultproxy == def) return;\n        if (def == null) {\n            defaultproxy = none;\n        } else {\n            defaultproxy = def;\n        }\n        eventSender.fireEvent(new ProxyEvent<ProxyInfo>(this, ProxyEvent.Types.REFRESH, null));\n        exportUpdaterProxy();\n    }\n\n    /**\n     * add proxy to proxylist in case its not in it yet\n     * \n     * @param proxy\n     */\n    public void addProxy(HTTPProxy proxy) {\n        if (proxy == null) return;\n        ProxyInfo ret = null;\n        synchronized (LOCK) {\n            ArrayList<ProxyInfo> nproxies = new ArrayList<ProxyInfo>(proxies);\n            for (ProxyInfo info : nproxies) {\n                /* duplicate check */\n                if (info.sameProxy(proxy)) return;\n            }\n            nproxies.add(ret = new ProxyInfo(proxy));\n            proxies = nproxies;\n        }\n        eventSender.fireEvent(new ProxyEvent<ProxyInfo>(this, ProxyEvent.Types.ADDED, ret));\n    }\n\n    public void addProxy(List<HTTPProxy> proxy) {\n        if (proxy == null || proxy.size() == 0) return;\n        int changes = 0;\n        synchronized (LOCK) {\n            ArrayList<ProxyInfo> nproxies = new ArrayList<ProxyInfo>(proxies);\n            changes = nproxies.size();\n            main: for (HTTPProxy newP : proxy) {\n                for (ProxyInfo info : nproxies) {\n                    /* duplicate check */\n                    if (info.sameProxy(newP)) continue main;\n                }\n                nproxies.add(new ProxyInfo(newP));\n            }\n            proxies = nproxies;\n            if (changes != nproxies.size()) changes = -1;\n        }\n        if (changes == -1) eventSender.fireEvent(new ProxyEvent<ProxyInfo>(this, ProxyEvent.Types.REFRESH, null));\n    }\n\n    /**\n     * enable/disable given proxy, enables none-proxy in case no proxy would be\n     * enabled anymore\n     * \n     * @param proxy\n     * @param enabled\n     */\n    public void setproxyRotationEnabled(ProxyInfo proxy, boolean enabled) {\n        if (proxy == null) return;\n        if (proxy.isProxyRotationEnabled() == enabled) return;\n        proxy.setProxyRotationEnabled(enabled);\n        eventSender.fireEvent(new ProxyEvent<ProxyInfo>(this, ProxyEvent.Types.REFRESH, null));\n    }\n\n    /** removes given proxy from proxylist */\n    public void remove(ProxyInfo proxy) {\n        if (proxy == null) return;\n        boolean removed = false;\n        synchronized (LOCK) {\n            ArrayList<ProxyInfo> nproxies = new ArrayList<ProxyInfo>(proxies);\n            if (nproxies.remove(proxy)) {\n                removed = true;\n                if (proxy == defaultproxy) {\n                    setDefaultProxy(none);\n                }\n            }\n            proxies = nproxies;\n        }\n        if (removed) eventSender.fireEvent(new ProxyEvent<ProxyInfo>(this, ProxyEvent.Types.REMOVED, proxy));\n    }\n\n    public ProxyInfo getProxyForDownload(DownloadLink link, Account acc, boolean byPassMaxSimultanDownload) {\n        PluginForHost plugin = link.getDefaultPlugin();\n        final String host = plugin.getHost();\n        final int maxactive = plugin.getMaxSimultanDownload(acc);\n        if (acc != null) {\n            /* an account must be used or waittime must be over */\n            /*\n             * only the default proxy may use accounts, to prevent accountblocks\n             * because of simultan ip's using it\n             */\n            ProxyInfo ldefaultProxy = defaultproxy;\n            int active = ldefaultProxy.activeDownloadsbyHosts(host);\n            if (byPassMaxSimultanDownload || active < maxactive) return ldefaultProxy;\n            return null;\n        }\n        if (none.isProxyRotationEnabled()) {\n            /* only use enabled proxies */\n            if (none.getHostBlockedTimeout(host) == null && none.getHostIPBlockTimeout(host) == null) {\n                /* active downloads must be less than allowed download */\n                int active = none.activeDownloadsbyHosts(host);\n                if (byPassMaxSimultanDownload || active < maxactive) return none;\n            }\n        }\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                if (info.getHostBlockedTimeout(host) == null && info.getHostIPBlockTimeout(host) == null) {\n                    /* active downloads must be less than allowed download */\n                    int active = info.activeDownloadsbyHosts(host);\n                    if (byPassMaxSimultanDownload || active < maxactive) return info;\n                }\n            }\n        }\n        ArrayList<ProxyInfo> lproxies = proxies;\n        for (ProxyInfo info : lproxies) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                if (info.getHostBlockedTimeout(host) == null && info.getHostIPBlockTimeout(host) == null) {\n                    /* active downloads must be less than allowed download */\n                    int active = info.activeDownloadsbyHosts(host);\n                    if (byPassMaxSimultanDownload || active < maxactive) return info;\n                }\n            }\n        }\n        return null;\n    }\n\n    public ProxyBlock getHostIPBlockTimeout(final String host) {\n        ProxyBlock ret = null;\n        if (none.isProxyRotationEnabled()) {\n            ret = none.getHostIPBlockTimeout(host);\n        }\n        if (ret == null) return null;\n        ArrayList<ProxyInfo> lproxies = proxies;\n        for (ProxyInfo info : lproxies) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                ProxyBlock ret2 = info.getHostIPBlockTimeout(host);\n                if (ret2 == null) {\n                    return null;\n                } else if (ret == null || ret2.getBlockedUntil() < ret.getBlockedUntil()) {\n                    ret = ret2;\n                }\n\n            }\n        }\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                ProxyBlock ret2 = info.getHostIPBlockTimeout(host);\n                if (ret2 == null) {\n                    return null;\n                } else if (ret == null || ret2.getBlockedUntil() < ret.getBlockedUntil()) {\n                    ret = ret2;\n                }\n            }\n        }\n        return ret;\n    }\n\n    /* optimize for speed */\n    public ProxyBlock getHostBlockedTimeout(final String host) {\n        ProxyBlock ret = null;\n        if (none.isProxyRotationEnabled()) {\n            ret = none.getHostBlockedTimeout(host);\n        }\n        if (ret == null) return null;\n        ArrayList<ProxyInfo> lproxies = proxies;\n        for (ProxyInfo info : lproxies) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                ProxyBlock ret2 = info.getHostBlockedTimeout(host);\n                if (ret2 == null) {\n                    return null;\n                } else if (ret == null || ret2.getBlockedUntil() < ret.getBlockedUntil()) {\n                    ret = ret2;\n                }\n\n            }\n        }\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                ProxyBlock ret2 = info.getHostBlockedTimeout(host);\n                if (ret2 == null) {\n                    return null;\n                } else if (ret == null || ret2.getBlockedUntil() < ret.getBlockedUntil()) {\n                    ret = ret2;\n                }\n            }\n        }\n        return ret;\n    }\n\n    public boolean hasIPBlock(final String host) {\n        if (none.isProxyRotationEnabled()) {\n            if (none.getHostIPBlockTimeout(host) != null) return true;\n        }\n        ArrayList<ProxyInfo> lproxies = proxies;\n        for (ProxyInfo info : lproxies) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                if (info.getHostIPBlockTimeout(host) != null) return true;\n            }\n        }\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                if (info.getHostIPBlockTimeout(host) != null) return true;\n            }\n        }\n        return false;\n    }\n\n    public boolean hasHostBlocked(final String host) {\n        if (none.isProxyRotationEnabled()) {\n            if (none.getHostBlockedTimeout(host) != null) return true;\n        }\n        ArrayList<ProxyInfo> lproxies = proxies;\n        for (ProxyInfo info : lproxies) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                if (info.getHostBlockedTimeout(host) != null) return true;\n            }\n        }\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            if (info.isProxyRotationEnabled()) {\n                /* only use enabled proxies */\n                if (info.getHostBlockedTimeout(host) != null) return true;\n            }\n        }\n        return false;\n    }\n\n    public void removeHostBlockedTimeout(final String host, boolean onlyLocal) {\n        none.removeHostBlockedWaittime(host);\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            info.removeHostBlockedWaittime(host);\n        }\n        if (!onlyLocal) {\n            ArrayList<ProxyInfo> lproxies = proxies;\n            for (ProxyInfo info : lproxies) {\n                // if (onlyLocal && info.getProxy().isRemote()) continue;\n                info.removeHostBlockedWaittime(host);\n            }\n        }\n    }\n\n    public void removeIPBlockTimeout(final String host, boolean onlyLocal) {\n        none.removeHostIPBlockTimeout(host);\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo info : ldirects) {\n            info.removeHostIPBlockTimeout(host);\n        }\n        if (!onlyLocal) {\n            ArrayList<ProxyInfo> lproxies = proxies;\n            for (ProxyInfo info : lproxies) {\n                info.removeHostIPBlockTimeout(host);\n            }\n        }\n    }\n\n    public boolean hasRotation() {\n        if (none.isProxyRotationEnabled()) return true;\n        ArrayList<ProxyInfo> ldirects = directs;\n        for (ProxyInfo pi : ldirects) {\n            if (pi.isProxyRotationEnabled()) return true;\n        }\n        ArrayList<ProxyInfo> lproxies = proxies;\n        for (ProxyInfo pi : lproxies) {\n            if (pi.isProxyRotationEnabled()) return true;\n        }\n        return false;\n    }\n\n    public ProxyInfo getNone() {\n        return none;\n    }\n\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T16:14:22.700790"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.8195881247520447,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0006724330014549196,
+      "Adapter": 0.0034215287305414677,
+      "Builder": 0.0020478626247495413,
+      "Decorator": 0.002636357443407178,
+      "Facade": 0.005771115887910128,
+      "FactoryMethod": 0.00554968137294054,
+      "Memento": 0.002819598652422428,
+      "None": 0.006564444396644831,
+      "Observer": 0.008911548182368279,
+      "Prototype": 0.011633070185780525,
+      "Proxy": 0.8195881247520447,
+      "Singleton": 0.12872610986232758,
+      "Visitor": 0.0016581406816840172
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġjd",
+      "contro",
+      "lling",
+      "proxy",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "In",
+      "et",
+      "Address",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "In",
+      "et",
+      "Socket",
+      "Address",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Proxy",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Proxy",
+      "Selector",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Socket",
+      "Address",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "prefs",
+      "Preferences",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjd",
+      "contro",
+      "lling",
+      "IO",
+      "EQ",
+      "Ċ",
+      "import",
+      "Ġjd",
+      "contro",
+      "lling",
+      "JS",
+      "on",
+      "Wrapper",
+      "Ċ",
+      "import",
+      "Ġjd",
+      "plugins",
+      "Account",
+      "Ċ",
+      "import",
+      "Ġjd",
+      "plugins",
+      "Download",
+      "Link",
+      "Ċ",
+      "import",
+      "Ġjd",
+      "plugins",
+      "Plugin",
+      "For",
+      "Host",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "scheduler",
+      "Delayed",
+      "Run",
+      "nable",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "shutdown",
+      "Shutdown",
+      "Controller",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "shutdown",
+      "Shutdown",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "storage",
+      "config",
+      "Json",
+      "Config",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "update",
+      "update",
+      "client",
+      "Update",
+      "Http",
+      "Client",
+      "Options",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "update",
+      "update",
+      "client",
+      "Updater",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "Regex",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "String",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "event",
+      "Default",
+      "EventListener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "event",
+      "Default",
+      "Event",
+      "Sender",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "logging",
+      "Log",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "net",
+      "http",
+      "connection",
+      "HTTP",
+      "Proxy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "net",
+      "http",
+      "connection",
+      "HTTP",
+      "Proxy",
+      "St",
+      "orable",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "net",
+      "http",
+      "connection",
+      "HTTP",
+      "Proxy",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "app",
+      "work",
+      "utils",
+      "os",
+      "Cross",
+      "System",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "downloader",
+      "settings",
+      "General",
+      "Settings",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "downloader",
+      "settings",
+      "Internet",
+      "Connection",
+      "Settings",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠProxy",
+      "Controller",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠProxy",
+      "Controller",
+      "ĠINSTANCE",
+      "Ġnew",
+      "ĠProxy",
+      "Controller",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "ĠArray",
+      "List",
+      "Proxy",
+      "Info",
+      "Ġproxies",
+      "Ġnew",
+      "ĠArray",
+      "List",
+      "Proxy",
+      "Info",
+      "Ċ",
+      "Ġprivate",
+      "ĠArray",
+      "List",
+      "Proxy",
+      "Info"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.36067615566934513
+      },
+      {
+        "index": 1,
+        "token": "jdcontrollingproxy",
+        "type": "identifier",
+        "shap_value": 0.6289227246308638
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.2682465689615194
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javanetInetAddress",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javanetInetSocketAddress",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javanetProxy",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javanetProxySelector",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javanetSocketAddress",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.34617975450362265
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javautilprefsPreferences",
+        "type": "syntax",
+        "shap_value": 0.34617975450362265
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.34617975450362265
+      },
+      {
+        "index": 23,
+        "token": "jdcontrollingIOEQ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "jdcontrollingJSonWrapper",
+        "type": "identifier",
+        "shap_value": 0.8658228742442513
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "jdpluginsAccount",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "jdpluginsDownloadLink",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "jdpluginsPluginForHost",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgappworkschedulerDelayedRunnable",
+        "type": "identifier",
+        "shap_value": -0.2827429701272415
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgappworkshutdownShutdownController",
+        "type": "identifier",
+        "shap_value": -0.38986946194073496
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgappworkshutdownShutdownEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgappworkstorageconfigJsonConfig",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgappworkupdateupdateclientUpdateHttpClientOptions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgappworkupdateupdateclientUpdaterConstants",
+        "type": "identifier",
+        "shap_value": -0.4128455866478531
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgappworkutilsRegex",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgappworkutilsStringUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgappworkutilseventDefaultEventListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgappworkutilseventDefaultEventSender",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgappworkutilsloggingLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgappworkutilsnethttpconnectionHTTPProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgappworkutilsnethttpconnectionHTTPProxyStorable",
+        "type": "identifier",
+        "shap_value": -0.2827429701272415
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgappworkutilsnethttpconnectionHTTPProxyUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgappworkutilsosCrossSystem",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgjdownloadersettingsGeneralSettings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgjdownloadersettingsInternetConnectionSettings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "ProxyController",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "ProxyController",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "INSTANCE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "ProxyController",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "ArrayListProxyInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "proxies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "ArrayListProxyInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "ArrayListProxyInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.36067615566934513
+      ],
+      [
+        "jdcontrollingproxy",
+        "identifier",
+        0.6289227246308638
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.2682465689615194
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetInetAddress",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetInetSocketAddress",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetProxy",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetProxySelector",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetSocketAddress",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.34617975450362265
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilprefsPreferences",
+        "syntax",
+        0.34617975450362265
+      ],
+      [
+        "import",
+        "syntax",
+        0.34617975450362265
+      ],
+      [
+        "jdcontrollingIOEQ",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "jdcontrollingJSonWrapper",
+        "identifier",
+        0.8658228742442513
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "jdpluginsAccount",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "jdpluginsDownloadLink",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "jdpluginsPluginForHost",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkschedulerDelayedRunnable",
+        "identifier",
+        -0.2827429701272415
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkshutdownShutdownController",
+        "identifier",
+        -0.38986946194073496
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkshutdownShutdownEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkstorageconfigJsonConfig",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkupdateupdateclientUpdateHttpClientOptions",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkupdateupdateclientUpdaterConstants",
+        "identifier",
+        -0.4128455866478531
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsRegex",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsStringUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilseventDefaultEventListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilseventDefaultEventSender",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsloggingLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsnethttpconnectionHTTPProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsnethttpconnectionHTTPProxyStorable",
+        "identifier",
+        -0.2827429701272415
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsnethttpconnectionHTTPProxyUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgappworkutilsosCrossSystem",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdownloadersettingsGeneralSettings",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdownloadersettingsInternetConnectionSettings",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProxyController",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProxyController",
+        "identifier",
+        0.0
+      ],
+      [
+        "INSTANCE",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProxyController",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListProxyInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxies",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListProxyInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListProxyInfo",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.1265446100320441,
+    "syntax_shap_sum": 1.6674619881417323,
+    "identifier_count": 31,
+    "syntax_count": 52,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      68,
+      72,
+      73,
+      75,
+      77,
+      78,
+      80,
+      82
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      67,
+      69,
+      70,
+      71,
+      74,
+      76,
+      79,
+      81
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.8195881247520447
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

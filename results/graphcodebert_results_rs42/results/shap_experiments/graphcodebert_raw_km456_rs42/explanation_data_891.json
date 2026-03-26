@@ -1,0 +1,1473 @@
+{
+  "sample_index": 891,
+  "sample_metadata": {
+    "original_text": "package com.alvazan.orm.impl.meta.data;\n\nimport java.lang.reflect.Field;\nimport java.lang.reflect.Method;\nimport java.util.ArrayList;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\n\nimport javassist.util.proxy.MethodHandler;\n\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\n\nimport com.alvazan.orm.api.exc.RowNotFoundException;\nimport com.alvazan.orm.api.z5api.NoSqlSession;\nimport com.alvazan.orm.api.z8spi.KeyValue;\nimport com.alvazan.orm.api.z8spi.Row;\nimport com.alvazan.orm.api.z8spi.conv.Converter;\nimport com.alvazan.orm.api.z8spi.iter.AbstractCursor;\nimport com.alvazan.orm.api.z8spi.iter.AbstractCursor.Holder;\nimport com.alvazan.orm.api.z8spi.meta.DboColumnIdMeta;\nimport com.alvazan.orm.api.z8spi.meta.DboTableMeta;\nimport com.alvazan.orm.impl.meta.data.collections.CacheLoadCallback;\n\npublic class NoSqlProxyImpl<T> implements MethodHandler {\n\n\tprivate static final Logger log = LoggerFactory.getLogger(NoSqlProxyImpl.class);\n\tprivate NoSqlSession session;\n\tprivate Object entityId;\n\tprivate Method idMethod;\n\tprivate MetaAbstractClass<T> classMeta;\n\tprivate boolean isInitialized = false;\n\tprivate CacheLoadCallback cacheLoadCallback;\n\tprivate Map<Field, Object> indexFieldToOriginalValue = new HashMap<Field, Object>();\n\t\n\tpublic NoSqlProxyImpl(NoSqlSession session, MetaAbstractClass<T> classMeta, Object entityId, CacheLoadCallback cacheLoadCallback) {\n\t\tif(classMeta.getColumnFamily() == null)\n\t\t\tthrow new IllegalArgumentException(\"column family in the classMeta parameter cannot be null\");\n\t\tif(session == null && cacheLoadCallback == null)\n\t\t\tthrow new IllegalArgumentException(\"Need session or cacheCallback\");\n\t\telse if(session != null && cacheLoadCallback != null)\n\t\t\tthrow new IllegalArgumentException(\"You must supply a cacheLoadCallback OR a session but NOT both...give us session and we load it, give us cacheLoad and we tell you to load your list of proxies when needed\");\n\t\tthis.session = session;\n\t\tthis.entityId = entityId;\n\t\tthis.classMeta = classMeta;\n\t\tthis.idMethod = classMeta.getIdField().getIdMethod();\n\t\tthis.cacheLoadCallback = cacheLoadCallback;\n\t}\n\t\n\t/**\n\t * @param self - The proxy object(if you call any method on self, it will result in calling invoke method\n\t *                   AND that includes a simple toString like if you did log.info(\"proxy=\"+self);\n\t * @param superClassMethod - The method that is on the superclass like Account.java\n\t * @param subclassProxyMethod - The method that is on the proxy like Account_$$_javassist_0\n\t */\n\t@SuppressWarnings(\"unchecked\")\n\t@Override\n\tpublic Object invoke(Object selfArg, Method superClassMethod, Method subclassProxyMethod, Object[] args)\n\t\t\tthrows Throwable {\n\t\tT self = (T)selfArg;\n\t\tif(log.isTraceEnabled()) {\n\t\t\tlog.trace(\"name=\"+superClassMethod.getName()+\"  superClass type=\"+superClassMethod.getDeclaringClass());\n\t\t\tlog.trace(\"name=\"+subclassProxyMethod.getName()+\" proxy type=\"+subclassProxyMethod.getDeclaringClass());\n\t\t}\n\t\t\n\t\t//Here we shortcut as we do not need to go to the database...\n\t\tif(idMethod.equals(superClassMethod))\n\t\t\treturn entityId;\n\t\telse if(\"__markInitializedAndCacheIndexedValues\".equals(superClassMethod.getName())) {\n\t\t\tcacheIndexedValues(self);\n\t\t\tisInitialized = true;\n\t\t\treturn null;\n\t\t} else if(\"__getOriginalValues\".equals(superClassMethod.getName())) {\n\t\t\treturn getOriginalValues();\n\t\t}\n\t\t\t\n\t\t\n\t\t//Any other method that is called, toString, getHashCode, getName, someMethod() all end up\n\t\t//loading the objects fields from the database in case those methods use those fields\n\t\tif(!isInitialized) {\n\t\t\t//If we have a cacheLoadCallback from a List or Map, we are not just loading\n\t\t\t//this entity but the callback method will load this and all other entities from\n\t\t\t//the database in ONE single call instead.\n\t\t\tif(cacheLoadCallback != null) {\n\t\t\t\tcacheLoadCallback.loadCacheIfNeeded();\n\t\t\t} else {\n\t\t\t\tfillInThisOneInstance(self);\n\t\t\t}\n\t\t\t\n\t\t\tisInitialized = true;\n\t\t}\n\t\t\n\t\t//Not sure if this should be subclassProxyMethod or superClassMethod\n        return subclassProxyMethod.invoke(self, args);  // execute the original method.\n\t}\n\n\tprivate Map<Field, Object> getOriginalValues() {\n\t\treturn indexFieldToOriginalValue;\n\t}\n\n\tprivate void cacheIndexedValues(T self) {\n\t\tList<MetaField<T>> cols = classMeta.getIndexedColumns();\n\t\tfor(MetaField<T> f : cols) {\n\t\t\tField field = f.getField();\n\t\t\tObject value = f.getFieldRawValue(self);\n\t\t\tindexFieldToOriginalValue.put(field, value);\n\t\t}\n\t}\n\n\tprivate void fillInThisOneInstance(T self) {\n\t\tMetaIdField<T> idField = classMeta.getIdField();\n\t\tConverter converter = idField.getConverter();\n\t\tbyte[] nonVirtKey = converter.convertToNoSql(entityId);\n\t\tDboTableMeta metaDbo = classMeta.getMetaDbo();\n\t\tDboColumnIdMeta idMeta = metaDbo.getIdColumnMeta();\n\t\tbyte[] virtKey = idMeta.formVirtRowKey(nonVirtKey);\n\t\t\n\t\tList<byte[]> rowKeys = new ArrayList<byte[]>();\n\t\trowKeys.add(virtKey);\n\n\t\tAbstractCursor<KeyValue<Row>> rows = session.find(metaDbo, rowKeys, false, null);\n\t\tHolder<KeyValue<Row>> holder = rows.nextImpl();\n\t\tif(holder == null)\n\t\t\tthrow new RowNotFoundException(\"row for type=\"+classMeta.getMetaClass().getName()+\" not found for key=\"+entityId);\n\t\tKeyValue<Row> next = holder.getValue();\n\t\tif(next.getValue() == null)\n\t\t\tthrow new RowNotFoundException(\"row for type=\"+classMeta.getMetaClass().getName()+\" not found for key=\"+entityId);\n\t\t\n\t\tRow row = next.getValue();\n\t\tclassMeta.fillInInstance(row, session, self);\n\t}\n\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-02T05:56:07.266095"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.9900785684585571,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0005340980715118349,
+      "Adapter": 0.0013798980507999659,
+      "Builder": 0.0005782475345768034,
+      "Decorator": 0.00045443171984516084,
+      "Facade": 0.0011130456114187837,
+      "FactoryMethod": 0.0003525022475514561,
+      "Memento": 0.0007637436501681805,
+      "None": 0.001388226985000074,
+      "Observer": 0.0007237044046632946,
+      "Prototype": 0.0008879556553438306,
+      "Proxy": 0.9900785684585571,
+      "Singleton": 0.0010628922609612346,
+      "Visitor": 0.0006826887838542461
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "impl",
+      "meta",
+      "data",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Field",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ass",
+      "ist",
+      "util",
+      "proxy",
+      "Method",
+      "Handler",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "s",
+      "lf",
+      "4",
+      "j",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "s",
+      "lf",
+      "4",
+      "j",
+      "Log",
+      "ger",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "exc",
+      "Row",
+      "Not",
+      "Found",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "5",
+      "api",
+      "No",
+      "S",
+      "ql",
+      "Session",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "Key",
+      "Value",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "Row",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "conv",
+      "Con",
+      "ver",
+      "ter",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "iter",
+      "Abstract",
+      "C",
+      "ursor",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "iter",
+      "Abstract",
+      "C",
+      "ursor",
+      "H",
+      "older",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "meta",
+      "D",
+      "bo",
+      "Column",
+      "Id",
+      "Meta",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "api",
+      "z",
+      "8",
+      "sp",
+      "i",
+      "meta",
+      "D",
+      "bo",
+      "Table",
+      "Meta",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "al",
+      "v",
+      "az",
+      "an",
+      "orm",
+      "impl",
+      "meta",
+      "data",
+      "col",
+      "lections",
+      "Cache",
+      "Load",
+      "Callback",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠNo",
+      "S",
+      "ql",
+      "Proxy",
+      "Impl",
+      "T",
+      "Ġimplements",
+      "ĠMethod",
+      "Handler",
+      "ĊĊ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLog",
+      "ger",
+      "Ġlog",
+      "ĠLog",
+      "ger",
+      "Factory",
+      "get",
+      "Log",
+      "ger",
+      "No",
+      "S",
+      "ql",
+      "Proxy",
+      "Impl",
+      "class",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠNo",
+      "S",
+      "ql",
+      "Session",
+      "Ġsession",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠObject",
+      "Ġentity",
+      "Id",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠMethod",
+      "Ġid",
+      "Method",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠMeta",
+      "Abstract",
+      "Class",
+      "T",
+      "Ġclass",
+      "Meta",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġboolean",
+      "Ġis",
+      "Initialized",
+      "Ġfalse",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠCache",
+      "Load",
+      "Callback",
+      "Ġcache",
+      "Load",
+      "Callback",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠMap",
+      "Field",
+      "ĠObject",
+      "Ġindex",
+      "Field",
+      "To",
+      "Original",
+      "Value",
+      "Ġnew",
+      "ĠHash",
+      "Map",
+      "Field",
+      "ĠObject",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "public",
+      "ĠNo",
+      "S",
+      "ql",
+      "Proxy",
+      "Impl",
+      "No",
+      "S",
+      "ql",
+      "Session",
+      "Ġsession",
+      "ĠMeta",
+      "Abstract",
+      "Class",
+      "T",
+      "Ġclass",
+      "Meta",
+      "ĠObject",
+      "Ġentity",
+      "Id",
+      "ĠCache",
+      "Load",
+      "Callback",
+      "Ġcache",
+      "Load",
+      "Callback",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "class",
+      "Meta",
+      "get"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "comalvazanormimplmetadata",
+        "type": "identifier",
+        "shap_value": 1.0882275310317209
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javalangreflectField",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.19991907629390127
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.22432761902718015
+      },
+      {
+        "index": 7,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.19991907629390127
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javassistutilproxyMethodHandler",
+        "type": "identifier",
+        "shap_value": -0.2499571894072959
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgslf4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgslf4jLoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.5039045335608885
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "comalvazanormapiexcRowNotFoundException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "comalvazanormapiz5apiNoSqlSession",
+        "type": "identifier",
+        "shap_value": 0.8299378320998665
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "comalvazanormapiz8spiKeyValue",
+        "type": "identifier",
+        "shap_value": -0.6953903309543792
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "comalvazanormapiz8spiRow",
+        "type": "identifier",
+        "shap_value": 0.053600906754268575
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "comalvazanormapiz8spiconvConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "comalvazanormapiz8spiiterAbstractCursor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "comalvazanormapiz8spiiterAbstractCursorHolder",
+        "type": "identifier",
+        "shap_value": 1.0564665091061731
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "comalvazanormapiz8spimetaDboColumnIdMeta",
+        "type": "identifier",
+        "shap_value": 0.22250517589872557
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "comalvazanormapiz8spimetaDboTableMeta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "comalvazanormimplmetadatacollectionsCacheLoadCallback",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "NoSqlProxyImplT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "MethodHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "log",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "LoggerFactorygetLoggerNoSqlProxyImplclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "NoSqlSession",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "session",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "entityId",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "Method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "idMethod",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "MetaAbstractClassT",
+        "type": "identifier",
+        "shap_value": -0.0577207808110702
+      },
+      {
+        "index": 62,
+        "token": "classMeta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "isInitialized",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.4432191924574482
+      },
+      {
+        "index": 67,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "CacheLoadCallback",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "cacheLoadCallback",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "MapField",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "indexFieldToOriginalValue",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "HashMapField",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "NoSqlProxyImplNoSqlSession",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "session",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "MetaAbstractClassT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "classMeta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "entityId",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "CacheLoadCallback",
+        "type": "identifier",
+        "shap_value": 0.2515410785706668
+      },
+      {
+        "index": 85,
+        "token": "cacheLoadCallback",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "ifclassMetaget",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormimplmetadata",
+        "identifier",
+        1.0882275310317209
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectField",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.19991907629390127
+      ],
+      [
+        "import",
+        "syntax",
+        0.22432761902718015
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.19991907629390127
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javassistutilproxyMethodHandler",
+        "identifier",
+        -0.2499571894072959
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLoggerFactory",
+        "identifier",
+        0.5039045335608885
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiexcRowNotFoundException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz5apiNoSqlSession",
+        "identifier",
+        0.8299378320998665
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiKeyValue",
+        "identifier",
+        -0.6953903309543792
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiRow",
+        "identifier",
+        0.053600906754268575
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiconvConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiiterAbstractCursor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spiiterAbstractCursorHolder",
+        "identifier",
+        1.0564665091061731
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spimetaDboColumnIdMeta",
+        "identifier",
+        0.22250517589872557
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormapiz8spimetaDboTableMeta",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comalvazanormimplmetadatacollectionsCacheLoadCallback",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "NoSqlProxyImplT",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "MethodHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "log",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggerFactorygetLoggerNoSqlProxyImplclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "NoSqlSession",
+        "identifier",
+        0.0
+      ],
+      [
+        "session",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "entityId",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Method",
+        "identifier",
+        0.0
+      ],
+      [
+        "idMethod",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MetaAbstractClassT",
+        "identifier",
+        -0.0577207808110702
+      ],
+      [
+        "classMeta",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "isInitialized",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.4432191924574482
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "CacheLoadCallback",
+        "identifier",
+        0.0
+      ],
+      [
+        "cacheLoadCallback",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapField",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "indexFieldToOriginalValue",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashMapField",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "NoSqlProxyImplNoSqlSession",
+        "identifier",
+        0.0
+      ],
+      [
+        "session",
+        "identifier",
+        0.0
+      ],
+      [
+        "MetaAbstractClassT",
+        "identifier",
+        0.0
+      ],
+      [
+        "classMeta",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "entityId",
+        "identifier",
+        0.0
+      ],
+      [
+        "CacheLoadCallback",
+        "identifier",
+        0.2515410785706668
+      ],
+      [
+        "cacheLoadCallback",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifclassMetaget",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 3.446334458307013,
+    "syntax_shap_sum": 0.6241657716149827,
+    "identifier_count": 45,
+    "syntax_count": 42,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      42,
+      44,
+      48,
+      49,
+      50,
+      52,
+      53,
+      55,
+      56,
+      58,
+      59,
+      61,
+      62,
+      65,
+      66,
+      68,
+      69,
+      71,
+      72,
+      73,
+      75,
+      76,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      41,
+      43,
+      45,
+      46,
+      47,
+      51,
+      54,
+      57,
+      60,
+      63,
+      64,
+      67,
+      70,
+      74,
+      77
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.9900785684585571
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

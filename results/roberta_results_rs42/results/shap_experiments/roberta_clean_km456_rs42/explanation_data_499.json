@@ -1,0 +1,1091 @@
+{
+  "sample_index": 499,
+  "sample_metadata": {
+    "original_text": "package org.sonatype.m2e.discovery.publisher.p2.impl;\n\nimport java.io.OutputStream;\nimport java.net.URI;\nimport java.net.URISyntaxException;\nimport java.util.Collection;\nimport java.util.Collections;\nimport java.util.Iterator;\nimport java.util.Map;\n\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.NullProgressMonitor;\nimport org.eclipse.equinox.internal.p2.director.PermissiveSlicer;\nimport org.eclipse.equinox.p2.core.IProvisioningAgent;\nimport org.eclipse.equinox.p2.core.ProvisionException;\nimport org.eclipse.equinox.p2.metadata.IArtifactKey;\nimport org.eclipse.equinox.p2.metadata.IInstallableUnit;\nimport org.eclipse.equinox.p2.metadata.ILicense;\nimport org.eclipse.equinox.p2.metadata.IProvidedCapability;\nimport org.eclipse.equinox.p2.metadata.VersionRange;\nimport org.eclipse.equinox.p2.query.IQuery;\nimport org.eclipse.equinox.p2.query.IQueryResult;\nimport org.eclipse.equinox.p2.query.IQueryable;\nimport org.eclipse.equinox.p2.query.QueryUtil;\nimport org.eclipse.equinox.p2.repository.artifact.IArtifactDescriptor;\nimport org.eclipse.equinox.p2.repository.artifact.IArtifactRepository;\nimport org.eclipse.equinox.p2.repository.artifact.IArtifactRepositoryManager;\nimport org.eclipse.equinox.p2.repository.metadata.IMetadataRepository;\nimport org.eclipse.equinox.p2.repository.metadata.IMetadataRepositoryManager;\nimport org.sonatype.m2e.discovery.publisher.p2.facade.P2Facade;\n\n@SuppressWarnings( \"restriction\" )\npublic class P2FacadeImpl\n    implements P2Facade\n{\n    private IProvisioningAgent agent;\n\n    private IProgressMonitor monitor = new NullProgressMonitor();\n\n    private IProvisioningAgent getP2Agent()\n        throws ProvisionException\n    {\n        if ( agent != null )\n        {\n            return agent;\n        }\n\n        agent = Activator.newProvisioningAgent();\n        return agent;\n    }\n\n    private IArtifactDescriptor getArtifactDescriptor( IArtifactRepository artifactRepository,\n                                                       IMetadataRepository metadataRepository, String iuId,\n                                                       String iuVersion )\n    {\n        IInstallableUnit iu = queryIU( metadataRepository, iuId, iuVersion );\n        if ( \"true\".equals( iu.getProperty( \"org.eclipse.equinox.p2.type.group\" ) ) )\n        {\n            \n            System.out.println( iuId + \" is a group feature IU\" );\n            return null;\n        }\n\n        Collection<IProvidedCapability> capabilities = iu.getProvidedCapabilities();\n        for ( IProvidedCapability capability : capabilities )\n        {\n            if ( \"org.eclipse.equinox.p2.eclipse.type\".equals( capability.getNamespace() ) )\n            {\n                if ( \"feature\".equals( capability.getName() ) )\n                {\n                    \n                    System.out.println( iuId + \" is a feature IU\" );\n                    return null;\n                }\n                if ( \"bundle\".equals( capability.getName() ) )\n                {\n                    break;\n                }\n                throw new RuntimeException( \"Unsupported IU: org.eclipse.equinox.p2.eclipse.type=\"\n                    + capability.getName() );\n            }\n        }\n        Collection<IArtifactKey> artifactKeys = iu.getArtifacts();\n        if ( artifactKeys.isEmpty() )\n        {\n            throw new RuntimeException( \"Cannot find artifacts for installable unit with id=\" + iuId + \", version=\"\n                + iuVersion );\n        }\n        if ( artifactKeys.size() > 1 )\n        {\n            throw new RuntimeException( \"Too many artifacts for installable unit with id=\" + iuId + \", version=\"\n                + iuVersion );\n        }\n\n        IArtifactKey artifactKey = artifactKeys.iterator().next();\n        IArtifactDescriptor[] artifactDescriptors = artifactRepository.getArtifactDescriptors( artifactKey );\n        if ( artifactDescriptors == null || artifactDescriptors.length == 0 )\n        {\n            throw new RuntimeException( \"Cannot find artifact for installable unit with id=\" + iuId + \", version=\"\n                + iuVersion );\n        }\n        return artifactDescriptors[0];\n    }\n\n    private IInstallableUnit queryIU( IMetadataRepository metadataRepository, String iuId, String iuVersion )\n    {\n        VersionRange versionRange = new VersionRange( iuVersion );\n        IQuery<IInstallableUnit> query = QueryUtil.createIUQuery( iuId, versionRange );\n        IQueryResult<IInstallableUnit> matches = metadataRepository.query( query, monitor );\n        if ( matches.isEmpty() )\n        {\n            throw new RuntimeException( \"Cannot find installable unit with id=\" + iuId + \", version=\" + iuVersion );\n        }\n        \n        return matches.iterator().next();\n    }\n\n    public boolean getIU( String p2RepoUri, String iuId, String iuVersion, OutputStream destination )\n    {\n        try\n        {\n            IArtifactRepositoryManager artifactRepositoryManager =\n                (IArtifactRepositoryManager) getP2Agent().getService( IArtifactRepositoryManager.SERVICE_NAME );\n            if ( artifactRepositoryManager == null )\n            {\n                throw new IllegalStateException( \"No artifact repository manager found\" ); \n            }\n            IMetadataRepositoryManager metadataRepositoryManager = getMetadataRepositoryManager();\n\n            URI repoUri = new URI( p2RepoUri );\n            IArtifactRepository artifactRepository = artifactRepositoryManager.loadRepository( repoUri, monitor );\n            IMetadataRepository metadataRepository = metadataRepositoryManager.loadRepository( repoUri, monitor );\n            if ( iuVersion == null )\n            {\n                iuVersion = \"0.0.0\";\n            }\n            IArtifactDescriptor artifactDescriptor =\n                getArtifactDescriptor( artifactRepository, metadataRepository, iuId, iuVersion );\n            if ( artifactDescriptor != null )\n            {\n                artifactRepository.getRawArtifact( artifactDescriptor, destination, monitor );\n                return true;\n            }\n            return false;\n        }\n        catch ( URISyntaxException e )\n        {\n            throw new RuntimeException( e );\n        }\n        catch ( ProvisionException e )\n        {\n            throw new RuntimeException( e );\n        }\n    }\n\n    private IMetadataRepositoryManager getMetadataRepositoryManager()\n        throws ProvisionException\n    {\n        IMetadataRepositoryManager metadataRepositoryManager =\n            (IMetadataRepositoryManager) getP2Agent().getService( IMetadataRepositoryManager.SERVICE_NAME );\n        if ( metadataRepositoryManager == null )\n        {\n            throw new IllegalStateException( \"No metadata repository manager found\" ); \n        }\n        return metadataRepositoryManager;\n    }\n\n    public boolean validateLicense( String p2RepoUri, String iuId, String iuVersion )\n    {\n        try\n        {\n            IMetadataRepositoryManager metadataRepositoryManager = getMetadataRepositoryManager();\n            URI repoUri = new URI( p2RepoUri );\n            IMetadataRepository metadataRepository = metadataRepositoryManager.loadRepository( repoUri, monitor );\n            if ( iuVersion == null )\n            {\n                iuVersion = \"0.0.0\";\n            }\n            IInstallableUnit rootIU = queryIU( metadataRepository, iuId, iuVersion );\n\n            \n            Map<String, String> context = Collections.<String, String> emptyMap();\n            PermissiveSlicer slicer =\n                new PermissiveSlicer( metadataRepository, context, false ,\n                                      false , false ,\n                                      true , false );\n            IQueryable<IInstallableUnit> slice = slicer.slice( new IInstallableUnit[] { rootIU }, monitor );\n            if ( slice == null )\n            {\n                throw new RuntimeException( \"Can't find specified IU or one of its dependencies\" );\n            }\n            Iterator<IInstallableUnit> iuIter = slice.query( QueryUtil.ALL_UNITS, monitor ).iterator();\n            while ( iuIter.hasNext() )\n            {\n                IInstallableUnit iu = iuIter.next();\n                Collection<ILicense> licenses = iu.getLicenses( null );\n                if ( licenses != null && !licenses.isEmpty() )\n                {\n                    return true;\n                }\n            }\n            return false;\n        }\n        catch ( URISyntaxException e )\n        {\n            throw new RuntimeException( e );\n        }\n        catch ( ProvisionException e )\n        {\n            throw new RuntimeException( e );\n        }\n\n    }\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T09:05:07.055387"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.2519553005695343,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.011755164712667465,
+      "Adapter": 0.2519553005695343,
+      "Builder": 0.16611069440841675,
+      "Decorator": 0.0033194771967828274,
+      "Facade": 0.05524110049009323,
+      "FactoryMethod": 0.09092770516872406,
+      "Memento": 0.0519917830824852,
+      "None": 0.003060939023271203,
+      "Observer": 0.02345578558743,
+      "Prototype": 0.019550006836652756,
+      "Proxy": 0.17354823648929596,
+      "Singleton": 0.05374825745820999,
+      "Visitor": 0.09533550590276718
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "son",
+      "at",
+      "ype",
+      "m",
+      "2",
+      "e",
+      "d",
+      "iscovery",
+      "pub",
+      "lisher",
+      "p",
+      "2",
+      "impl",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Output",
+      "Stream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "UR",
+      "IS",
+      "ynt",
+      "ax",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Col",
+      "lections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Null",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "internal",
+      "p",
+      "2",
+      "director",
+      "Per",
+      "missive",
+      "S",
+      "lic",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "core",
+      "I",
+      "Pro",
+      "vision",
+      "ing",
+      "Agent",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "core",
+      "Pro",
+      "vision",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "metadata",
+      "I",
+      "Art",
+      "ifact",
+      "Key",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "metadata",
+      "I",
+      "Install",
+      "able",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "metadata",
+      "IL",
+      "ic",
+      "ense",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "metadata",
+      "I",
+      "Prov",
+      "ided",
+      "Cap",
+      "ability",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "metadata",
+      "Version",
+      "Range",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "query",
+      "I",
+      "Query",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "query",
+      "I",
+      "Query",
+      "Result",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "query",
+      "I",
+      "Query",
+      "able",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "query",
+      "Query",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "re",
+      "pos",
+      "itory",
+      "art",
+      "ifact",
+      "I",
+      "Art",
+      "ifact",
+      "Desc",
+      "ript",
+      "or",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "re",
+      "pos",
+      "itory",
+      "art",
+      "ifact",
+      "I",
+      "Art",
+      "ifact",
+      "Rep",
+      "ository",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "re",
+      "pos",
+      "itory",
+      "art",
+      "ifact",
+      "I",
+      "Art",
+      "ifact",
+      "Rep",
+      "ository",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "re",
+      "pos",
+      "itory",
+      "metadata",
+      "IM",
+      "et",
+      "adata",
+      "Rep",
+      "ository",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "equ",
+      "in",
+      "ox",
+      "p",
+      "2",
+      "re",
+      "pos",
+      "itory",
+      "metadata",
+      "IM",
+      "et",
+      "adata",
+      "Rep",
+      "ository",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "son",
+      "at",
+      "ype",
+      "m",
+      "2",
+      "e"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgsonatypem2ediscoverypublisherp2impl",
+        "type": "identifier",
+        "shap_value": 0.014052461834228753
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioOutputStream",
+        "type": "syntax",
+        "shap_value": 0.007156178412766482
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javanetURISyntaxException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecoreruntimeNullProgressMonitor",
+        "type": "identifier",
+        "shap_value": -0.01865928989338219
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0032753069533346807
+      },
+      {
+        "index": 21,
+        "token": "orgeclipseequinoxinternalp2directorPermissiveSlicer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipseequinoxp2coreIProvisioningAgent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipseequinoxp2coreProvisionException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipseequinoxp2metadataIArtifactKey",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipseequinoxp2metadataIInstallableUnit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipseequinoxp2metadataILicense",
+        "type": "identifier",
+        "shap_value": 0.01677112121781968
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipseequinoxp2metadataIProvidedCapability",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipseequinoxp2metadataVersionRange",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipseequinoxp2queryIQuery",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipseequinoxp2queryIQueryResult",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipseequinoxp2queryIQueryable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipseequinoxp2queryQueryUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipseequinoxp2repositoryartifactIArtifactDescriptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipseequinoxp2repositoryartifactIArtifactRepository",
+        "type": "identifier",
+        "shap_value": 0.015461742214478356
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipseequinoxp2repositoryartifactIArtifactRepositoryManager",
+        "type": "identifier",
+        "shap_value": 0.005993966336925608
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipseequinoxp2repositorymetadataIMetadataRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipseequinoxp2repositorymetadataIMetadataRepositoryManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgsonatypem2e",
+        "type": "identifier",
+        "shap_value": -0.0007707335698667297
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgsonatypem2ediscoverypublisherp2impl",
+        "identifier",
+        0.014052461834228753
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioOutputStream",
+        "syntax",
+        0.007156178412766482
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURISyntaxException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeNullProgressMonitor",
+        "identifier",
+        -0.01865928989338219
+      ],
+      [
+        "import",
+        "syntax",
+        0.0032753069533346807
+      ],
+      [
+        "orgeclipseequinoxinternalp2directorPermissiveSlicer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2coreIProvisioningAgent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2coreProvisionException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2metadataIArtifactKey",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2metadataIInstallableUnit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2metadataILicense",
+        "identifier",
+        0.01677112121781968
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2metadataIProvidedCapability",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2metadataVersionRange",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2queryIQuery",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2queryIQueryResult",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2queryIQueryable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2queryQueryUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2repositoryartifactIArtifactDescriptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2repositoryartifactIArtifactRepository",
+        "identifier",
+        0.015461742214478356
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2repositoryartifactIArtifactRepositoryManager",
+        "identifier",
+        0.005993966336925608
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2repositorymetadataIMetadataRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseequinoxp2repositorymetadataIMetadataRepositoryManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgsonatypem2e",
+        "identifier",
+        -0.0007707335698667297
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.03284926814020347,
+    "syntax_shap_sum": 0.010431485366101162,
+    "identifier_count": 21,
+    "syntax_count": 35,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Facade",
+    "correct": false,
+    "confidence": 0.2519553005695343
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": false
+  }
+}

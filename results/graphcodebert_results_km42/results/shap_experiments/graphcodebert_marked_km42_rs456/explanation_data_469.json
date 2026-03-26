@@ -1,0 +1,1160 @@
+{
+  "sample_index": 469,
+  "sample_metadata": {
+    "original_text": "package com.intellij.psi.impl.source.codeStyle;\n\nimport com.intellij.formatting.*;\nimport com.intellij.ide.DataManager;\nimport com.intellij.injected.editor.DocumentWindow;\nimport com.intellij.lang.ASTNode;\nimport com.intellij.lang.LanguageFormatting;\nimport com.intellij.openapi.actionSystem.DataContext;\nimport com.intellij.openapi.actionSystem.IdeActions;\nimport com.intellij.openapi.actionSystem.PlatformDataKeys;\nimport com.intellij.openapi.application.ApplicationManager;\nimport com.intellij.openapi.command.CommandProcessor;\nimport com.intellij.openapi.diagnostic.Logger;\nimport com.intellij.openapi.editor.*;\nimport com.intellij.openapi.editor.actionSystem.EditorActionManager;\nimport com.intellij.openapi.editor.ex.util.EditorUtil;\nimport com.intellij.openapi.extensions.Extensions;\nimport com.intellij.openapi.fileEditor.FileDocumentManager;\nimport com.intellij.openapi.project.Project;\nimport com.intellij.openapi.util.Key;\nimport com.intellij.openapi.util.TextRange;\nimport com.intellij.openapi.util.UserDataHolder;\nimport com.intellij.openapi.vfs.VirtualFile;\nimport com.intellij.psi.PsiDocumentManager;\nimport com.intellij.psi.PsiElement;\nimport com.intellij.psi.PsiFile;\nimport com.intellij.psi.codeStyle.CodeStyleManager;\nimport com.intellij.psi.codeStyle.CodeStyleSettings;\nimport com.intellij.psi.formatter.DocumentBasedFormattingModel;\nimport com.intellij.psi.impl.source.PostprocessReformattingAspect;\nimport com.intellij.psi.impl.source.SourceTreeToPsiMap;\nimport com.intellij.psi.impl.source.tree.injected.InjectedLanguageUtil;\nimport com.intellij.psi.util.PsiTreeUtil;\nimport com.intellij.psi.util.PsiUtilBase;\nimport com.intellij.testFramework.LightVirtualFile;\nimport com.intellij.util.IncorrectOperationException;\nimport org.jetbrains.annotations.NonNls;\nimport org.jetbrains.annotations.NotNull;\nimport org.jetbrains.annotations.Nullable;\n\nimport java.awt.*;\nimport java.util.List;\n\n[CLASS] public class CodeFormatterFacade {\n  \n[INVOKE] [VAR]   private static final Logger LOG = Logger.getInstance(\"#com.intellij.psi.impl.source.codeStyle.CodeFormatterFacade\");\n  \n[VAR]   private static final String WRAP_LINE_COMMAND_NAME = \"AutoWrapLongLine\";\n\n  \n[VAR]   public static final Key<Boolean> WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY \n    = new Key<Boolean>(\"WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY\");\n\n[VAR]   private final CodeStyleSettings mySettings;\n\n[METH]   public CodeFormatterFacade(CodeStyleSettings settings) {\n    mySettings = settings;\n  }\n\n[METH]   public ASTNode processElement(ASTNode element) {\n[INVOKE] [VAR]     TextRange range = element.getTextRange();\n[INVOKE]     return processRange(element, range.getStartOffset(), range.getEndOffset());\n  }\n\n[METH]   public ASTNode processRange(final ASTNode element, final int startOffset, final int endOffset) {\n[INVOKE] [VAR]     final PsiElement psiElement = SourceTreeToPsiMap.treeElementToPsi(element);\n[INVOKE] [VAR]     final PsiFile file = psiElement.getContainingFile();\n[INVOKE] [VAR]     final Document document = file.getViewProvider().getDocument();\n[INVOKE] [VAR]     final RangeMarker rangeMarker = document != null && endOffset < document.getTextLength()? document.createRangeMarker(startOffset, endOffset):null;\n\n[INVOKE] [VAR]     PsiElement elementToFormat = document instanceof DocumentWindow ? InjectedLanguageUtil.getTopLevelFile(file) : psiElement;\n[INVOKE] [VAR]     final PsiFile fileToFormat = elementToFormat.getContainingFile();\n\n[INVOKE] [VAR]     final FormattingModelBuilder builder = LanguageFormatting.INSTANCE.forContext(fileToFormat);\n    if (builder != null) {\n[INVOKE] [VAR]       TextRange range = preprocess(element, startOffset, endOffset);\n      if (document instanceof DocumentWindow) {\n[VAR]         DocumentWindow documentWindow = (DocumentWindow)document;\n[INVOKE]         range = documentWindow.injectedToHost(range);\n      }\n\n      \n[INVOKE] [VAR]       final FormattingModel model = CoreFormatterUtil.buildModel(builder, elementToFormat, mySettings, FormattingMode.REFORMAT);\n[INVOKE]       if (file.getTextLength() > 0) {\n        try {\n[INVOKE]           FormatterEx.getInstanceEx().format(\n[INVOKE]             model, mySettings,mySettings.getIndentOptions(fileToFormat.getFileType()), new FormatTextRanges(range, true)\n          );\n\n[INVOKE]           wrapLongLinesIfNecessary(file, document, startOffset, endOffset);\n        }\n        catch (IncorrectOperationException e) {\n[INVOKE]           LOG.error(e);\n        }\n      }\n\n[INVOKE]       if (!psiElement.isValid()) {\n        if (rangeMarker != null) {\n[INVOKE] [VAR]           final PsiElement at = file.findElementAt(rangeMarker.getStartOffset());\n[INVOKE] [VAR]           final PsiElement result = PsiTreeUtil.getParentOfType(at, psiElement.getClass(), false);\n          assert result != null;\n[INVOKE]           return result.getNode();\n        } else {\n          assert false;\n        }\n      }\n\n\n\n    }\n\n    return element;\n  }\n\n[METH]   public void processText(PsiFile file, final FormatTextRanges ranges, boolean doPostponedFormatting) {\n[INVOKE] [VAR]     final Project project = file.getProject();\n[INVOKE] [VAR]     Document document = PsiDocumentManager.getInstance(project).getDocument(file);\n[INVOKE] [VAR]     final List<FormatTextRanges.FormatTextRange> textRanges = ranges.getRanges();\n    if (document instanceof DocumentWindow) {\n[INVOKE]       file = InjectedLanguageUtil.getTopLevelFile(file);\n[VAR]       final DocumentWindow documentWindow = (DocumentWindow)document;\n      for (FormatTextRanges.FormatTextRange range : textRanges) {\n[INVOKE]         range.setTextRange(documentWindow.injectedToHost(range.getTextRange()));\n      }\n[INVOKE]       document = documentWindow.getDelegate();\n    }\n\n\n[INVOKE] [VAR]     final FormattingModelBuilder builder = LanguageFormatting.INSTANCE.forContext(file);\n\n    if (builder != null) {\n[INVOKE]       if (file.getTextLength() > 0) {\n        try {\n[INVOKE] [VAR]           final PsiElement startElement = file.findElementAt(textRanges.get(0).getTextRange().getStartOffset());\n[INVOKE] [VAR]           final PsiElement endElement = file.findElementAt(textRanges.get(textRanges.size() - 1).getTextRange().getEndOffset() - 1);\n[INVOKE] [VAR]           final PsiElement commonParent = startElement != null && endElement != null ? PsiTreeUtil.findCommonParent(startElement, endElement) : null;\n[VAR]           ASTNode node = null;\n          if (commonParent != null) {\n[INVOKE]             node = commonParent.getNode();\n          }\n          if (node == null) {\n[INVOKE]             node = file.getNode();\n          }\n[INVOKE]           ranges.preprocess(node);\n          if (doPostponedFormatting) {\n[INVOKE] [VAR]             RangeMarker[] markers = new RangeMarker[textRanges.size()];\n[VAR]             int i = 0;\n            for (FormatTextRanges.FormatTextRange range : textRanges) {\n[INVOKE] [VAR]               TextRange textRange = range.getTextRange();\n[INVOKE] [VAR]               int start = textRange.getStartOffset();\n[INVOKE] [VAR]               int end = textRange.getEndOffset();\n[INVOKE]               if (start >= 0 && end > start && end <= document.getTextLength()) {\n[INVOKE]                 markers[i] = document.createRangeMarker(textRange);\n[INVOKE]                 markers[i].setGreedyToLeft(true);\n[INVOKE]                 markers[i].setGreedyToRight(true);\n                i++;\n              }\n            }\n[INVOKE] [VAR]             final PostprocessReformattingAspect component = file.getProject().getComponent(PostprocessReformattingAspect.class);\n[INVOKE]             FormattingProgressTask.FORMATTING_CANCELLED_FLAG.set(false);\n[INVOKE]             component.doPostponedFormatting(file.getViewProvider());\n            i = 0;\n            for (FormatTextRanges.FormatTextRange range : textRanges) {\n[VAR]               RangeMarker marker = markers[i];\n              if (marker != null) {\n[INVOKE]                 range.setTextRange(TextRange.create(marker));\n[INVOKE]                 marker.dispose();\n              }\n              i++;\n            }\n          }\n[INVOKE]           if (FormattingProgressTask.FORMATTING_CANCELLED_FLAG.get()) {\n            return;\n          }\n\n[INVOKE] [VAR]           final FormattingModel originalModel = CoreFormatterUtil.buildModel(builder, file, mySettings, FormattingMode.REFORMAT);\n[INVOKE] [VAR]           final FormattingModel model = new DocumentBasedFormattingModel(originalModel.getRootBlock(),\n                                                                         document,\n[INVOKE]                                                                          project, mySettings, file.getFileType(), file);\n\n[INVOKE] [VAR]           FormatterEx formatter = FormatterEx.getInstanceEx();\n[INVOKE]           if (CodeStyleManager.getInstance(project).isSequentialProcessingAllowed()) {\n[INVOKE]             formatter.setProgressTask(new FormattingProgressTask(project, file, document));\n          }\n[INVOKE]           formatter.format(model, mySettings, mySettings.getIndentOptions(file.getFileType()), ranges);\n          for (FormatTextRanges.FormatTextRange range : textRanges) {\n[INVOKE] [VAR]             TextRange textRange = range.getTextRange();\n[INVOKE]             wrapLongLinesIfNecessary(file, document, textRange.getStartOffset(), textRange.getEndOffset());\n          }\n        }\n        catch (IncorrectOperationException e) {\n[INVOKE]           LOG.error(e);\n        }\n      }\n    }\n  }\n\n[METH]   private static TextRange preprocess(final ASTNode node, final int startOffset, final int endOffset) {\n[VAR]     TextRange result = new TextRange(startOffset, endOffset);\n[INVOKE]     for(PreFormatProcessor processor: Extensions.getExtensions(PreFormatProcessor.EP_NAME)) {\n[INVOKE]       result = processor.process(node, result);\n    }\n    return result;\n  }\n\n  \n[METH]   private void wrapLongLinesIfNecessary(@NotNull final PsiFile file, @Nullable final Document document, final int startOffset,\n                                        final int endOffset)\n  {\n[INVOKE]     if (!mySettings.getCommonSettings(file.getLanguage()).WRAP_LONG_LINES ||\n[INVOKE]         PostprocessReformattingAspect.getInstance(file.getProject()).isViewProviderLocked(file.getViewProvider()) ||\n        document == null) {\n      return;\n    }\n\n[INVOKE] [VAR]     final VirtualFile vFile = FileDocumentManager.getInstance().getFile(document);\n[INVOKE]     if ((vFile == null || vFile instanceof LightVirtualFile) && !ApplicationManager.getApplication().isUnitTestMode()) {\n      \n      \n      return;\n    }\n\n[INVOKE] [VAR]     Editor editor = PsiUtilBase.findEditor(file);\n[VAR]     EditorFactory editorFactory = null;\n    if (editor == null) {\n[INVOKE]       if (!ApplicationManager.getApplication().isDispatchThread()) {\n        return;\n      }\n[INVOKE]       editorFactory = EditorFactory.getInstance();\n[INVOKE]       editor = editorFactory.createEditor(document);\n    }\n    try {\n[VAR]       final Editor editorToUse = editor;\n[INVOKE]       ApplicationManager.getApplication().runWriteAction(new Runnable() {\n        @Override\n[METH]         public void run() {\n[INVOKE] [VAR]           final CaretModel caretModel = editorToUse.getCaretModel();\n[INVOKE] [VAR]           final int caretOffset = caretModel.getOffset();\n[INVOKE] [VAR]           final RangeMarker caretMarker = editorToUse.getDocument().createRangeMarker(caretOffset, caretOffset);\n[INVOKE]           doWrapLongLinesIfNecessary(editorToUse, file.getProject(), editorToUse.getDocument(), startOffset, endOffset);\n[INVOKE]           if (caretMarker.isValid() && caretModel.getOffset() != caretMarker.getStartOffset()) {\n[INVOKE]             caretModel.moveToOffset(caretMarker.getStartOffset());\n          } \n        }\n      });\n    }\n    finally {\n[INVOKE] [VAR]       PsiDocumentManager documentManager = PsiDocumentManager.getInstance(file.getProject());\n[INVOKE]       if (documentManager.isUncommited(document)) documentManager.commitDocument(document);\n      if (editorFactory != null) {\n[INVOKE]         editorFactory.releaseEditor(editor);\n      }\n    }\n  }\n\n[METH]   private void doWrapLongLinesIfNecessary(@NotNull final Editor editor, @NotNull final Project project, @NotNull Document document, \n                                          int startOffset, int endOffset) {\n    \n[INVOKE] [VAR]     int startOffsetToUse = Math.min(document.getTextLength(), Math.max(0, startOffset));\n[INVOKE] [VAR]     int endOffsetToUse = Math.min(document.getTextLength(), Math.max(0, endOffset));\n\n[INVOKE] [VAR]     LineWrapPositionStrategy strategy = LanguageLineWrapPositionStrategy.INSTANCE.forEditor(editor);\n[INVOKE] [VAR]     CharSequence text = document.getCharsSequence();\n[INVOKE] [VAR]     int startLine = document.getLineNumber(startOffsetToUse);\n[INVOKE] [VAR]     int endLine = document.getLineNumber(Math.max(0, endOffsetToUse - 1));\n[INVOKE] [VAR]     int maxLine = Math.min(document.getLineCount(), endLine + 1);\n[INVOKE] [VAR]     int tabSize = EditorUtil.getTabSize(editor);\n    if (tabSize <= 0) {\n      tabSize = 1;\n    }\n[INVOKE] [VAR]     int spaceSize = EditorUtil.getSpaceWidth(Font.PLAIN, editor);\n\n    for (int line = startLine; line < maxLine; line++) {\n[INVOKE] [VAR]       int startLineOffset = document.getLineStartOffset(line);\n[INVOKE] [VAR]       int endLineOffset = document.getLineEndOffset(line);\n\n[VAR]       boolean hasTabs = false;\n[VAR]       boolean canOptimize = true;\n[VAR]       boolean hasNonSpaceSymbols = false;\n      loop:\n[INVOKE]       for (int i = startLineOffset; i < Math.min(endLineOffset, endOffsetToUse); i++) {\n[INVOKE] [VAR]         char c = text.charAt(i);\n        switch (c) {\n          case '\\t': {\n            hasTabs = true;\n            if (hasNonSpaceSymbols) {\n              canOptimize = false;\n              break loop;\n            }\n          }\n          case ' ': break;\n          default: hasNonSpaceSymbols = true;\n        }\n      }\n\n[VAR]       boolean wrapLine = false; \n[VAR]       int preferredWrapPosition = Integer.MAX_VALUE;\n      if (!hasTabs) {\n[INVOKE]         if (Math.min(endLineOffset, endOffsetToUse) - startLineOffset > mySettings.RIGHT_MARGIN) {\n          preferredWrapPosition = startLineOffset + mySettings.RIGHT_MARGIN - FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS;\n          wrapLine = true;\n        }\n      }\n      else if (canOptimize) {\n[VAR]         int width = 0;\n[VAR]         int symbolWidth;\n[INVOKE]         for (int i = startLineOffset; i < Math.min(endLineOffset, endOffsetToUse); i++) {\n[INVOKE] [VAR]           char c = text.charAt(i);\n          switch (c) {\n            case '\\t': symbolWidth = tabSize - (width % tabSize); break;\n            default: symbolWidth = 1;\n          }\n          if (width + symbolWidth + FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS >= mySettings.RIGHT_MARGIN\n[INVOKE]               && (Math.min(endLineOffset, endOffsetToUse) - i) >= FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS)\n          {\n            \n            preferredWrapPosition = i - 1;\n          }\n          if (width + symbolWidth >= mySettings.RIGHT_MARGIN) {\n            wrapLine = true;\n            break;\n          }\n          width += symbolWidth;\n        }\n      }\n      else {\n[VAR]         int width = 0;\n[VAR]         int x = 0;\n[VAR]         int newX;\n[VAR]         int symbolWidth;\n[INVOKE]         for (int i = startLineOffset; i < Math.min(endLineOffset, endOffsetToUse); i++) {\n[INVOKE] [VAR]           char c = text.charAt(i);\n          switch (c) {\n            case '\\t':\n[INVOKE]               newX = EditorUtil.nextTabStop(x, editor);\n[VAR]               int diffInPixels = newX - x;\n              symbolWidth = diffInPixels / spaceSize;\n              if (diffInPixels % spaceSize > 0) {\n                symbolWidth++;\n              }\n              break;\n[INVOKE]             default: newX = x + EditorUtil.charWidth(c, Font.PLAIN, editor); symbolWidth = 1;\n          }\n          if (width + symbolWidth + FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS >= mySettings.RIGHT_MARGIN\n[INVOKE]               && (Math.min(endLineOffset, endOffsetToUse) - i) >= FormatConstants.RESERVED_LINE_WRAP_WIDTH_IN_COLUMNS)\n          {\n            preferredWrapPosition = i - 1;\n          }\n          if (width + symbolWidth >= mySettings.RIGHT_MARGIN) {\n            wrapLine = true;\n            break;\n          }\n          x = newX;\n          width += symbolWidth;\n        }\n      }\n      if (!wrapLine || preferredWrapPosition >= endLineOffset) {\n        continue;\n      }\n      if (preferredWrapPosition >= endOffsetToUse) {\n        return;\n      }\n\n      \n[INVOKE] [VAR]       int wrapOffset = strategy.calculateWrapPosition(\n[INVOKE]         document, editor.getProject(), Math.max(startLineOffset, startOffsetToUse), Math.min(endLineOffset, endOffsetToUse),\n        preferredWrapPosition, false, false\n      );\n      if (wrapOffset < 0) {\n        continue;\n      }\n[INVOKE]       editor.getCaretModel().moveToOffset(wrapOffset);\n      \n      \n      \n[INVOKE] [VAR]       final DataContext baseDataContext = DataManager.getInstance().getDataContext(editor.getComponent());\n[VAR]       final DataContext dataContext = new DelegatingDataContext(baseDataContext) {\n        @Override\n[METH]         public Object getData(@NonNls String dataId) {\n[INVOKE] [VAR]           Object result = baseDataContext.getData(dataId);\n[INVOKE]           if (result == null && PlatformDataKeys.PROJECT.is(dataId)) {\n            result = project;\n          } \n          return result;\n        }\n      };\n      \n\n[INVOKE] [VAR]       SelectionModel selectionModel = editor.getSelectionModel();\n[VAR]       int startSelectionOffset = 0;\n[VAR]       int endSelectionOffset = 0;\n[INVOKE] [VAR]       boolean restoreSelection = selectionModel.hasSelection();\n      if (restoreSelection) {\n[INVOKE]         startSelectionOffset = selectionModel.getSelectionStart();\n[INVOKE]         endSelectionOffset = selectionModel.getSelectionEnd();\n[INVOKE]         selectionModel.removeSelection();\n      }\n[INVOKE] [VAR]       int textLengthBeforeWrap = document.getTextLength();\n\n[INVOKE]       DataManager.getInstance().saveInDataContext(dataContext, WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY, true);\n[INVOKE] [VAR]       CommandProcessor commandProcessor = CommandProcessor.getInstance();\n      try {\n[VAR]         Runnable command = new Runnable() {\n          @Override\n[METH]           public void run() {\n[INVOKE]             EditorActionManager.getInstance().getActionHandler(IdeActions.ACTION_EDITOR_ENTER).execute(editor, dataContext);\n          }\n        };\n[INVOKE]         if (commandProcessor.getCurrentCommand() == null) {\n[INVOKE]           commandProcessor.executeCommand(editor.getProject(), command, WRAP_LINE_COMMAND_NAME, null);\n        }\n        else {\n[INVOKE]           command.run();\n        }\n      }\n      finally {\n[INVOKE]         DataManager.getInstance().saveInDataContext(dataContext, WRAP_LONG_LINE_DURING_FORMATTING_IN_PROGRESS_KEY, null);\n      }\n      if (restoreSelection) {\n[INVOKE] [VAR]         int symbolsDiff = document.getTextLength() - textLengthBeforeWrap;\n[VAR]         int newSelectionStart = startSelectionOffset;\n[VAR]         int newSelectionEnd = endSelectionOffset;\n        if (startSelectionOffset >= wrapOffset) {\n          newSelectionStart += symbolsDiff;\n        }\n        if (endSelectionOffset >= wrapOffset) {\n          newSelectionEnd += symbolsDiff;\n        }\n[INVOKE]         selectionModel.setSelection(newSelectionStart, newSelectionEnd);\n      }\n\n      \n      maxLine++;\n    }\n  }\n  \n[CLASS]   private static class DelegatingDataContext implements DataContext, UserDataHolder {\n    \n[VAR]     private final DataContext myDataContextDelegate;\n[VAR]     private final UserDataHolder myDataHolderDelegate;\n\n[METH]     DelegatingDataContext(DataContext delegate) {\n      myDataContextDelegate = delegate;\n      if (delegate instanceof UserDataHolder) {\n        myDataHolderDelegate = (UserDataHolder)delegate;\n      }\n      else {\n        myDataHolderDelegate = null;\n      }\n    }\n\n    @Override\n[METH]     public Object getData(@NonNls String dataId) {\n[INVOKE]       return myDataContextDelegate.getData(dataId);\n    }\n\n    @Override\n[METH]     public <T> T getUserData(@NotNull Key<T> key) {\n[INVOKE]       return myDataHolderDelegate == null ? null : myDataHolderDelegate.getUserData(key);\n    }\n\n    @Override\n[METH]     public <T> void putUserData(@NotNull Key<T> key, @Nullable T value) {\n      if (myDataHolderDelegate != null) {\n[INVOKE]         myDataHolderDelegate.putUserData(key, value);\n      }\n    }\n  }\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-30T01:31:28.775429"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.8310979008674622,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.008365505374968052,
+      "Adapter": 0.023280901834368706,
+      "Builder": 0.08426796644926071,
+      "Decorator": 0.0032469346188008785,
+      "Facade": 0.8310979008674622,
+      "FactoryMethod": 0.007223334163427353,
+      "Memento": 0.007772543467581272,
+      "None": 0.010331336408853531,
+      "Observer": 0.0022669178433716297,
+      "Prototype": 0.0024006690364331007,
+      "Proxy": 0.008957937359809875,
+      "Singleton": 0.0016145961126312613,
+      "Visitor": 0.009173491969704628
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "impl",
+      "source",
+      "code",
+      "Style",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "format",
+      "ting",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ide",
+      "Data",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "in",
+      "jected",
+      "editor",
+      "Document",
+      "Window",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "lang",
+      "AST",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "lang",
+      "Language",
+      "Format",
+      "ting",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "action",
+      "System",
+      "Data",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "action",
+      "System",
+      "Ide",
+      "A",
+      "ctions",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "action",
+      "System",
+      "Platform",
+      "Data",
+      "Keys",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "application",
+      "Application",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "command",
+      "Command",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "diagn",
+      "ostic",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "editor",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "editor",
+      "action",
+      "System",
+      "Editor",
+      "Action",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "editor",
+      "ex",
+      "util",
+      "Editor",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "ext",
+      "ensions",
+      "Ext",
+      "ensions",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "file",
+      "Editor",
+      "File",
+      "Document",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "project",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "util",
+      "Key",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "util",
+      "Text",
+      "Range",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "util",
+      "User",
+      "Data",
+      "H",
+      "older",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "open",
+      "api",
+      "v",
+      "fs",
+      "Virtual",
+      "File",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "Ps",
+      "i",
+      "Document",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "Ps",
+      "i",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "Ps",
+      "i",
+      "File",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "code",
+      "Style",
+      "Code",
+      "Style",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "code",
+      "Style",
+      "Code",
+      "Style",
+      "Settings",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "form",
+      "atter",
+      "Document",
+      "Based",
+      "Format",
+      "ting",
+      "Model",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "impl",
+      "source",
+      "Post",
+      "process",
+      "Re",
+      "format",
+      "ting",
+      "As",
+      "pect",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int",
+      "ell",
+      "ij",
+      "ps",
+      "i",
+      "impl",
+      "source",
+      "Source",
+      "Tree",
+      "To",
+      "Ps",
+      "i",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "int"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "comintellijpsiimplsourcecodeStyle",
+        "type": "identifier",
+        "shap_value": -0.5608481643790252
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "comintellijformatting",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "comintellijideDataManager",
+        "type": "identifier",
+        "shap_value": -0.4118422548709518
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "comintellijinjectededitorDocumentWindow",
+        "type": "identifier",
+        "shap_value": 1.035596086792444
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "comintellijlangASTNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "comintellijlangLanguageFormatting",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "comintellijopenapiactionSystemDataContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "comintellijopenapiactionSystemIdeActions",
+        "type": "identifier",
+        "shap_value": -0.5111553896402726
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "comintellijopenapiactionSystemPlatformDataKeys",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "comintellijopenapiapplicationApplicationManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "comintellijopenapicommandCommandProcessor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "comintellijopenapidiagnosticLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "comintellijopenapieditor",
+        "type": "identifier",
+        "shap_value": -0.071979503480759
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "comintellijopenapieditoractionSystemEditorActionManager",
+        "type": "identifier",
+        "shap_value": 0.13358009032811943
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "comintellijopenapieditorexutilEditorUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "comintellijopenapiextensionsExtensions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "comintellijopenapifileEditorFileDocumentManager",
+        "type": "identifier",
+        "shap_value": 0.2550035203788898
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "comintellijopenapiprojectProject",
+        "type": "identifier",
+        "shap_value": 0.343311704095179
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "comintellijopenapiutilKey",
+        "type": "identifier",
+        "shap_value": 0.16290797850675015
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "comintellijopenapiutilTextRange",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "comintellijopenapiutilUserDataHolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "comintellijopenapivfsVirtualFile",
+        "type": "identifier",
+        "shap_value": 0.6426640226666965
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "comintellijpsiPsiDocumentManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.3720632490651208
+      },
+      {
+        "index": 47,
+        "token": "comintellijpsiPsiElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "comintellijpsiPsiFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "comintellijpsicodeStyleCodeStyleManager",
+        "type": "identifier",
+        "shap_value": 0.4426248388645002
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "comintellijpsicodeStyleCodeStyleSettings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "comintellijpsiformatterDocumentBasedFormattingModel",
+        "type": "identifier",
+        "shap_value": 0.592971247927944
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "comintellijpsiimplsourcePostprocessReformattingAspect",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "comintellijpsiimplsourceSourceTreeToPsiMap",
+        "type": "identifier",
+        "shap_value": -0.1258274075036798
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "comint",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiimplsourcecodeStyle",
+        "identifier",
+        -0.5608481643790252
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijformatting",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijideDataManager",
+        "identifier",
+        -0.4118422548709518
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijinjectededitorDocumentWindow",
+        "identifier",
+        1.035596086792444
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijlangASTNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijlangLanguageFormatting",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiactionSystemDataContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiactionSystemIdeActions",
+        "identifier",
+        -0.5111553896402726
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiactionSystemPlatformDataKeys",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiapplicationApplicationManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapicommandCommandProcessor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapidiagnosticLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapieditor",
+        "identifier",
+        -0.071979503480759
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapieditoractionSystemEditorActionManager",
+        "identifier",
+        0.13358009032811943
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapieditorexutilEditorUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiextensionsExtensions",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapifileEditorFileDocumentManager",
+        "identifier",
+        0.2550035203788898
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiprojectProject",
+        "identifier",
+        0.343311704095179
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiutilKey",
+        "identifier",
+        0.16290797850675015
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiutilTextRange",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapiutilUserDataHolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijopenapivfsVirtualFile",
+        "identifier",
+        0.6426640226666965
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiPsiDocumentManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.3720632490651208
+      ],
+      [
+        "comintellijpsiPsiElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiPsiFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsicodeStyleCodeStyleManager",
+        "identifier",
+        0.4426248388645002
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsicodeStyleCodeStyleSettings",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiformatterDocumentBasedFormattingModel",
+        "identifier",
+        0.592971247927944
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiimplsourcePostprocessReformattingAspect",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comintellijpsiimplsourceSourceTreeToPsiMap",
+        "identifier",
+        -0.1258274075036798
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comint",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.927006769685835,
+    "syntax_shap_sum": -0.3720632490651208,
+    "identifier_count": 31,
+    "syntax_count": 31,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Facade",
+    "correct": true,
+    "confidence": 0.8310979008674622
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": true
+  }
+}

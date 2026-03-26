@@ -1,0 +1,2315 @@
+{
+  "sample_index": 300,
+  "sample_metadata": {
+    "original_text": "package org.apache.maven.lifecycle.internal;\n\n/*\n * Licensed to the Apache Software Foundation (ASF) under one\n * or more contributor license agreements.  See the NOTICE file\n * distributed with this work for additional information\n * regarding copyright ownership.  The ASF licenses this file\n * to you under the Apache License, Version 2.0 (the\n * \"License\"); you may not use this file except in compliance\n * with the License.  You may obtain a copy of the License at\n *\n *  http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing,\n * software distributed under the License is distributed on an\n * \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY\n * KIND, either express or implied.  See the License for the\n * specific language governing permissions and limitations\n * under the License.\n */\n\nimport org.apache.maven.artifact.Artifact;\nimport org.apache.maven.artifact.ArtifactUtils;\nimport org.apache.maven.execution.BuildSuccess;\nimport org.apache.maven.execution.ExecutionEvent;\nimport org.apache.maven.execution.MavenExecutionRequest;\nimport org.apache.maven.execution.MavenSession;\nimport org.apache.maven.lifecycle.LifecycleExecutionException;\nimport org.apache.maven.lifecycle.MavenExecutionPlan;\nimport org.apache.maven.lifecycle.Schedule;\nimport org.apache.maven.project.MavenProject;\nimport org.codehaus.plexus.component.annotations.Component;\nimport org.codehaus.plexus.component.annotations.Requirement;\nimport org.codehaus.plexus.logging.Logger;\n\nimport java.util.ArrayList;\nimport java.util.Collection;\nimport java.util.HashMap;\nimport java.util.HashSet;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\nimport java.util.Set;\nimport java.util.concurrent.Callable;\nimport java.util.concurrent.CompletionService;\nimport java.util.concurrent.ExecutionException;\nimport java.util.concurrent.ExecutorCompletionService;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.Future;\n\n/**\n * Builds the full lifecycle in weave-mode (phase by phase as opposed to project-by-project)\n * <p/>\n * NOTE: Weave mode is still experimental. It may be either promoted to first class citizen\n * at some later point in time, and it may also be removed entirely. Weave mode has much more aggressive\n * concurrency behaviour than regular threaded mode, and as such is still under test wrt cross platform stability.\n * <p/>\n * To remove weave mode from m3, the following should be removed:\n * ExecutionPlanItem.schedule w/setters and getters\n * DefaultLifeCycles.getScheduling() and all its use\n * ReactorArtifactRepository has a reference to isWeave too.\n * This class and its usage\n * \n * @since 3.0\n * @author Kristian Rosenvold\n *         Builds one or more lifecycles for a full module\n *         <p/>\n *         NOTE: This class is not part of any public api and can be changed or deleted without prior notice.\n */\n@Component( role = LifecycleWeaveBuilder.class )\npublic class LifecycleWeaveBuilder\n{\n\n    @Requirement\n    private MojoExecutor mojoExecutor;\n\n    @Requirement\n    private BuilderCommon builderCommon;\n\n    @Requirement\n    private Logger logger;\n\n    @Requirement\n    private ExecutionEventCatapult eventCatapult;\n\n    private Map<MavenProject, MavenExecutionPlan> executionPlans = new HashMap<MavenProject, MavenExecutionPlan>();\n\n\n    @SuppressWarnings( { \"UnusedDeclaration\" } )\n    public LifecycleWeaveBuilder()\n    {\n    }\n\n    public LifecycleWeaveBuilder( MojoExecutor mojoExecutor, BuilderCommon builderCommon, Logger logger,\n                                  ExecutionEventCatapult eventCatapult )\n    {\n        this.mojoExecutor = mojoExecutor;\n        this.builderCommon = builderCommon;\n        this.logger = logger;\n        this.eventCatapult = eventCatapult;\n    }\n\n    public void build( ProjectBuildList projectBuilds, ReactorContext buildContext, List<TaskSegment> taskSegments,\n                       MavenSession session, ExecutorService executor, ReactorBuildStatus reactorBuildStatus )\n        throws ExecutionException, InterruptedException\n    {\n        ConcurrentBuildLogger concurrentBuildLogger = new ConcurrentBuildLogger();\n        CompletionService<ProjectSegment> service = new ExecutorCompletionService<ProjectSegment>( executor );\n\n        try\n        {\n            for ( MavenProject mavenProject : session.getProjects() )\n            {\n                Artifact mainArtifact = mavenProject.getArtifact();\n                if ( mainArtifact != null && !( mainArtifact instanceof ThreadLockedArtifact ) )\n                {\n                    ThreadLockedArtifact threadLockedArtifact = new ThreadLockedArtifact( mainArtifact );\n                    mavenProject.setArtifact( threadLockedArtifact );\n                }\n            }\n\n            final List<Future<ProjectSegment>> futures = new ArrayList<Future<ProjectSegment>>();\n            final Map<ProjectSegment, Future<MavenExecutionPlan>> plans =\n                new HashMap<ProjectSegment, Future<MavenExecutionPlan>>();\n\n            for ( TaskSegment taskSegment : taskSegments )\n            {\n                ProjectBuildList segmentChunks = projectBuilds.getByTaskSegment( taskSegment );\n                Set<Artifact> projectArtifacts = new HashSet<Artifact>();\n                for ( ProjectSegment segmentChunk : segmentChunks )\n                {\n                    Artifact artifact = segmentChunk.getProject().getArtifact();\n                    if ( artifact != null )\n                    {\n                        projectArtifacts.add( artifact );\n                    }\n                }\n                for ( ProjectSegment projectBuild : segmentChunks )\n                {\n                    plans.put( projectBuild, executor.submit( createEPFuture( projectBuild, projectArtifacts ) ) );\n                }\n\n                for ( ProjectSegment projectSegment : plans.keySet() )\n                {\n                    executionPlans.put( projectSegment.getProject(), plans.get( projectSegment ).get() );\n\n                }\n                for ( ProjectSegment projectBuild : segmentChunks )\n                {\n                    try\n                    {\n                        final MavenExecutionPlan executionPlan = plans.get( projectBuild ).get();\n\n                        DependencyContext dependencyContext =\n                            mojoExecutor.newDependencyContext( session, executionPlan.getMojoExecutions() );\n\n                        final Callable<ProjectSegment> projectBuilder =\n                            createCallableForBuildingOneFullModule( buildContext, session, reactorBuildStatus,\n                                                                    executionPlan, projectBuild, dependencyContext,\n                                                                    concurrentBuildLogger );\n\n                        futures.add( service.submit( projectBuilder ) );\n                    }\n                    catch ( Exception e )\n                    {\n                        throw new ExecutionException( e );\n                    }\n                }\n\n                for ( Future<ProjectSegment> buildFuture : futures )\n                {\n                    buildFuture.get();  // At this point, this build *is* finished.\n                    // Do not leak threads past here or evil gremlins will get you!\n                }\n                futures.clear();\n            }\n        }\n        finally\n        {\n            projectBuilds.closeAll();\n        }\n        logger.info( concurrentBuildLogger.toString() );\n    }\n\n    private Callable<MavenExecutionPlan> createEPFuture( final ProjectSegment projectSegment,\n                                                         final Set<Artifact> projectArtifacts )\n    {\n        return new Callable<MavenExecutionPlan>()\n        {\n            public MavenExecutionPlan call()\n                throws Exception\n            {\n                return builderCommon.resolveBuildPlan( projectSegment.getSession(), projectSegment.getProject(),\n                                                       projectSegment.getTaskSegment(), projectArtifacts );\n            }\n        };\n    }\n\n\n    private Callable<ProjectSegment> createCallableForBuildingOneFullModule( final ReactorContext reactorContext,\n                                                                             final MavenSession rootSession,\n                                                                             final ReactorBuildStatus reactorBuildStatus,\n                                                                             final MavenExecutionPlan executionPlan,\n                                                                             final ProjectSegment projectBuild,\n                                                                             final DependencyContext dependencyContext,\n                                                                             final ConcurrentBuildLogger concurrentBuildLogger )\n    {\n        return new Callable<ProjectSegment>()\n        {\n            public ProjectSegment call()\n                throws Exception\n            {\n                Iterator<ExecutionPlanItem> planItems = executionPlan.iterator();\n                ExecutionPlanItem current = planItems.hasNext() ? planItems.next() : null;\n                ThreadLockedArtifact threadLockedArtifact = (ThreadLockedArtifact)projectBuild.getProject().getArtifact();\n                if ( threadLockedArtifact != null )\n                {\n                    threadLockedArtifact.attachToThread();\n                }\n                long buildStartTime = System.currentTimeMillis();\n\n                //muxer.associateThreadWithProjectSegment( projectBuild );\n\n                if ( reactorBuildStatus.isHaltedOrBlacklisted( projectBuild.getProject() ) )\n                {\n                    eventCatapult.fire( ExecutionEvent.Type.ProjectSkipped, projectBuild.getSession(), null );\n                    return null;\n                }\n\n                eventCatapult.fire( ExecutionEvent.Type.ProjectStarted, projectBuild.getSession(), null );\n\n                Collection<ArtifactLink> dependencyLinks = getUpstreamReactorDependencies( projectBuild );\n\n                try\n                {\n                    PhaseRecorder phaseRecorder = new PhaseRecorder( projectBuild.getProject() );\n                    long totalMojoTime = 0;\n                    long mojoStart;\n                    while ( current != null && !reactorBuildStatus.isHaltedOrBlacklisted( projectBuild.getProject() ) )\n                    {\n\n                        BuildLogItem builtLogItem =\n                            concurrentBuildLogger.createBuildLogItem( projectBuild.getProject(), current );\n                        final Schedule schedule = current.getSchedule();\n\n                        mojoStart = System.currentTimeMillis();\n                        buildExecutionPlanItem( current, phaseRecorder, schedule, reactorContext, projectBuild,\n                                                dependencyContext );\n                        totalMojoTime += ( System.currentTimeMillis() - mojoStart );\n\n                        current.setComplete();\n                        builtLogItem.setComplete();\n\n                        ExecutionPlanItem nextPlanItem = planItems.hasNext() ? planItems.next() : null;\n                        if ( nextPlanItem != null && phaseRecorder.isDifferentPhase( nextPlanItem.getMojoExecution() ) )\n                        {\n\n                            final Schedule scheduleOfNext = nextPlanItem.getSchedule();\n                            if ( scheduleOfNext == null || !scheduleOfNext.isParallel() )\n                            {\n                                waitForAppropriateUpstreamExecutionsToFinish( builtLogItem, nextPlanItem, projectBuild,\n                                                                              scheduleOfNext );\n                            }\n\n                            for ( ArtifactLink dependencyLink : dependencyLinks )\n                            {\n                                dependencyLink.resolveFromUpstream();\n                            }\n                        }\n                        current = nextPlanItem;\n                    }\n\n                    final BuildSuccess summary =\n                        new BuildSuccess( projectBuild.getProject(), totalMojoTime ); // - waitingTime\n                    reactorContext.getResult().addBuildSummary( summary );\n                    eventCatapult.fire( ExecutionEvent.Type.ProjectSucceeded, projectBuild.getSession(), null );\n                }\n                catch ( Exception e )\n                {\n                    builderCommon.handleBuildError( reactorContext, rootSession, projectBuild.getProject(), e,\n                                                    buildStartTime );\n                }\n                finally\n                {\n                    if ( current != null )\n                    {\n                        executionPlan.forceAllComplete();\n                    }\n                    // muxer.setThisModuleComplete( projectBuild );\n                }\n                return null;\n            }\n\n        };\n    }\n\n    private void waitForAppropriateUpstreamExecutionsToFinish( BuildLogItem builtLogItem,\n                                                               ExecutionPlanItem nextPlanItem,\n                                                               ProjectSegment projectBuild, Schedule scheduleOfNext )\n        throws InterruptedException\n    {\n        for ( MavenProject upstreamProject : projectBuild.getImmediateUpstreamProjects() )\n        {\n            final MavenExecutionPlan upstreamPlan = executionPlans.get( upstreamProject );\n            final String nextPhase = scheduleOfNext != null && scheduleOfNext.hasUpstreamPhaseDefined()\n                ? scheduleOfNext.getUpstreamPhase()\n                : nextPlanItem.getLifecyclePhase();\n            final ExecutionPlanItem upstream = upstreamPlan.findLastInPhase( nextPhase );\n\n            if ( upstream != null )\n            {\n                long startWait = System.currentTimeMillis();\n                upstream.waitUntilDone();\n                builtLogItem.addWait( upstreamProject, upstream, startWait );\n            }\n            else if ( !upstreamPlan.containsPhase( nextPhase ) )\n            {\n                // Still a bit of a kludge; if we cannot connect in a sensible way to\n                // the upstream build plan we just revert to waiting for it all to\n                // complete. Real problem is per-mojo phase->lifecycle mapping\n                builtLogItem.addDependency( upstreamProject, \"No phase tracking possible \" );\n                upstreamPlan.waitUntilAllDone();\n            }\n            else\n            {\n                builtLogItem.addDependency( upstreamProject, \"No schedule\" );\n            }\n        }\n    }\n\n    private Collection<ArtifactLink> getUpstreamReactorDependencies( ProjectSegment projectBuild )\n    {\n        Collection<ArtifactLink> result = new ArrayList<ArtifactLink>();\n        for ( MavenProject upstreamProject : projectBuild.getTransitiveUpstreamProjects() )\n        {\n            Artifact upStreamArtifact = upstreamProject.getArtifact();\n            if ( upStreamArtifact != null )\n            {\n                Artifact dependencyArtifact = findDependency( projectBuild.getProject(), upStreamArtifact );\n                if ( dependencyArtifact != null )\n                {\n                    result.add( new ArtifactLink( dependencyArtifact, upStreamArtifact ) );\n                }\n            }\n\n            Artifact upStreamTestScopedArtifact = findTestScopedArtifact( upstreamProject );\n            if ( upStreamTestScopedArtifact != null )\n            {\n                Artifact dependencyArtifact = findDependency( projectBuild.getProject(), upStreamArtifact );\n                if ( dependencyArtifact != null )\n                {\n                    result.add( new ArtifactLink( dependencyArtifact, upStreamTestScopedArtifact ) );\n                }\n            }\n        }\n        return result;\n    }\n\n\n    private Artifact findTestScopedArtifact( MavenProject upstreamProject )\n    {\n        if ( upstreamProject == null )\n        {\n            return null;\n        }\n\n        List<Artifact> artifactList = upstreamProject.getAttachedArtifacts();\n        for ( Artifact artifact : artifactList )\n        {\n            if ( Artifact.SCOPE_TEST.equals( artifact.getScope() ) )\n            {\n                return artifact;\n            }\n        }\n        return null;\n    }\n\n    private static boolean isThreadLockedAndEmpty(Artifact artifact){\n        return artifact instanceof  ThreadLockedArtifact && !((ThreadLockedArtifact) artifact).hasReal();\n    }\n\n    private static Artifact findDependency( MavenProject project, Artifact upStreamArtifact )\n    {\n        if ( upStreamArtifact == null || isThreadLockedAndEmpty(upStreamArtifact))\n        {\n            return null;\n        }\n\n        String key = ArtifactUtils.key( upStreamArtifact.getGroupId(), upStreamArtifact.getArtifactId(),\n                                        upStreamArtifact.getVersion() );\n        final Set<Artifact> deps = project.getDependencyArtifacts();\n        for ( Artifact dep : deps )\n        {\n            String depKey = ArtifactUtils.key( dep.getGroupId(), dep.getArtifactId(), dep.getVersion() );\n            if ( key.equals( depKey ) )\n            {\n                return dep;\n            }\n        }\n        return null;\n\n    }\n\n    private void buildExecutionPlanItem( ExecutionPlanItem current, PhaseRecorder phaseRecorder, Schedule schedule,\n                                         ReactorContext reactorContext, ProjectSegment projectBuild,\n                                         DependencyContext dependencyContext )\n        throws LifecycleExecutionException\n    {\n        if ( schedule != null && schedule.isMojoSynchronized() )\n        {\n            synchronized ( current.getPlugin() )\n            {\n                buildExecutionPlanItem( reactorContext, current, projectBuild, dependencyContext, phaseRecorder );\n            }\n        }\n        else\n        {\n            buildExecutionPlanItem( reactorContext, current, projectBuild, dependencyContext, phaseRecorder );\n        }\n    }\n\n\n    private void buildExecutionPlanItem( ReactorContext reactorContext, ExecutionPlanItem node,\n                                         ProjectSegment projectBuild, DependencyContext dependencyContext,\n                                         PhaseRecorder phaseRecorder )\n        throws LifecycleExecutionException\n    {\n\n        MavenProject currentProject = projectBuild.getProject();\n\n        long buildStartTime = System.currentTimeMillis();\n\n        CurrentPhaseForThread.setPhase(  node.getLifecyclePhase() );\n\n        MavenSession sessionForThisModule = projectBuild.getSession();\n        try\n        {\n\n            if ( reactorContext.getReactorBuildStatus().isHaltedOrBlacklisted( currentProject ) )\n            {\n                return;\n            }\n\n            BuilderCommon.attachToThread( currentProject );\n\n            mojoExecutor.execute( sessionForThisModule, node.getMojoExecution(), reactorContext.getProjectIndex(),\n                                  dependencyContext, phaseRecorder );\n\n            final BuildSuccess summary =\n                new BuildSuccess( currentProject, System.currentTimeMillis() - buildStartTime );\n            reactorContext.getResult().addBuildSummary( summary );\n        }\n        finally\n        {\n            Thread.currentThread().setContextClassLoader( reactorContext.getOriginalContextClassLoader() );\n        }\n    }\n\n    public static boolean isWeaveMode( MavenExecutionRequest request )\n    {\n        return \"true\".equals( request.getUserProperties().getProperty( \"maven3.weaveMode\" ) );\n    }\n\n    public static void setWeaveMode( Properties properties )\n    {\n        properties.setProperty( \"maven3.weaveMode\", \"true\" );\n    }\n\n    static class ArtifactLink\n    {\n        private final Artifact artifactInThis;\n\n        private final Artifact upstream;\n\n        ArtifactLink( Artifact artifactInThis, Artifact upstream )\n        {\n            this.artifactInThis = artifactInThis;\n            this.upstream = upstream;\n        }\n\n        public void resolveFromUpstream()\n        {\n            artifactInThis.setFile( upstream.getFile() );\n            artifactInThis.setRepository( upstream.getRepository() );\n            artifactInThis.setResolved( true ); // Or maybe upstream.isResolved()....\n\n        }\n    }\n\n}",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T00:52:23.593890"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.6572113633155823,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0010854835854843259,
+      "Adapter": 0.002877376973628998,
+      "Builder": 0.24081142246723175,
+      "Decorator": 0.009441684931516647,
+      "Facade": 0.6572113633155823,
+      "FactoryMethod": 0.0018066049087792635,
+      "Memento": 0.0014305472141131759,
+      "None": 0.0013775425031781197,
+      "Observer": 0.007111870683729649,
+      "Prototype": 0.023344948887825012,
+      "Proxy": 0.0036943135783076286,
+      "Singleton": 0.009565369226038456,
+      "Visitor": 0.040241438895463943
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "internal",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ċ",
+      "Ġor",
+      "Ġmore",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ċ",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ċ",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ċ",
+      "Ġto",
+      "Ġyou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "Ċ",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ċ",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ċ",
+      "Ġsoftware",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "Ċ",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "Ċ",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ċ",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ġlimitations",
+      "Ċ",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "art",
+      "ifact",
+      "Art",
+      "ifact",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "art",
+      "ifact",
+      "Art",
+      "ifact",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "Build",
+      "Success",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "Exec",
+      "ution",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "M",
+      "aven",
+      "Exec",
+      "ution",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "exec",
+      "ution",
+      "M",
+      "aven",
+      "Session",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "L",
+      "if",
+      "ecycle",
+      "Exec",
+      "ution",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "M",
+      "aven",
+      "Exec",
+      "ution",
+      "Plan",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "lif",
+      "ecycle",
+      "Sche",
+      "dule",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ma",
+      "ven",
+      "project",
+      "M",
+      "aven",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "component",
+      "annot",
+      "ations",
+      "Component",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "component",
+      "annot",
+      "ations",
+      "Requ",
+      "irement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "code",
+      "haus",
+      "plex",
+      "us",
+      "log",
+      "ging",
+      "Log",
+      "ger",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Pro",
+      "perties",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Call"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachemavenlifecycleinternal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.18114467674244233
+      },
+      {
+        "index": 5,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.12442650801533897
+      },
+      {
+        "index": 21,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.4501627083109921
+      },
+      {
+        "index": 36,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": -0.19543000931180965
+      },
+      {
+        "index": 37,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "20the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.6392839094174646
+      },
+      {
+        "index": 65,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.2561524246475028
+      },
+      {
+        "index": 84,
+        "token": "AS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": -0.6349569081824666
+      },
+      {
+        "index": 98,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.2502488575373874
+      },
+      {
+        "index": 104,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "orgapachemavenartifactArtifact",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "orgapachemavenartifactArtifactUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "orgapachemavenexecutionBuildSuccess",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "orgapachemavenexecutionExecutionEvent",
+        "type": "identifier",
+        "shap_value": 0.12442650801533908
+      },
+      {
+        "index": 120,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "orgapachemavenexecutionMavenExecutionRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "orgapachemavenexecutionMavenSession",
+        "type": "identifier",
+        "shap_value": -0.24530743840230101
+      },
+      {
+        "index": 124,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "orgapachemavenlifecycleLifecycleExecutionException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "orgapachemavenlifecycleMavenExecutionPlan",
+        "type": "identifier",
+        "shap_value": 0.250248857537388
+      },
+      {
+        "index": 128,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "orgapachemavenlifecycleSchedule",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "orgapachemavenprojectMavenProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "orgcodehausplexuscomponentannotationsComponent",
+        "type": "identifier",
+        "shap_value": -0.05192726970843209
+      },
+      {
+        "index": 134,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "orgcodehausplexuscomponentannotationsRequirement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "orgcodehausplexusloggingLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": -0.020338521184004123
+      },
+      {
+        "index": 156,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "javautilconcurrentCall",
+        "type": "syntax",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleinternal",
+        "identifier",
+        0.0
+      ],
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.18114467674244233
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.12442650801533897
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.4501627083109921
+      ],
+      [
+        "under",
+        "identifier",
+        -0.19543000931180965
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.6392839094174646
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.2561524246475028
+      ],
+      [
+        "AS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        -0.6349569081824666
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.2502488575373874
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenartifactArtifact",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenartifactArtifactUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionBuildSuccess",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionExecutionEvent",
+        "identifier",
+        0.12442650801533908
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionMavenExecutionRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenexecutionMavenSession",
+        "identifier",
+        -0.24530743840230101
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleLifecycleExecutionException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleMavenExecutionPlan",
+        "identifier",
+        0.250248857537388
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenlifecycleSchedule",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachemavenprojectMavenProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsComponent",
+        "identifier",
+        -0.05192726970843209
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexuscomponentannotationsRequirement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgcodehausplexusloggingLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        -0.020338521184004123
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentCall",
+        "syntax",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.148472824618846,
+    "syntax_shap_sum": -0.020338521184004123,
+    "identifier_count": 122,
+    "syntax_count": 36,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      113,
+      115,
+      117,
+      119,
+      121,
+      123,
+      125,
+      127,
+      129,
+      131,
+      133,
+      135,
+      137
+    ],
+    "syntax_indices": [
+      0,
+      23,
+      101,
+      112,
+      114,
+      116,
+      118,
+      120,
+      122,
+      124,
+      126,
+      128,
+      130,
+      132,
+      134,
+      136,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.6572113633155823
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

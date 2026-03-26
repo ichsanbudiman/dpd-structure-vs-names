@@ -1,0 +1,1432 @@
+{
+  "sample_index": 1140,
+  "sample_metadata": {
+    "original_text": "package com.vladium.emma.instr;\n\nimport java.io.IOException;\nimport java.util.ArrayList;\nimport java.util.Arrays;\nimport java.util.Comparator;\nimport java.util.Iterator;\nimport java.util.List;\n\nimport com.vladium.jcd.cls.*;\nimport com.vladium.jcd.cls.attribute.*;\nimport com.vladium.jcd.cls.constant.CONSTANT_Class_info;\nimport com.vladium.jcd.cls.constant.CONSTANT_Long_info;\nimport com.vladium.jcd.cls.constant.CONSTANT_Methodref_info;\nimport com.vladium.jcd.cls.constant.CONSTANT_String_info;\nimport com.vladium.jcd.compiler.CodeGen;\nimport com.vladium.jcd.lib.Types;\nimport com.vladium.jcd.opcodes.IOpcodes;\nimport com.vladium.logging.Logger;\nimport com.vladium.util.ByteArrayOStream;\nimport com.vladium.util.IConstants;\nimport com.vladium.util.IntIntMap;\nimport com.vladium.util.IntObjectMap;\nimport com.vladium.util.IntSet;\nimport com.vladium.util.asserts.$assert;\nimport com.vladium.emma.IAppConstants;\nimport com.vladium.emma.data.ClassDescriptor;\nimport com.vladium.emma.data.CoverageOptions;\nimport com.vladium.emma.data.IMetadataConstants;\nimport com.vladium.emma.data.MethodDescriptor;\n\n\n\npublic\nfinal class InstrVisitor extends AbstractClassDefVisitor\n                         implements IClassDefVisitor, IAttributeVisitor, IOpcodes, IConstants\n{\n    \n    \n    \n\n    public static final class InstrResult\n    {\n        public boolean m_instrumented;\n        public ClassDescriptor m_descriptor;\n        \n    } \n    \n    public InstrVisitor (final CoverageOptions options)\n    {\n        m_excludeEmptyClasses = options.excludeEmptyClasses ();\n        m_excludeSyntheticMethods = options.excludeSyntheticMethods ();\n        m_excludeBridgeMethods = options.excludeBridgeMethods ();\n        m_doSUIDCompensation = options.doSUIDCompensation ();\n        \n        m_log = Logger.getLogger ();\n    }\n    \n    \n    public void process (final ClassDef cls,\n                         final boolean ignoreAlreadyInstrumented,\n                         final boolean instrument, final boolean metadata,\n                         final InstrResult out)\n    {\n        out.m_instrumented = false;\n        out.m_descriptor = null;\n        \n        if (! (instrument || metadata)) return; \n\n        if (cls.isInterface ())\n            return; \n        else\n        {\n            reset ();\n            \n            m_cls = cls;\n            \n            \n            \n            m_instrument = instrument;\n            m_metadata = metadata;\n            m_ignoreAlreadyInstrumented = ignoreAlreadyInstrumented;\n            \n            \n            \n            visit ((ClassDef) null, null); \n            \n            if (m_metadata)\n            {\n                setClassName (cls.getName ());\n                \n                out.m_descriptor = new ClassDescriptor (m_classPackageName, m_className, m_classSignature, m_classSrcFileName, m_classMethodDescriptors);\n            }\n            \n            out.m_instrumented = m_instrument;\n        }\n    }\n    \n\n    \n    \n    public final Object visit (final ClassDef ignore, final Object ctx)\n    {\n        final ClassDef cls = m_cls;\n        final String clsVMName = cls.getName ();\n        final String clsName = Types.vmNameToJavaName (clsVMName);\n        \n        final boolean trace1 = m_log.atTRACE1 (); \n        if (trace1) m_log.trace1 (\"visit\", \"class: [\" + clsVMName + \"]\");\n        \n        \n        \n        if (SKIP_SYNTHETIC_CLASSES && cls.isSynthetic ())\n        {\n            m_instrument = false;\n            m_metadata = false;\n            \n            if (trace1) m_log.trace1 (\"visit\", \"skipping synthetic class\");\n            return null;\n        }\n        \n        final IMethodCollection methods = cls.getMethods ();\n        \n        \n        if (m_excludeEmptyClasses && (methods.size () == 0))\n        {\n            m_instrument = false;\n            m_metadata = false;\n            \n            if (trace1) m_log.trace1 (\"visit\", \"skipping empty class\");\n            return null;\n        }\n        \n        \n        if (! m_warningIssued && clsName.startsWith (IAppConstants.APP_PACKAGE))\n        {\n            m_warningIssued = true;\n            \n            m_log.warning (IAppConstants.APP_NAME + \" classes appear to be included on the instrumentation\");\n            m_log.warning (\"path: this is not a correct way to use \" + IAppConstants.APP_NAME);\n        }\n        \n        \n        {\n            final int [] existing = cls.getFields (COVERAGE_FIELD_NAME);\n            if (existing.length > 0)\n            {\n                m_instrument = false;\n                m_metadata = false;\n                \n                if (m_ignoreAlreadyInstrumented)\n                {\n                    if (trace1) m_log.trace1 (\"visit\", \"skipping instrumented class\");\n                    return ctx;\n                }\n                else\n                {\n                    \n                    throw new IllegalStateException (\"class [\" + clsName + \"] appears to be instrumented already\");\n                }\n            }\n        }\n        \n        final IConstantCollection constants = cls.getConstants ();\n        \n        SyntheticAttribute_info syntheticMarker = null;\n        \n        \n        {\n            if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n                m_syntheticStringIndex = cls.addCONSTANT_Utf8 (Attribute_info.ATTRIBUTE_SYNTHETIC, true);\n        }\n                \n        \n        {\n            \n            \n            \n            \n            \n            final int coverageFieldOffset;\n            final String fieldDescriptor = \"[[Z\";\n            \n            \n            \n            \n            \n            final int fieldModifiers = IAccessFlags.ACC_PRIVATE | IAccessFlags.ACC_STATIC | IAccessFlags.ACC_FINAL;\n            \n            \n            if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n            {\n                final IAttributeCollection fieldAttributes = ElementFactory.newAttributeCollection (1);\n\n                syntheticMarker = new SyntheticAttribute_info (m_syntheticStringIndex);\n                fieldAttributes.add (syntheticMarker);\n    \n                coverageFieldOffset = cls.addField (COVERAGE_FIELD_NAME, fieldDescriptor,\n                    fieldModifiers, fieldAttributes);\n            }\n            else\n            {\n                coverageFieldOffset = cls.addField (COVERAGE_FIELD_NAME, fieldDescriptor,\n                    fieldModifiers);\n            }\n            \n            \n            m_coverageFieldrefIndex = cls.addFieldref (coverageFieldOffset);\n        }\n        \n        \n        {\n            \n            final String classJVMName = \"com/vladium/emma/rt/RT\";\n            final int class_index = cls.addClassref (classJVMName);\n            \n            \n            final String methodDescriptor = \"([[ZLjava/lang/String;J)V\";\n            final int nametype_index = cls.addNameType (\"r\", methodDescriptor);\n            \n            m_registerMethodrefIndex = constants.add (new CONSTANT_Methodref_info (class_index, nametype_index));\n        }\n        \n        \n        \n        \n        \n        {\n            \n            final String methodDescriptor = \"()[[Z\";\n            final int nametype_index = cls.addNameType (PRECLINIT_METHOD_NAME, methodDescriptor);\n            \n            m_preclinitMethodrefIndex = constants.add (new CONSTANT_Methodref_info (cls.getThisClassIndex (), nametype_index));\n        }\n        \n        \n        {\n            m_classNameConstantIndex = constants.add (new CONSTANT_String_info (cls.getThisClass ().m_name_index));\n        }\n        \n        \n        visit (methods, null);\n        \n        \n        \n        if (m_doSUIDCompensation)\n        {\n            \n            boolean compensate = ((m_clinitStatus & IMetadataConstants.METHOD_ADDED) != 0);\n            \n            int existingSUIDFieldCount = 0;\n            \n            if (compensate)\n            {\n                \n                {\n                    final int [] existing = cls.getFields (SUID_FIELD_NAME);\n                    existingSUIDFieldCount = existing.length;\n                    \n                    if (existingSUIDFieldCount > 0)\n                    {\n                        final IFieldCollection fields = cls.getFields ();\n                        \n                        for (int f = 0; f < existingSUIDFieldCount; ++ f)\n                        {\n                            final Field_info field = fields.get (existing [f]);\n                            if ((field.getAccessFlags () & (IAccessFlags.ACC_STATIC | IAccessFlags.ACC_FINAL))\n                                 == (IAccessFlags.ACC_STATIC | IAccessFlags.ACC_FINAL))\n                            {\n                                \n                                \n                                compensate = false;\n                                break;\n                            }\n                        }\n                    }\n                }\n                \n                \n                \n                \n                if (compensate && (cls.getThisClassIndex () == 0)) \n                {\n                    boolean serializable = false;\n                    \n                    final IInterfaceCollection interfaces = cls.getInterfaces ();\n                    for (int i = 0, iLimit = interfaces.size (); i < iLimit; ++ i)\n                    {\n                        final CONSTANT_Class_info ifc = (CONSTANT_Class_info) constants.get (interfaces.get (i));\n                        final String ifcName = ifc.getName (cls); \n                        if (JAVA_IO_SERIALIZABLE_NAME.equals (ifcName) || JAVA_IO_EXTERNALIZABLE_NAME.equals (ifcName))\n                        {\n                            serializable = true;\n                            break;\n                        }\n                    }\n                    \n                    if (! serializable) compensate = false;\n                }\n            }\n            \n            if (compensate)\n            {\n                if (existingSUIDFieldCount > 0)\n                {\n                    \n                    \n                    \n                    \n                    m_log.warning (\"class [\" + clsName + \"] declares a 'serialVersionUID'\");\n                    m_log.warning (\"field that is not static and final: this is likely an implementation mistake\");\n                    m_log.warning (\"and can interfere with \" + IAppConstants.APP_NAME + \"'s SUID compensation\");\n                }\n                \n                final String fieldDescriptor = \"J\";\n                final int fieldModifiers = IAccessFlags.ACC_PRIVATE | IAccessFlags.ACC_STATIC | IAccessFlags.ACC_FINAL;\n                final IAttributeCollection fieldAttributes = ElementFactory.newAttributeCollection (MARK_ADDED_ELEMENTS_SYNTHETIC ? 2 : 1);\n    \n                final int nameIndex = cls.addCONSTANT_Utf8 (Attribute_info.ATTRIBUTE_CONSTANT_VALUE, true);\n                final int valueIndex = constants.add (new CONSTANT_Long_info (cls.computeSUID (true))); \n                \n                final ConstantValueAttribute_info initializer = new ConstantValueAttribute_info (nameIndex, valueIndex);\n                fieldAttributes.add (initializer);\n                    \n                if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n                {\n                    if (syntheticMarker == null) syntheticMarker = new SyntheticAttribute_info (m_syntheticStringIndex);\n                    fieldAttributes.add (syntheticMarker);\n                }\n                \n                cls.addField (SUID_FIELD_NAME, fieldDescriptor, fieldModifiers, fieldAttributes);\n            }\n            \n        } \n        \n        \n        visit (cls.getAttributes (), null);\n        \n        return null;\n    }\n\n    \n    public final Object visit (final IMethodCollection methods, final Object ctx)\n    {\n        final ClassDef cls = m_cls;\n        \n        final boolean trace2 = m_log.atTRACE2 ();\n        \n        final int originalMethodCount = methods.size ();\n        final boolean constructMetadata = m_metadata;\n        \n        \n        \n        m_classBlockCounts = new int [originalMethodCount + 1];        \n        \n        if (constructMetadata)\n        {\n            \n            m_classBlockMetadata = new int [originalMethodCount + 1] [] []; \n            \n            m_classMethodDescriptors = new MethodDescriptor [originalMethodCount];\n        }\n        \n       \n        \n        \n        for (int m = 0; m < originalMethodCount; ++ m)\n        {\n            final Method_info method = methods.get (m);\n            m_methodName = method.getName (cls); \n            if (trace2) m_log.trace2 (\"visit\", (method.isSynthetic () ? \"synthetic \" : \"\") + \"method #\" + m + \": [\" + m_methodName + \"]\");\n            \n            final boolean isClinit = IClassDefConstants.CLINIT_NAME.equals (m_methodName);\n                        \n            \n            \n            boolean excluded = false;\n            \n            if (! isClinit)\n            {\n                if (m_excludeSyntheticMethods && method.isSynthetic ())\n                {\n                    excluded = true;\n                    if (trace2) m_log.trace2 (\"visit\", \"skipped synthetic method\");\n                }\n                else if (m_excludeBridgeMethods && method.isBridge ())\n                {\n                    excluded = true;\n                    if (trace2) m_log.trace2 (\"visit\", \"skipped bridge method\");\n                } \n            }\n            \n            if (excluded)\n            {\n                if (constructMetadata)\n                {\n                    m_classMethodDescriptors [m] = new MethodDescriptor (m_methodName, method.getDescriptor (cls), IMetadataConstants.METHOD_EXCLUDED, m_methodBlockSizes, null, 0);\n                }\n            }\n            else\n            {\n                if ((method.getAccessFlags () & (IAccessFlags.ACC_ABSTRACT | IAccessFlags.ACC_NATIVE)) != 0)\n                {\n                    if (constructMetadata)\n                    {\n                        m_classMethodDescriptors [m] = new MethodDescriptor (m_methodName, method.getDescriptor (cls), IMetadataConstants.METHOD_ABSTRACT_OR_NATIVE, m_methodBlockSizes, null, 0);\n                    }\n                    \n                    if (trace2) m_log.trace2 (\"visit\", \"skipped \" + (method.isAbstract () ? \"abstract\" : \"native\") + \" method\");\n                }\n                else \n                {\n                    \n                    m_methodFirstLine = 0;\n                    \n                    \n                    m_methodID = m;\n                    \n                    if (isClinit)\n                    {\n                        \n                        m_clinitID = m;\n                        if (trace2) m_log.trace2 (\"visit\", \"<clinit> method delayed\");\n                    }\n                    else\n                    {\n                        \n                        final IAttributeCollection attributes = method.getAttributes ();\n                        final int attributeCount = attributes.size ();\n                        for (int a = 0; a < attributeCount; ++ a)\n                        {\n                            final Attribute_info attribute = attributes.get (a);\n                            attribute.accept (this, ctx);\n                        }\n                        \n                        if (constructMetadata)\n                        {\n                            if ($assert.ENABLED) $assert.ASSERT (m_classBlockCounts [m_methodID] > 0, \"invalid block count for method \" + m_methodID + \": \" + m_classBlockCounts [m_methodID]);\n                            if ($assert.ENABLED) $assert.ASSERT (m_methodBlockSizes != null && m_methodBlockSizes.length == m_classBlockCounts [m_methodID], \"invalid block sizes map for method \" + m_methodID);\n                            \n                            final int [][] methodBlockMetadata = m_classBlockMetadata [m_methodID];\n                            final int status = (methodBlockMetadata == null ? IMetadataConstants.METHOD_NO_LINE_NUMBER_TABLE : 0);\n                            \n                            m_classMethodDescriptors [m] = new MethodDescriptor (m_methodName, method.getDescriptor (cls), status, m_methodBlockSizes, methodBlockMetadata, m_methodFirstLine);\n                        }\n                    }                \n                }\n            }\n        }\n        \n        \n        \n        \n        final boolean instrumentClinit = false; \n        final Method_info clinit;\n        \n        if (m_clinitID >= 0)\n        {\n            \n            \n            \n            clinit = methods.get (m_clinitID);\n            \n            m_classInstrMethodCount = originalMethodCount;\n        }\n        else\n        {\n            \n            \n            m_clinitStatus = IMetadataConstants.METHOD_ADDED;  \n            \n            final int attribute_name_index = cls.addCONSTANT_Utf8 (Attribute_info.ATTRIBUTE_CODE, true);\n            final int name_index = cls.addCONSTANT_Utf8 (IClassDefConstants.CLINIT_NAME, true);\n            final int descriptor_index = cls.addCONSTANT_Utf8 (\"()V\", true);\n            \n            final IAttributeCollection attributes;\n            \n            if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n                attributes = ElementFactory.newAttributeCollection (2);\n            else\n                attributes = ElementFactory.newAttributeCollection (1);\n            \n            final CodeAttribute_info code = new CodeAttribute_info (attribute_name_index,\n                0, 0,\n                new byte [] {(byte) _return},\n                AttributeElementFactory.newExceptionHandlerTable (0),\n                ElementFactory.newAttributeCollection (0));\n                \n            attributes.add (code);\n            \n            if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n            {\n                attributes.add (new SyntheticAttribute_info (m_syntheticStringIndex));\n            }\n            \n            clinit = new Method_info (IAccessFlags.ACC_STATIC | IAccessFlags.ACC_PRIVATE, name_index, descriptor_index, attributes);\n            \n            m_clinitID = cls.addMethod (clinit);\n            \n            if (trace2) m_log.trace2 (\"visit\", \"added synthetic <clinit> method\");\n            \n            \n            m_classInstrMethodCount = originalMethodCount + 1;\n        }\n        \n        if ($assert.ENABLED) $assert.ASSERT (m_classInstrMethodCount >= 0,\n            \"m_classInstrMethodCount not set\");\n        \n\n        \n        {\n            m_methodFirstLine = 0;\n            m_methodID = m_clinitID;\n            \n            if (trace2) m_log.trace2 (\"visit\", (clinit.isSynthetic () ? \"synthetic \" : \"\") + \"method #\" + m_methodID + \": [<clinit>]\");\n            \n            final IAttributeCollection attributes = clinit.getAttributes ();\n            final int attributeCount = attributes.size ();\n            for (int a = 0; a < attributeCount; ++ a)\n            {\n                final Attribute_info attribute = attributes.get (a);\n                attribute.accept (this, ctx);\n            }\n        }\n\n        \n        \n        {\n            final int attribute_name_index = cls.addCONSTANT_Utf8 (Attribute_info.ATTRIBUTE_CODE, true);\n            final int name_index = cls.addCONSTANT_Utf8 (PRECLINIT_METHOD_NAME, false);\n            final int descriptor_index = cls.addCONSTANT_Utf8 (\"()[[Z\", false);\n            \n            final IAttributeCollection attributes;\n            \n            if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n                attributes = ElementFactory.newAttributeCollection (2);\n            else\n                attributes = ElementFactory.newAttributeCollection (1);\n            \n            final ByteArrayOStream buf = new ByteArrayOStream (PRECLINIT_INIT_CAPACITY);  \n            {\n                final int [] blockCounts = m_classBlockCounts;\n                final int instrMethodCount = m_classInstrMethodCount; \n\n                if ($assert.ENABLED) $assert.ASSERT (blockCounts != null && blockCounts.length >= instrMethodCount,\n                    \"invalid block count map\");\n                \n                \n                \n                \n                CodeGen.push_int_value (buf, cls, instrMethodCount);\n                \n                \n                \n                \n                final int type_index = cls.addClassref (\"[[Z\");\n                buf.write4 (_multianewarray,\n                            type_index >>> 8,    \n                            type_index,          \n                            1); \n                \n                \n                \n                \n                buf.write4 (_dup,\n                \n                \n                \n                \n                            _putstatic,\n                            m_coverageFieldrefIndex >>> 8,    \n                            m_coverageFieldrefIndex);          \n                \n                \n                \n                for (int m = 0; m < instrMethodCount; ++ m)\n                {\n                    final int blockCount = blockCounts [m]; \n                    if (blockCount > 0)\n                    {\n                        \n                        buf.write (_dup);\n                        \n                        \n                        \n                        \n                        CodeGen.push_int_value (buf, cls, m);\n                        \n                        \n                        \n                        \n                        CodeGen.push_int_value (buf, cls, blockCount);\n                        \n                        \n                        \n                        \n                        buf.write3 (_newarray,\n                                    4, \n                        \n                        \n                                    _aastore);\n                        \n                        \n                    }\n                }\n                \n                \n                \n                {\n                    \n                    buf.write (_dup);\n                    \n                    \n                    \n                    CodeGen.push_constant_index (buf, m_classNameConstantIndex);\n                    \n                    \n\n                    buf.write3 (_ldc2_w,\n                                m_stampIndex >>> 8,    \n                                m_stampIndex);         \n                    \n                    \n                    \n                    buf.write3 (_invokestatic,\n                                m_registerMethodrefIndex >>> 8,    \n                                m_registerMethodrefIndex);         \n                    \n                    \n                }\n                \n                \n                buf.write (_areturn);\n                \n                \n            }\n\n            final CodeAttribute_info code = new CodeAttribute_info (attribute_name_index,\n                5, 0, \n                EMPTY_BYTE_ARRAY,\n                AttributeElementFactory.newExceptionHandlerTable (0),\n                ElementFactory.newAttributeCollection (0));\n            \n            code.setCode (buf.getByteArray (), buf.size ());\n                \n            attributes.add (code);\n            \n            if (MARK_ADDED_ELEMENTS_SYNTHETIC)\n            {\n                attributes.add (new SyntheticAttribute_info (m_syntheticStringIndex));\n            }\n            \n            final Method_info preclinit = new Method_info (IAccessFlags.ACC_STATIC | IAccessFlags.ACC_PRIVATE, name_index, descriptor_index, attributes);\n            cls.addMethod (preclinit);\n            \n            if (trace2) m_log.trace2 (\"visit\", \"added synthetic pre-<clinit> method\");\n        }\n\n        \n        if (constructMetadata)\n        {\n            if ($assert.ENABLED) $assert.ASSERT (m_classBlockCounts [m_methodID] > 0, \"invalid block count for method \" + m_methodID + \" (\" + IClassDefConstants.CLINIT_NAME + \"): \" + m_classBlockCounts [m_methodID]);\n            if ($assert.ENABLED) $assert.ASSERT (m_methodBlockSizes != null && m_methodBlockSizes.length == m_classBlockCounts [m_methodID], \"invalid block sizes map for method \" + m_methodID);\n            \n            final int [][] methodBlockMetadata = m_classBlockMetadata [m_methodID];\n            m_clinitStatus |= (methodBlockMetadata == null ? IMetadataConstants.METHOD_NO_LINE_NUMBER_TABLE : 0);\n            \n            \n            \n            if ((m_clinitStatus & IMetadataConstants.METHOD_ADDED) == 0)\n                m_classMethodDescriptors [m_methodID] = new MethodDescriptor (IClassDefConstants.CLINIT_NAME, clinit.getDescriptor (cls), m_clinitStatus, m_methodBlockSizes, methodBlockMetadata, m_methodFirstLine);\n        }\n        \n        return null;\n    }\n\n\n    public final Object visit (final IAttributeCollection attributes, Object ctx)\n    {\n        for (int a = 0, aCount = attributes.size (); a < aCount; ++ a)\n        {\n            \n            attributes.get (a).accept (this, ctx);\n        } \n\n        return null;\n    }\n    \n    \n    \n\n    public final Object visit (final CodeAttribute_info attribute, final Object ctx)\n    {\n        final boolean trace2 = m_log.atTRACE2 ();\n        final boolean trace3 = m_log.atTRACE3 ();\n        \n        final byte [] code = attribute.getCode ();\n        final int codeSize = attribute.getCodeSize ();\n        \n        if (trace2) m_log.trace2 (\"visit\", \"code attribute for method #\" + m_methodID + \": size = \" + codeSize);\n        \n        final IntSet leaders = new IntSet ();\n        \n        \n        \n        final IntIntMap  instructionMap = new IntIntMap ();\n        \n        \n        leaders.add (0); \n        \n        final IExceptionHandlerTable exceptions = attribute.getExceptionTable ();\n        final int exceptionCount = exceptions.size ();\n        for (int e = 0; e < exceptionCount; ++ e)\n        {\n            final Exception_info exception = exceptions.get (e);\n            leaders.add (exception.m_handler_pc);\n        }\n        \n        \n        final IntObjectMap branches = new IntObjectMap ();\n        \n        \n        \n        boolean branch = false;\n        boolean wide = false;\n\n        int instructionCount = 0;\n        instructionMap.put (0, 0);\n        \n        for (int ip = 0; ip < codeSize; )\n        {\n            final int opcode = 0xFF & code [ip];\n            int size = 0; \n            \n            \n            \n            \n            { \n                \n                int iv, ov;\n                \n                if (branch)\n                {\n                    \n                    leaders.add (ip);\n                    branch = false;\n                }\n                \n                switch (opcode)\n                {\n                    case _ifeq:\n                    case _iflt:\n                    case _ifle:\n                    case _ifne:\n                    case _ifgt:\n                    case _ifge:\n                    case _ifnull:\n                    case _ifnonnull:\n                    case _if_icmpeq:\n                    case _if_icmpne:\n                    case _if_icmplt:\n                    case _if_icmpgt:\n                    case _if_icmple:\n                    case _if_icmpge:\n                    case _if_acmpeq:\n                    case _if_acmpne:\n                    {\n                        \n                        int scan = ip + 1;\n                        ov = (code [scan] << 8) | (0xFF & code [++ scan]);\n                        \n                        final int target = ip + ov;\n                        leaders.add (target); \n                        \n                        branches.put (ip, new IFJUMP2 (opcode, target));\n                        branch = true;\n                    }\n                    break;\n\n\n                    case _goto:\n                    case _jsr:\n                    {\n                        \n                        int scan = ip + 1;\n                        ov = (code [scan] << 8) | (0xFF & code [++ scan]);\n                        \n                        final int target = ip + ov;\n                        leaders.add (target); \n                        \n                        branches.put (ip, new JUMP2 (opcode, target));\n                        branch = true;\n                    }\n                    break;\n\n\n                    case _lookupswitch:\n                    {\n                        int scan = ip + 4 - (ip & 3); \n                        \n                        ov = (code [scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                        leaders.add (ip + ov);\n                        \n                        \n                        \n                        final int npairs = ((0xFF & code [++ scan]) << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                        \n                        final int [] keys = new int [npairs];\n                        final int [] targets = new int [npairs + 1];\n                        targets [0] = ip + ov;\n                        \n                        for (int p = 0; p < npairs; ++ p)\n                        {\n                            \n                            \n                            iv = (code [++ scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                            keys [p] = iv;\n                            \n                            \n                            \n                            \n                            ov = (code [++ scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                            targets [p + 1] = ip + ov;\n                            leaders.add (ip + ov);\n                        }\n                        \n                        branches.put (ip, new LOOKUPSWITCH (keys, targets));\n                        branch = true;\n                        \n                        size = ip - scan - 1; \n                    }\n                    break;\n\n                    \n                    case _tableswitch:\n                    {\n                        int scan = ip + 4 - (ip & 3); \n                        \n                        ov = (code [scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                        leaders.add (ip + ov);\n                                                \n                        \n                        final int low = (code [++ scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                        \n                        \n                        final int high = (code [++ scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                        \n                        final int [] targets = new int [high - low + 2];\n                        targets [0] = ip + ov;\n                        \n                        for (int index = low; index <= high; ++ index)\n                        {\n                            \n                            ov = (code [++ scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                            targets [index - low + 1] = ip + ov;\n                            leaders.add (ip + ov);\n                            \n                        }\n\n                        branches.put (ip, new TABLESWITCH (low, high, targets));\n                        branch = true;\n                        \n                        size = ip - scan - 1; \n                    }\n                    break;\n                        \n\n                    case _goto_w:\n                    case _jsr_w:\n                    {\n                        int scan = ip + 1;\n                        \n                        ov = (code [scan] << 24) | ((0xFF & code [++ scan]) << 16) | ((0xFF & code [++ scan]) << 8) | (0xFF & code [++ scan]);\n                        final int target = ip + ov;\n                        \n                        leaders.add (target);\n                        \n                        branches.put (ip, new JUMP4 (opcode, target));\n                        branch = true;\n                    }\n                    break;\n\n\n                    case _ret:\n                    {\n                        int scan = ip + 1;\n                        iv = wide ? (((0xFF & code [scan]) << 8) | (0xFF & code [++ scan])) : (0xFF & code [scan]);\n                        \n                        branches.put (ip, new RET (opcode, iv));\n                        branch = true;\n                    } \n                    break; \n\n\n                    case _athrow:\n                    case _ireturn:\n                    case _lreturn:\n                    case _freturn:\n                    case _dreturn:\n                    case _areturn:\n                    case _return:\n                    {\n                        branches.put (ip, new TERMINATE (opcode));\n                        branch = true;\n                    }\n                    break;\n                    \n                } \n                \n            } \n            \n            \n            \n            \n            if (size == 0)\n                size = (wide ? WIDE_SIZE : NARROW_SIZE) [opcode];\n            else\n                size = -size;\n            \n            ip += size;\n            wide = (opcode == _wide);\n            \n            instructionMap.put (ip, ++ instructionCount);\n            \n        } \n        \n        \n        \n        \n        final int blockCount = leaders.size ();\n        if (trace2) m_log.trace2 (\"visit\", \"method contains \" + blockCount + \" basic blocks\");\n        \n        final BlockList blocks = new BlockList (blockCount);\n        \n        final int [] _leaders = new int [blockCount + 1]; \n        leaders.values (_leaders, 0);\n        _leaders [blockCount] = codeSize;\n        \n        Arrays.sort (_leaders);\n        \n        final int [] _branch_locations = branches.keys (); \n        Arrays.sort (_branch_locations);\n        \n        final IntIntMap leaderToBlockID = new IntIntMap (_leaders.length);\n        \n        if (m_metadata)\n        {\n            \n            \n            m_methodBlockSizes = new int [blockCount];\n            m_methodBlockOffsets = _leaders;\n        }\n\n        \n        \n        consumeSignatureData (m_methodID, _leaders);\n        \n        \n        \n        final int [] intHolder = new int [1];\n        int instr_count = 0, prev_instr_count;\n        \n        for (int bl = 0, br = 0; bl < blockCount; ++ bl)\n        {\n            final Block block = new Block ();\n            blocks.m_blocks.add (block);\n            \n            final int leader = _leaders [bl];\n            \n            block.m_first = leader; \n            leaderToBlockID.put (leader, bl);\n            \n            final int next_leader = _leaders [bl + 1];\n            boolean branchDelimited = false;\n            \n            prev_instr_count = instr_count;\n\n            if (_branch_locations.length > br)\n            {\n                final int next_branch_location = _branch_locations [br];\n                if (next_branch_location < next_leader)\n                {\n                    branchDelimited = true;\n                    \n                    block.m_length = next_branch_location - leader; \n                    \n                    if ($assert.ENABLED)\n                        $assert.ASSERT (instructionMap.get (next_branch_location, intHolder), \"no mapping for \" + next_branch_location);\n                    else\n                        instructionMap.get (next_branch_location, intHolder);\n                        \n                    instr_count = intHolder [0] + 1; \n                     \n                    block.m_branch = (Branch) branches.get (next_branch_location);\n                    block.m_branch.m_parentBlockID = bl; \n                    \n                    ++ br;\n                }\n            }\n            \n            if (! branchDelimited)\n            {\n                block.m_length = next_leader - leader; \n                \n                if ($assert.ENABLED)\n                    $assert.ASSERT (instructionMap.get (next_leader, intHolder), \"no mapping for \" + next_leader);\n                else\n                    instructionMap.get (next_leader, intHolder);\n                \n                instr_count = intHolder [0];\n            }\n            \n            block.m_instrCount = instr_count - prev_instr_count; \n            \n            if ($assert.ENABLED) $assert.ASSERT (block.m_length == 0 || block.m_instrCount > 0, \"invalid instr count for block \" + bl + \": \" + block.m_instrCount);\n            if (m_metadata) m_methodBlockSizes [bl] = block.m_instrCount; \n        }\n        \n        \n        \n        final Block [] _blocks = (Block []) blocks.m_blocks.toArray (new Block [blockCount]);\n        \n        for (int l = 0; l < blockCount; ++ l)\n        {\n            final Block block = _blocks [l];\n             \n            if (block.m_branch != null)\n            {\n                final int [] targets = block.m_branch.m_targets;\n                if (targets != null)\n                {\n                    for (int t = 0, targetCount = targets.length; t < targetCount; ++ t)\n                    {\n                        \n                        \n                        if ($assert.ENABLED)\n                            $assert.ASSERT (leaderToBlockID.get (targets [t], intHolder), \"no mapping for \" + targets [t]);\n                        else\n                            leaderToBlockID.get (targets [t], intHolder);\n                            \n                        targets [t] = intHolder [0];\n                    }\n                }\n            }\n        }\n\n        \n        \n        m_classBlockCounts [m_methodID] = blockCount;\n        \n        \n        {\n            if (trace2) m_log.trace2 (\"visit\", \"instrumenting... \");\n            \n            \n            final int localVarIndex = attribute.m_max_locals ++;\n            \n            if (m_methodID == m_clinitID) \n            {\n                 \n             \n                m_stampIndex = m_cls.getConstants ().add (new CONSTANT_Long_info (m_classSignature));\n                \n                blocks.m_header = new clinitHeader (this, localVarIndex);\n            }\n            else\n                blocks.m_header = new methodHeader (this, localVarIndex);\n            \n            int headerMaxStack = blocks.m_header.maxstack ();\n            int methodMaxStack = 0;\n            \n            for (int l = 0; l < blockCount; ++ l)\n            {\n                final Block block = _blocks [l];\n                \n                final CodeSegment insertion = new BlockSegment (this, localVarIndex, l);\n                block.m_insertion = insertion;\n                \n                final int insertionMaxStack = insertion.maxstack (); \n                if (insertionMaxStack > methodMaxStack)\n                    methodMaxStack = insertionMaxStack;\n            }\n            \n            \n            {\n                final int oldMaxStack = attribute.m_max_stack;\n                \n                attribute.m_max_stack += methodMaxStack; \n                \n                if (headerMaxStack > attribute.m_max_stack)\n                attribute.m_max_stack = headerMaxStack;\n                \n                if (trace3) m_log.trace3 (\"visit\", \"increasing maxstack by \" + (attribute.m_max_stack - oldMaxStack));\n            }\n            \n            if ($assert.ENABLED) $assert.ASSERT (blocks.m_header != null, \"header not set\");\n        }\n        \n\n        \n        if (trace2) m_log.trace2 (\"visit\", \"assembling... \");\n        \n        int newcodeCapacity = codeSize << 1;\n        if (newcodeCapacity < EMIT_CTX_MIN_INIT_CAPACITY) newcodeCapacity = EMIT_CTX_MIN_INIT_CAPACITY;\n\n        final ByteArrayOStream newcode = new ByteArrayOStream (newcodeCapacity); \n        final EmitCtx emitctx = new EmitCtx (blocks, newcode);\n        \n        \n        final int [] jumpAdjOffsets = new int [blockCount]; \n        final int [] jumpAdjMap = new int [jumpAdjOffsets.length]; \n        \n        if ($assert.ENABLED) $assert.ASSERT (jumpAdjOffsets.length == jumpAdjMap.length,\n            \"jumpAdjOffsets and jumpAdjMap length mismatch\");\n        \n        \n        blocks.m_header.emit (emitctx);\n        \n        jumpAdjMap [0] = emitctx.m_out.size ();\n        \n        \n        for (int l = 0; l < blockCount; ++ l)\n        {\n            final Block block = _blocks [l];\n            \n            if (l + 1 < blockCount)\n            {\n                jumpAdjOffsets [l + 1] = _blocks [l].m_first + _blocks [l].m_length; \n            }\n            \n            block.emit (emitctx, code);\n            \n            \n            if (l + 1 < blockCount)\n            {\n                jumpAdjMap [l + 1] = emitctx.m_out.size () - _blocks [l + 1].m_first;\n            }\n        }\n        \n        m_methodJumpAdjOffsets = jumpAdjOffsets;\n        m_methodJumpAdjValues = jumpAdjMap;\n        \n        if (trace3)\n        {\n            final StringBuffer s = new StringBuffer (\"jump adjustment map:\" + EOL);\n            for (int a = 0; a < jumpAdjOffsets.length; ++ a)\n            {\n                s.append (\"    \" + jumpAdjOffsets [a] + \": +\" + jumpAdjMap [a]);\n                if (a < jumpAdjOffsets.length - 1) s.append (EOL);\n            }\n            \n            m_log.trace3 (\"visit\", s.toString ());\n        }\n        \n        final byte [] _newcode = newcode.getByteArray (); \n        final int _newcodeSize = newcode.size ();\n         \n        \n        \n        \n        if (trace3) m_log.trace3 (\"visit\", \"backpatching \" + emitctx.m_backpatchQueue.size () + \" ip(s)\");\n        \n        for (Iterator i = emitctx.m_backpatchQueue.iterator (); i.hasNext (); )\n        {\n            final int [] patchData = (int []) i.next ();\n            int ip = patchData [1];\n            \n            if ($assert.ENABLED) $assert.ASSERT (patchData != null, \"null patch data for ip \" + ip);\n            \n            final int jump = _blocks [patchData [3]].m_first - patchData [2];\n            if ($assert.ENABLED) $assert.ASSERT (jump > 0, \"negative backpatch jump offset \" + jump + \" for ip \" + ip);\n            \n            switch (patchData [0])\n            {\n                case 4:\n                {\n                    _newcode [ip ++] = (byte) (jump >>> 24);\n                    _newcode [ip ++] = (byte) (jump >>> 16);\n                    \n                } \n                \n                case 2:\n                {\n                    _newcode [ip ++] = (byte) (jump >>> 8);\n                    _newcode [ip] = (byte) jump;\n                }\n            }\n        }\n        \n        attribute.setCode (_newcode, _newcodeSize);\n        if (trace2) m_log.trace2 (\"visit\", \"method assembled into \" + _newcodeSize + \" code bytes\");\n\n        \n        \n        final IExceptionHandlerTable exceptionTable = attribute.getExceptionTable ();\n        for (int e = 0; e < exceptionTable.size (); ++ e)\n        {\n            final Exception_info exception = exceptionTable.get (e);\n            \n            int adjSegment = lowbound (jumpAdjOffsets, exception.m_start_pc);\n            exception.m_start_pc += jumpAdjMap [adjSegment];\n            \n            adjSegment = lowbound (jumpAdjOffsets, exception.m_end_pc);\n            exception.m_end_pc += jumpAdjMap [adjSegment];\n            \n            adjSegment = lowbound (jumpAdjOffsets, exception.m_handler_pc);\n            exception.m_handler_pc += jumpAdjMap [adjSegment];\n        }\n\n        \n        \n        final IAttributeCollection attributes = attribute.getAttributes ();\n        final int attributeCount = attributes.size ();\n        for (int a = 0; a < attributeCount; ++ a)\n        {\n            final Attribute_info nested = attributes.get (a);\n            nested.accept (this, ctx);\n        }\n        \n        return null;\n    }\n    \n\n    public final Object visit (final LineNumberTableAttribute_info attribute, final Object ctx)\n    {\n        final boolean trace2 = m_log.atTRACE2 ();\n        final boolean trace3 = m_log.atTRACE3 (); \n        if (trace2) m_log.trace2 (\"visit\", \"attribute: [\" + attribute.getName (m_cls) + \"]\");\n        \n        final int lineCount = attribute.size ();\n        \n        if (m_metadata)\n        {\n            if (trace2) m_log.trace2 (\"visit\", \"processing line number table for metadata...\");\n            \n            final int blockCount = m_classBlockCounts [m_methodID];\n            if ($assert.ENABLED) $assert.ASSERT (blockCount > 0, \"invalid method block count for method \" + m_methodID);\n            \n            final int [][] blockLineMap = new int [blockCount][];\n            \n            if ($assert.ENABLED) $assert.ASSERT (blockCount + 1 == m_methodBlockOffsets.length,\n                    \"invalid m_methodBlockOffsets\");\n            \n            if (lineCount == 0)\n            {\n                for (int bl = 0; bl < blockCount; ++ bl)\n                    blockLineMap [bl] = EMPTY_INT_ARRAY;\n            }\n            else\n            {\n                \n\n                final LineNumber_info [] sortedLines = new LineNumber_info [attribute.size ()];\n                \n                for (int l = 0; l < lineCount; ++ l)\n                {\n                    final LineNumber_info line = attribute.get (l);\n                    sortedLines [l] = line;\n                }\n                \n                Arrays.sort (sortedLines, LINE_NUMBER_COMPARATOR);\n                \n                \n                \n                final int [] methodBlockOffsets = m_methodBlockOffsets;\n                \n                LineNumber_info line = sortedLines [0]; \n                LineNumber_info prev_line = null;\n                \n                \n                m_methodFirstLine = line.m_line_number;\n                \n                for (int bl = 0, l = 0; bl < blockCount; ++ bl)\n                {                   \n                    final IntSet blockLines = new IntSet ();\n                    \n                    if ((prev_line != null) && (line.m_start_pc > methodBlockOffsets [bl]))\n                    {\n                        blockLines.add (prev_line.m_line_number);\n                    }\n                    \n                    while (line.m_start_pc < methodBlockOffsets [bl + 1])\n                    {\n                        blockLines.add (line.m_line_number);\n                        \n                        if (l == lineCount - 1)\n                            break;\n                        else\n                        {\n                            prev_line = line;\n                            line = sortedLines [++ l]; \n                        }\n                    }\n                    \n                    blockLineMap [bl] = blockLines.values ();\n                }                \n            }\n            \n            m_classBlockMetadata [m_methodID] = blockLineMap;\n            \n            if (trace3)\n            {\n                StringBuffer s = new StringBuffer (\"block-line map for method #\" + m_methodID + \":\");\n                for (int bl = 0; bl < blockCount; ++ bl)\n                {\n                    s.append (EOL);\n                    s.append (\"    block \" + bl + \": \");\n                    \n                    final int [] lines = blockLineMap [bl];\n                    for (int l = 0; l < lines.length; ++ l)\n                    {\n                        if (l != 0) s.append (\", \");\n                        s.append (lines [l]);\n                    }\n                }\n                \n                m_log.trace3 (\"visit\", s.toString ());\n            }\n        }\n        \n        for (int l = 0; l < lineCount; ++ l)\n        {\n            final LineNumber_info line = attribute.get (l);\n            \n            \n            \n            \n            int adjSegment = lowbound (m_methodJumpAdjOffsets, line.m_start_pc);                \n            line.m_start_pc += m_methodJumpAdjValues [adjSegment];\n        }\n        \n        return null;\n    }\n    \n    \n    \n\n    \n\n    public final Object visit (final ExceptionsAttribute_info attribute, final Object ctx)\n    {\n        return null;\n    }\n    \n    public final Object visit (final ConstantValueAttribute_info attribute, final Object ctx)\n    {\n        return null;\n    }\n    \n    public final Object visit (final SourceFileAttribute_info attribute, final Object ctx)\n    {\n        String value = attribute.getSourceFile (m_cls).m_value;\n        \n        \n        \n        \n        \n        if ((value != null) && (value.length () > 0))\n        {\n            \n            \n            \n            \n            \n            int lastSlash = value.lastIndexOf ('\\\\');\n            if (lastSlash >= 0)\n                value = value.substring (lastSlash + 1);\n            else if ((lastSlash = value.lastIndexOf ('/')) >= 0)\n                value = value.substring (lastSlash + 1);\n            \n            m_classSrcFileName = value;\n        }\n\n        return null;\n    }\n\n    public final Object visit (final SyntheticAttribute_info attribute, final Object ctx)\n    {\n        return null;\n    }\n    \n    public final Object visit (final BridgeAttribute_info attribute, final Object ctx)\n    {\n        return null;\n    }\n    \n    public final Object visit (final InnerClassesAttribute_info attribute, final Object ctx)\n    {\n        return null;\n    }\n    \n    public final Object visit (final GenericAttribute_info attribute, final Object ctx)\n    {\n        return null;\n    }\n    \n    \n\n    \n    \n    \n    \n    \n    private static final class BlockList\n    {\n        BlockList ()\n        {\n            m_blocks = new ArrayList ();\n        }\n        \n        BlockList (final int capacity)\n        {\n            m_blocks = new ArrayList (capacity);\n        }\n        \n        final List  m_blocks; \n        CodeSegment m_header;\n        \n    } \n    \n    \n    private static final class Block\n    {\n        int m_first;    \n        \n        int m_length;   \n        int m_instrCount; \n        \n        \n        \n\n\n\n\n//\n\n\n        \n        \n        void emit (final EmitCtx ctx, final byte [] code) \n        {\n            final ByteArrayOStream out = ctx.m_out;\n            final int first = m_first;\n            \n            m_first = out.size (); \n            \n            for (int i = 0, length = m_length; i < length; ++ i)\n            {\n                out.write (code [first + i]);\n            }\n            \n            if (m_insertion != null)\n                m_insertion.emit (ctx);\n            \n            if (m_branch != null)\n                m_branch.emit (ctx);\n        }\n        \n        public CodeSegment m_insertion;\n        public Branch m_branch; \n        \n    } \n    \n    \n    static final class EmitCtx\n    {\n        \n        \n        EmitCtx (final BlockList blocks, final ByteArrayOStream out)\n        {\n            m_blocks = blocks;\n            m_out = out;\n            \n            m_backpatchQueue = new ArrayList ();\n        }\n        \n        final BlockList m_blocks;\n        final ByteArrayOStream m_out;\n        final List  m_backpatchQueue;\n        \n    } \n    \n    \n    \n    static abstract class Branch\n    {\n        protected Branch (final int opcode, final int [] targets)\n        {\n            m_opcode = (byte) opcode;\n            m_targets = targets;\n        }\n        \n        \n        int maxlength () { return 1; }\n        \n        abstract void emit (EmitCtx ctx);\n        \n        \n        protected final void emitJumpOffset2 (final EmitCtx ctx, final int ip, final int targetBlockID)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            \n            if (targetBlockID <= m_parentBlockID)\n            {\n                \n                final int jumpOffset = ((Block) ctx.m_blocks.m_blocks.get (targetBlockID)).m_first - ip;\n                \n                out.write2 (jumpOffset >>> 8,   \n                            jumpOffset);         \n            }\n            else\n            {\n                final int jumpOffsetLocation = out.size (); \n                \n                \n                out.write2 (0,\n                            0);\n                \n                ctx.m_backpatchQueue.add (new int [] {2, jumpOffsetLocation, ip, targetBlockID});\n            }\n        }\n        \n        protected final void emitJumpOffset4 (final EmitCtx ctx, final int ip, final int targetBlockID)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            \n            if (targetBlockID <= m_parentBlockID)\n            {\n                \n                final int jumpOffset = ((Block) ctx.m_blocks.m_blocks.get (targetBlockID)).m_first - ip;\n                \n                out.write4 (jumpOffset >>> 24,    \n                            jumpOffset >>> 16,    \n                            jumpOffset >>> 8,     \n                            jumpOffset);           \n            }\n            else\n            {\n                final int jumpOffsetLocation = out.size (); \n                \n                \n                out.write4 (0,\n                            0,\n                            0,\n                            0);\n                \n                ctx.m_backpatchQueue.add (new int [] {4, jumpOffsetLocation, ip, targetBlockID});\n            }\n        } \n        \n        final byte m_opcode;\n        final int [] m_targets; \n        \n        int m_parentBlockID;\n        \n    } \n    \n    \n    \n    static final class TERMINATE extends Branch \n    {\n        TERMINATE (final int opcode)\n        {\n            super (opcode, null);\n        }      \n        \n        int length () { return 1; }\n        \n        void emit (final EmitCtx ctx)\n        {\n            ctx.m_out.write (m_opcode);\n        }\n        \n    } \n    \n    \n    static final class RET extends Branch \n    {\n        RET (final int opcode, final int varindex)\n        {\n            super (opcode, null);\n            m_varindex = varindex;\n        }      \n        \n        int length () { return (m_varindex <= 0xFF) ? 2 : 3; }\n        \n        void emit (final EmitCtx ctx)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            \n            if (m_varindex <= 0xFF)\n            {\n                out.write2 (m_opcode,\n                            m_varindex);  \n            }\n            else\n            {\n                out.write4 (_wide,\n                            m_opcode,\n                            m_varindex >>> 8,   \n                            m_varindex);         \n            }\n        }\n        \n        final int m_varindex;\n        \n    } \n    \n    \n    static final class JUMP2 extends Branch \n    {\n        JUMP2 (final int opcode, final int target)\n        {\n            super (opcode, new int [] {target});\n        }\n        \n        int maxlength () { return 5; }\n        \n        void emit (final EmitCtx ctx)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            final int targetBlockID = m_targets [0];\n            final int ip = out.size ();\n            \n            \n            \n            out.write (m_opcode);\n            emitJumpOffset2 (ctx, ip, targetBlockID);\n        }\n        \n    } \n    \n    \n    static final class JUMP4 extends Branch \n    {\n        JUMP4 (final int opcode, final int target)\n        {\n            super (opcode, new int [] {target});\n        }\n        \n        int maxlength () { return 5; }\n        \n        void emit (final EmitCtx ctx)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            final int targetBlockID = m_targets [0];\n            final int ip = out.size ();\n            \n            out.write (m_opcode);\n            emitJumpOffset4 (ctx, ip, targetBlockID);\n        }\n        \n    } \n    \n    \n    static final class IFJUMP2 extends Branch \n    {\n        IFJUMP2 (final int opcode, final int target)\n        {\n            super (opcode, new int [] {target});\n        }\n        \n        int maxlength () { return 8; }\n        \n        void emit (final EmitCtx ctx)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            final int targetBlockID = m_targets [0];\n            final int ip = out.size ();\n            \n            \n            \n            out.write (m_opcode);\n            emitJumpOffset2 (ctx, ip, targetBlockID);\n        }\n        \n    } \n\n    \n    static final class LOOKUPSWITCH extends Branch\n    {\n        LOOKUPSWITCH (final int [] keys, final int [] targets )\n        {\n            super (_lookupswitch, targets);\n            m_keys = keys;\n        }\n        \n        int maxlength () { return 12 + (m_keys.length << 3); }\n        \n        void emit (final EmitCtx ctx)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            final int ip = out.size ();\n            \n            out.write (m_opcode);\n            \n            \n            for (int p = 0, padCount = 3 - (ip & 3); p < padCount; ++ p) out.write (0);\n             \n            \n            emitJumpOffset4 (ctx, ip, m_targets [0]);\n            \n            \n            final int npairs = m_keys.length;\n            out.write4 (npairs >>> 24,  \n                        npairs >>> 16,  \n                        npairs >>> 8,   \n                        npairs);        \n            \n            \n            for (int t = 1; t < m_targets.length; ++ t)\n            {\n                final int key = m_keys [t - 1];\n                out.write4 (key >>> 24,  \n                            key >>> 16,  \n                            key >>> 8,   \n                            key);         \n\n                \n                emitJumpOffset4 (ctx, ip, m_targets [t]); \n            }\n        }\n        \n        final int [] m_keys;\n        \n    } \n\n\n    static final class TABLESWITCH extends Branch\n    {\n        TABLESWITCH (final int low, final int high, final int [] targets )\n        {\n            super (_tableswitch, targets);\n            m_low = low;\n            m_high = high;\n        }\n        \n        int maxlength () { return 12 + (m_targets.length << 2); }\n        \n        void emit (final EmitCtx ctx)\n        {\n            final ByteArrayOStream out = ctx.m_out;\n            final int ip = out.size ();\n            \n            \n            \n            out.write (m_opcode);\n            \n            \n            for (int p = 0, padCount = 3 - (ip & 3); p < padCount; ++ p) out.write (0);\n             \n            \n            emitJumpOffset4 (ctx, ip, m_targets [0]);\n                        \n            \n            final int low = m_low;\n            out.write4 (low >>> 24,  \n                        low >>> 16,  \n                        low >>> 8,   \n                        low);        \n            \n            final int high = m_high;\n            out.write4 (high >>> 24,  \n                        high >>> 16,  \n                        high >>> 8,   \n                        high);        \n                        \n            \n            for (int t = 1; t < m_targets.length; ++ t)\n            {\n                \n                emitJumpOffset4 (ctx, ip, m_targets [t]); \n            }\n        }\n            \n        final int m_low, m_high;\n            \n    } \n    \n    \n    \n    static abstract class CodeSegment\n    {\n        CodeSegment (final InstrVisitor visitor)\n        {\n            m_visitor = visitor; \n        }\n        \n        abstract int length ();\n        abstract int maxstack ();\n        abstract void emit (EmitCtx ctx);\n        \n        \n        final InstrVisitor m_visitor;\n        \n    } \n    \n    \n    static final class clinitHeader extends CodeSegment\n    {\n        clinitHeader (final InstrVisitor visitor, final int localVarIndex)\n        {\n            super (visitor);\n            final ByteArrayOStream buf = new ByteArrayOStream (CLINIT_HEADER_INIT_CAPACITY); \n            m_buf = buf;\n            \n            final ClassDef cls = visitor.m_cls;\n            \n            final int [] blockCounts = visitor.m_classBlockCounts;\n            final int instrMethodCount = visitor.m_classInstrMethodCount; \n            if ($assert.ENABLED) $assert.ASSERT (blockCounts != null && blockCounts.length >= instrMethodCount,\n                \"invalid block count map\");\n            \n            final int coverageFieldrefIndex = visitor.m_coverageFieldrefIndex;\n            final int preclinitMethodrefIndex = visitor.m_preclinitMethodrefIndex;\n            final int classNameConstantIndex = visitor.m_classNameConstantIndex;\n            \n            if ($assert.ENABLED)\n            {\n                $assert.ASSERT (coverageFieldrefIndex > 0, \"invalid coverageFieldrefIndex\");\n                $assert.ASSERT (preclinitMethodrefIndex > 0, \"invalid registerMethodrefIndex\");\n                $assert.ASSERT (classNameConstantIndex > 0, \"invalid classNameConstantIndex\");\n            }\n\n            \n            buf.write3 (_invokestatic,\n                        preclinitMethodrefIndex >>> 8,    \n                        preclinitMethodrefIndex);         \n\n            \n\n            \n            \n\n            \n            \n            \n            CodeGen.push_int_value (buf, cls, visitor.m_methodID);\n            \n            \n            \n            \n            buf.write (_aaload);\n            \n            \n            \n            \n            CodeGen.store_local_object_var (buf, localVarIndex);\n            \n            \n        }\n        \n        int length () { return m_buf.size (); }\n        int maxstack () { return 2; } \n        \n        void emit (final EmitCtx ctx)\n        {\n            \n            try\n            {\n                m_buf.writeTo (ctx.m_out);\n            }\n            catch (IOException ioe)\n            {\n                if ($assert.ENABLED) $assert.ASSERT (false, ioe.toString ());\n            }\n        }\n        \n        \n        private final ByteArrayOStream m_buf;\n        \n        private static final int CLINIT_HEADER_INIT_CAPACITY = 32; \n        \n    } \n    \n    \n    static final class methodHeader extends CodeSegment\n    {\n        methodHeader (final InstrVisitor visitor, final int localVarIndex)\n        {\n            super (visitor);\n            final ByteArrayOStream buf = new ByteArrayOStream (HEADER_INIT_CAPACITY);\n            m_buf = buf;\n            \n            final ClassDef cls = visitor.m_cls;\n            final int coverageFieldrefIndex = visitor.m_coverageFieldrefIndex;\n            final int preclinitMethodrefIndex = visitor.m_preclinitMethodrefIndex;\n\n            \n            \n\n            \n            buf.write4 (_getstatic,\n                        coverageFieldrefIndex >>> 8, \n                        coverageFieldrefIndex,       \n                        _dup);\n            \n            \n            \n            \n            \n            \n            \n            buf.write3 (_ifnonnull, \n                        0,\n                        3 +  4);\n                        \n            \n            \n            \n            {\n                buf.write4 (_pop,\n                            _invokestatic,\n                            preclinitMethodrefIndex >>> 8,    \n                            preclinitMethodrefIndex);         \n                            \n                \n            }\n\n            \n            CodeGen.push_int_value (buf, cls, visitor.m_methodID);\n            \n            \n            \n            \n            buf.write (_aaload);\n            \n            \n            \n            \n            CodeGen.store_local_object_var (buf, localVarIndex);\n            \n            \n        }\n        \n        int length () { return m_buf.size (); }\n        int maxstack () { return 2; } \n        \n        void emit (final EmitCtx ctx)\n        {\n            \n            try\n            {\n                m_buf.writeTo (ctx.m_out);\n            }\n            catch (IOException ioe)\n            {\n                if ($assert.ENABLED) $assert.ASSERT (false, ioe.toString ());\n            }\n        }\n        \n        \n        private final ByteArrayOStream m_buf;\n        \n        private static final int HEADER_INIT_CAPACITY = 16;\n        \n    } \n    \n    \n    static final class BlockSegment extends CodeSegment\n    {\n        public BlockSegment (final InstrVisitor visitor, final int localVarIndex, final int blockID)\n        {\n            super (visitor);\n            final ByteArrayOStream buf = new ByteArrayOStream (BLOCK_INIT_CAPACITY); \n            m_buf = buf;\n                        \n            final ClassDef cls = visitor.m_cls;\n            \n            \n            CodeGen.load_local_object_var (buf, localVarIndex);\n            \n            \n            \n            \n            CodeGen.push_int_value (buf, cls, blockID);\n            \n            \n            \n            \n            buf.write2 (_iconst_1,\n            \n            \n            \n            \n                        _bastore);\n            \n            \n        }\n        \n        int length () { return m_buf.size (); }\n        int maxstack () { return 3; } \n        \n        void emit (final EmitCtx ctx)\n        {\n            \n            try\n            {\n                m_buf.writeTo (ctx.m_out);\n            }\n            catch (IOException ioe)\n            {\n                if ($assert.ENABLED) $assert.ASSERT (false, ioe.toString ());\n            }\n        }\n        \n        \n        private final ByteArrayOStream m_buf;\n        \n        private static final int BLOCK_INIT_CAPACITY = 16;\n        \n    } \n    \n    \n    private static final class LineNumberComparator implements Comparator\n    {\n        public final int compare (final Object o1, final Object o2)\n        {\n            return ((LineNumber_info) o1).m_start_pc - ((LineNumber_info) o2).m_start_pc;\n        }\n        \n    } \n  \n  \n  \n    private void setClassName (final String fullName)\n    {\n        if ($assert.ENABLED) $assert.ASSERT (fullName != null && fullName.length () > 0,\n            \"null or empty input: fullName\");\n        \n        final int lastSlash = fullName.lastIndexOf ('/');\n        if (lastSlash < 0)\n        {\n            m_classPackageName = \"\";\n            m_className = fullName;\n        }\n        else\n        {\n            if ($assert.ENABLED) $assert.ASSERT (lastSlash < fullName.length () - 1,\n                \"malformed class name [\" + fullName + \"]\");\n\n            m_classPackageName = fullName.substring (0, lastSlash);\n            m_className = fullName.substring (lastSlash + 1);\n        }   \n    }\n    \n    private void consumeSignatureData (final int methodID, final int [] basicBlockOffsets)\n    {\n        \n        \n        \n        \n        \n        final int temp1 = basicBlockOffsets.length;\n        long temp2 = NBEAST * m_classSignature + (methodID + 1) * temp1;\n        \n        for (int i = 1; i < temp1; ++ i) \n        {\n            temp2 = NBEAST * temp2 + basicBlockOffsets [i];\n        }\n        \n        m_classSignature = temp2;\n    }\n     \n    \n    \n  \n    \n    private static int lowbound (final int [] values, final int x)\n    {\n        int low = 0, high = values.length - 1;\n        \n        \n        \n        while (low <= high)\n        {\n            final int m = (low + high) >> 1;\n            final int v = values [m];\n            \n            if (v == x)\n                return m;\n            else if (v < x)\n                low = m + 1;\n            else \n                high = m - 1;\n        }\n        \n        return high;\n    }\n    \n    private void reset ()\n    {\n        \n        \n        m_instrument = false;\n        m_metadata = false;\n        m_ignoreAlreadyInstrumented = false;\n        \n        m_cls = null;\n        m_classPackageName = null;\n        m_className = null;\n        m_classSrcFileName = null;\n        m_classBlockMetadata = null;\n        m_classMethodDescriptors = null;\n        \n        m_syntheticStringIndex = -1;\n        m_coverageFieldrefIndex = -1;\n        m_registerMethodrefIndex = -1;\n        m_preclinitMethodrefIndex = -1;\n        m_classNameConstantIndex = -1;\n        m_clinitID = -1;\n        m_clinitStatus = 0;\n        m_classInstrMethodCount = -1;\n        m_classBlockCounts = null;\n        m_classSignature = 0;\n        \n        m_methodID = -1;\n        m_methodName = null;\n        m_methodFirstLine = 0;\n        m_methodBlockOffsets = null;\n        m_methodJumpAdjOffsets = null;\n        m_methodJumpAdjValues = null;\n    }\n    \n    \n    private final boolean m_excludeEmptyClasses;\n    private final boolean m_excludeSyntheticMethods;\n    private final boolean m_excludeBridgeMethods;\n    private final boolean m_doSUIDCompensation;\n    \n    private final Logger m_log; \n    \n    \n    \n    private boolean m_warningIssued;\n    \n    \n    \n    \n    private boolean m_instrument;\n    private boolean m_metadata;\n    private boolean m_ignoreAlreadyInstrumented;\n    \n     ClassDef m_cls;\n    private String m_classPackageName; \n    private String m_className; \n    private String m_classSrcFileName;\n    private int [][][] m_classBlockMetadata; \n    private MethodDescriptor [] m_classMethodDescriptors;\n    \n    \n    private int m_syntheticStringIndex;     \n     int m_coverageFieldrefIndex;    \n    private int m_registerMethodrefIndex;   \n     int m_preclinitMethodrefIndex;  \n     int m_classNameConstantIndex;   \n    private int m_stampIndex;               \n    private int m_clinitID;                 \n    private int m_clinitStatus;\n     int m_classInstrMethodCount;    \n     int [] m_classBlockCounts;      \n    private long m_classSignature;\n    \n    \n     int m_methodID;                 \n    private String m_methodName;\n    private int m_methodFirstLine;\n    private int [] m_methodBlockOffsets;    \n    private int [] m_methodBlockSizes;\n    private int [] m_methodJumpAdjOffsets;    \n    private int [] m_methodJumpAdjValues;        \n    \n    \n    private static final long NBEAST = 16661; \n\n    private static final String COVERAGE_FIELD_NAME = \"$VR\" + \"c\";\n    private static final String SUID_FIELD_NAME = \"serialVersionUID\";\n    private static final String PRECLINIT_METHOD_NAME = \"$VR\" + \"i\";\n\n    private static final String JAVA_IO_SERIALIZABLE_NAME = \"java/io/Serializable\";\n    private static final String JAVA_IO_EXTERNALIZABLE_NAME = \"java/io/Externalizable\";\n    \n    private static final int EMIT_CTX_MIN_INIT_CAPACITY = 64; \n    private static final int PRECLINIT_INIT_CAPACITY = 128; \n    private static final boolean MARK_ADDED_ELEMENTS_SYNTHETIC = true;\n    \n    \n    private static final boolean SKIP_SYNTHETIC_CLASSES = false;\n    \n    private static final LineNumberComparator LINE_NUMBER_COMPARATOR = new LineNumberComparator ();\n    \n    private static final byte [] EMPTY_BYTE_ARRAY = new byte [0];\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T04:13:25.156949"
+  },
+  "prediction": {
+    "predicted_pattern": "Visitor",
+    "confidence": 0.6250959038734436,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0016512417932972312,
+      "Adapter": 0.005833400879055262,
+      "Builder": 0.06749680638313293,
+      "Decorator": 0.002910141833126545,
+      "Facade": 0.055147554725408554,
+      "FactoryMethod": 0.001734713208861649,
+      "Memento": 0.0032294108532369137,
+      "None": 0.13376469910144806,
+      "Observer": 0.01666931062936783,
+      "Prototype": 0.053122006356716156,
+      "Proxy": 0.0017448466969653964,
+      "Singleton": 0.031599920243024826,
+      "Visitor": 0.6250959038734436
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "emma",
+      "in",
+      "str",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Arrays",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Comparator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "cls",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "cls",
+      "attribute",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "cls",
+      "constant",
+      "CONSTANT",
+      "Class",
+      "info",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "cls",
+      "constant",
+      "CONSTANT",
+      "Long",
+      "info",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "cls",
+      "constant",
+      "CONSTANT",
+      "Method",
+      "ref",
+      "info",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "cls",
+      "constant",
+      "CONSTANT",
+      "String",
+      "info",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "compiler",
+      "Code",
+      "Gen",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "lib",
+      "Types",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "j",
+      "cd",
+      "op",
+      "codes",
+      "IO",
+      "pcodes",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "logging",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "util",
+      "ByteArray",
+      "O",
+      "Stream",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "util",
+      "I",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "util",
+      "Int",
+      "Int",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "util",
+      "Int",
+      "Object",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "util",
+      "Int",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "util",
+      "assert",
+      "s",
+      "assert",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "emma",
+      "I",
+      "App",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "emma",
+      "data",
+      "Class",
+      "Descriptor",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "emma",
+      "data",
+      "Coverage",
+      "Options",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "emma",
+      "data",
+      "I",
+      "Metadata",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "vl",
+      "ad",
+      "ium",
+      "emma",
+      "data",
+      "Method",
+      "Descriptor",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ċ",
+      "final",
+      "Ġclass",
+      "ĠIn",
+      "str",
+      "Visitor",
+      "Ġextends",
+      "ĠAbstract",
+      "Class",
+      "Def",
+      "Visitor",
+      "Ċ",
+      "Ġimplements",
+      "ĠI",
+      "Class",
+      "Def",
+      "Visitor",
+      "ĠI",
+      "Attribute",
+      "Visitor",
+      "ĠIO",
+      "pcodes",
+      "ĠI",
+      "Constants",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġclass",
+      "ĠIn",
+      "str",
+      "Result",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġboolean",
+      "Ġm",
+      "instrument",
+      "ed",
+      "Ċ",
+      "Ġpublic",
+      "ĠClassDescriptor",
+      "Ġm",
+      "descriptor",
+      "Ċ",
+      "Ċ",
+      "ĠĊ",
+      "Ċ",
+      "Ġpublic",
+      "ĠIn",
+      "str",
+      "Visitor",
+      "final",
+      "ĠCoverage",
+      "Options",
+      "Ġoptions",
+      "Ċ",
+      "Ċ",
+      "Ġm",
+      "exclude",
+      "Empty",
+      "Classes",
+      "Ġoptions",
+      "exclude",
+      "Empty",
+      "Classes",
+      "Ċ",
+      "Ġm",
+      "exclude",
+      "Syn",
+      "thetic",
+      "Methods"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "comvladiumemmainstr",
+        "type": "identifier",
+        "shap_value": 0.12469898388238926
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilArrays",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilComparator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "comvladiumjcdcls",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "comvladiumjcdclsattribute",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "comvladiumjcdclsconstantCONSTANTClassinfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "comvladiumjcdclsconstantCONSTANTLonginfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "comvladiumjcdclsconstantCONSTANTMethodrefinfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "comvladiumjcdclsconstantCONSTANTStringinfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "comvladiumjcdcompilerCodeGen",
+        "type": "identifier",
+        "shap_value": 0.36074413584993603
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "comvladiumjcdlibTypes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "comvladiumjcdopcodesIOpcodes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "comvladiumloggingLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "comvladiumutilByteArrayOStream",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "comvladiumutilIConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "comvladiumutilIntIntMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "comvladiumutilIntObjectMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "comvladiumutilIntSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "comvladiumutilassertsassert",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "comvladiumemmaIAppConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "comvladiumemmadataClassDescriptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "comvladiumemmadataCoverageOptions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "comvladiumemmadataIMetadataConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "comvladiumemmadataMethodDescriptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "InstrVisitor",
+        "type": "identifier",
+        "shap_value": 0.15652102135693843
+      },
+      {
+        "index": 60,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "AbstractClassDefVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "IClassDefVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "IAttributeVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "IOpcodes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "IConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": -0.2139967531686317
+      },
+      {
+        "index": 70,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "InstrResult",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "minstrumented",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "ClassDescriptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "mdescriptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "InstrVisitorfinal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "CoverageOptions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "options",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "mexcludeEmptyClasses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "optionsexcludeEmptyClasses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "mexcludeSyntheticMethods",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumemmainstr",
+        "identifier",
+        0.12469898388238926
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrays",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilComparator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdcls",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdclsattribute",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdclsconstantCONSTANTClassinfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdclsconstantCONSTANTLonginfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdclsconstantCONSTANTMethodrefinfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdclsconstantCONSTANTStringinfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdcompilerCodeGen",
+        "identifier",
+        0.36074413584993603
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdlibTypes",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumjcdopcodesIOpcodes",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumloggingLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumutilByteArrayOStream",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumutilIConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumutilIntIntMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumutilIntObjectMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumutilIntSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumutilassertsassert",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumemmaIAppConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumemmadataClassDescriptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumemmadataCoverageOptions",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumemmadataIMetadataConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comvladiumemmadataMethodDescriptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "InstrVisitor",
+        "identifier",
+        0.15652102135693843
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "AbstractClassDefVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IClassDefVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "IAttributeVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "IOpcodes",
+        "identifier",
+        0.0
+      ],
+      [
+        "IConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        -0.2139967531686317
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "InstrResult",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "minstrumented",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClassDescriptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "mdescriptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "InstrVisitorfinal",
+        "identifier",
+        0.0
+      ],
+      [
+        "CoverageOptions",
+        "identifier",
+        0.0
+      ],
+      [
+        "options",
+        "identifier",
+        0.0
+      ],
+      [
+        "mexcludeEmptyClasses",
+        "identifier",
+        0.0
+      ],
+      [
+        "optionsexcludeEmptyClasses",
+        "identifier",
+        0.0
+      ],
+      [
+        "mexcludeSyntheticMethods",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.6419641410892638,
+    "syntax_shap_sum": -0.2139967531686317,
+    "identifier_count": 39,
+    "syntax_count": 47,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      59,
+      61,
+      63,
+      64,
+      65,
+      66,
+      71,
+      74,
+      76,
+      77,
+      78,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      57,
+      58,
+      60,
+      62,
+      67,
+      68,
+      69,
+      70,
+      72,
+      73,
+      75,
+      79
+    ],
+    "predicted_pattern": "Visitor",
+    "true_pattern": "Visitor",
+    "correct": true,
+    "confidence": 0.6250959038734436
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": true
+  }
+}

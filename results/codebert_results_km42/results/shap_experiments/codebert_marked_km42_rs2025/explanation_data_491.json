@@ -1,0 +1,1240 @@
+{
+  "sample_index": 491,
+  "sample_metadata": {
+    "original_text": "package ccw;\n\nimport java.io.File;\nimport java.io.IOException;\nimport java.util.HashMap;\nimport java.util.Map;\nimport java.util.jar.JarFile;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\nimport java.util.zip.ZipEntry;\nimport java.util.zip.ZipFile;\n\nimport org.eclipse.core.filesystem.EFS;\nimport org.eclipse.core.filesystem.IFileStore;\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IFolder;\nimport org.eclipse.core.resources.IProject;\nimport org.eclipse.core.resources.IProjectDescription;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.ResourcesPlugin;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.core.runtime.Preferences;\nimport org.eclipse.debug.core.sourcelookup.containers.LocalFileStorage;\nimport org.eclipse.debug.core.sourcelookup.containers.ZipEntryStorage;\nimport org.eclipse.jdt.core.IJarEntryResource;\nimport org.eclipse.jdt.core.IJavaProject;\nimport org.eclipse.jdt.core.IPackageFragment;\nimport org.eclipse.jdt.core.IPackageFragmentRoot;\nimport org.eclipse.jdt.core.JavaCore;\nimport org.eclipse.jdt.core.JavaModelException;\nimport org.eclipse.jdt.internal.debug.ui.LocalFileStorageEditorInput;\nimport org.eclipse.jdt.internal.debug.ui.ZipEntryStorageEditorInput;\nimport org.eclipse.jdt.internal.ui.javaeditor.EditorUtility;\nimport org.eclipse.jdt.internal.ui.javaeditor.JarEntryEditorInput;\nimport org.eclipse.jdt.launching.IJavaLaunchConfigurationConstants;\nimport org.eclipse.jface.text.BadLocationException;\nimport org.eclipse.jface.text.IRegion;\nimport org.eclipse.ui.IEditorInput;\nimport org.eclipse.ui.IEditorPart;\nimport org.eclipse.ui.PartInitException;\nimport org.eclipse.ui.ide.FileStoreEditorInput;\nimport org.eclipse.ui.ide.IDE;\nimport org.eclipse.ui.part.FileEditorInput;\nimport org.eclipse.ui.texteditor.ITextEditor;\n\nimport ccw.editors.clojure.ClojureEditor;\nimport ccw.repl.REPLView;\nimport clojure.lang.RT;\nimport clojure.lang.Var;\n\n\n[CLASS] public final class ClojureCore {\n\t\n[VAR] \tstatic public final String NATURE_ID = \"ccw.nature\";\n    \n[VAR]     static public final String CLOJURE_FILE_EXTENSION = \"clj\";\n\n    \n[VAR]     static public final String CLOJURE_FILE_FILTER = \"*.\"\n            + CLOJURE_FILE_EXTENSION;\n\n[VAR]     static final Map<IProject, ClojureProject> clojureProjects = new HashMap<IProject, ClojureProject>();\n\n[VAR]     static final Map<IProject, IJavaProject> javaProjects = new HashMap<IProject, IJavaProject>();\n\n    \n[METH]     public Preferences getPreferences() {\n[INVOKE]         return CCWPlugin.getDefault().getPluginPreferences();\n    }\n\n[METH]     private static boolean addNature(IProject project, String natureID) {\n[VAR]         IProjectDescription desc;\n        try {\n[INVOKE]             desc = project.getDescription();\n        }\n        catch (CoreException e) {\n[INVOKE]             CCWPlugin.logError(\"Could not get project description\", e);\n            return false;\n        }\n[INVOKE] [VAR]         String[] ids = desc.getNatureIds();\n[VAR]         String[] newIDs = new String[ids.length + 1];\n[INVOKE]         System.arraycopy(ids, 0, newIDs, 1, ids.length);\n        newIDs[0] = natureID;\n[INVOKE]         desc.setNatureIds(newIDs);\n        try {\n[INVOKE]             project.setDescription(desc, null);\n        }\n        catch (CoreException e) {\n[INVOKE]             CCWPlugin.logError(\"Could not set project description\", e);\n            return false;\n        }\n        return true;\n    }\n\n    \n[METH]     public static boolean addClojureNature(IProject project) {\n[INVOKE]         return addNature(project, NATURE_ID);\n    }\n\n    \n[METH]     public static boolean addJavaNature(IProject project) {\n[INVOKE]         return addNature(project, JavaCore.NATURE_ID);\n    }\n\n    \n\n[VAR]     private static final String EXCLUSION_FILTER_ID = \"org.eclipse.jdt.core.builder.resourceCopyExclusionFilter\";\n\n    \n[METH]     public static IJavaProject getJavaProject(IProject project) {\n        if (project == null)\n            return null;\n        try {\n[INVOKE]             if (!project.exists()\n[INVOKE]                     || !project.hasNature(NATURE_ID))\n                return null;\n        }\n        catch (CoreException e) {\n[INVOKE]             CCWPlugin.logError(e);\n            return null;\n        }\n[INVOKE] [VAR]         IJavaProject p = (IJavaProject) javaProjects.get(project);\n        if (p == null) {\n[INVOKE]             p = JavaCore.create(project);\n[INVOKE]             javaProjects.put(project, p);\n        }\n        return p;\n    }\n\n    \n[METH]     public static ClojureProject getClojureProject(IProject project) {\n[INVOKE] [VAR]         ClojureProject p = clojureProjects.get(project);\n        if (p != null)\n            return p;\n        try {\n[INVOKE]             if (!project.exists() || !project.isOpen()\n[INVOKE]                     || !project.hasNature(NATURE_ID))\n                return null;\n        }\n        catch (CoreException e) {\n[INVOKE]             CCWPlugin.logError(e);\n            return null;\n        }\n        p = new ClojureProject(project);\n        return p;\n    }\n\n    \n[METH]     public static ClojureProject[] getClojureProjects() {\n[INVOKE]         return clojureProjects.values().toArray(new ClojureProject[] {});\n    }\n    \n\t\n[METH]     public static void openInEditor(String searchedNS, String searchedFileName, int line) {\n\t\ttry {\n[INVOKE] [VAR] \t\t    REPLView replView = REPLView.activeREPL.get();\n\t\t    if (replView != null) {\n[INVOKE] [VAR]     \t\t\tString projectName = replView.getLaunch().getLaunchConfiguration().getAttribute(IJavaLaunchConfigurationConstants.ATTR_PROJECT_NAME, (String) null);\n[INVOKE]     \t    \topenInEditor(searchedNS, searchedFileName, line, projectName, false);\n\t\t    }\n\t\t} catch (CoreException e) {\n[INVOKE] \t\t\tCCWPlugin.logError(\"error while trying to obtain project's name from configuration, while trying to show source file of a symbol\", e);\n\t\t}\n\t}\n    \n    \n[METH]     private static IEditorInput findEditorInput(IPackageFragment packageFragment, String searchedPackage, String searchedFileName) throws JavaModelException {\n[INVOKE] \t\t\tif (packageFragment.exists() \n[INVOKE] \t\t\t\t\t&& packageFragment.getElementName().equals(searchedPackage)) {\n[INVOKE] \t\t\t\tfor (Object njr: packageFragment.getNonJavaResources()) {\n\t\t\t\t\tif (njr instanceof IJarEntryResource) {\n[VAR] \t\t\t\t\t\tIJarEntryResource jer = (IJarEntryResource) njr;\n[INVOKE] \t\t\t\t\t\tif (jer.getName().equals(searchedFileName)) {\n\t\t\t\t\t\t\treturn new JarEntryEditorInput(jer);\n\t\t\t\t\t\t}\n\t\t\t\t\t} else if (njr instanceof IFile) {\n[VAR] \t\t\t\t\t\tIFile file = (IFile) njr;\n[INVOKE] \t\t\t\t\t\tif (file.getName().equals(searchedFileName)) {\n\t\t\t\t\t\t\treturn new FileEditorInput(file);\n\t\t\t\t\t\t}\n\t\t\t\t\t} else if (njr instanceof File) {\n[VAR] \t\t\t\t\t\tFile f = (File) njr;\n[INVOKE] \t\t\t\t\t\tif (f.getName().equals(searchedFileName)) {\n[INVOKE] [VAR] \t\t\t\t\t\t\tIFileStore fileStore = EFS.getLocalFileSystem().getStore(f.toURI());\n\t\t\t\t\t\t\treturn new FileStoreEditorInput(fileStore);\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t\treturn null;\n    }\n\n    \n[METH]     private static IEditorInput findEditorInput(\n    \t\tIPackageFragmentRoot packageFragmentRoot, \n    \t\tString searchedPackage, \n    \t\tString searchedFileName) \n    \t\t\t\tthrows JavaModelException {\n    \t\n    \t\n[INVOKE] [VAR]     \tIPackageFragment packageFragment = packageFragmentRoot.getPackageFragment(searchedPackage);\n    \t\n[INVOKE] [VAR] \t\tIEditorInput editorInput = findEditorInput(packageFragment, \n\t\t\t\t                                   searchedPackage, \n\t\t\t\t                                   searchedFileName);\n\t\tif (editorInput != null) {\n\t\t\treturn editorInput;\n\t\t}\n    \t\n[INVOKE]     \treturn findEditorInputInSourceAttachment(\n    \t\t\t\tpackageFragmentRoot, \n    \t\t\t\tsearchedPackage,\n    \t\t\t\tsearchedFileName);\n    }\n\n[METH] \tprivate static IEditorInput findEditorInputInSourceAttachment(\n\t\t\tIPackageFragmentRoot packageFragmentRoot, \n\t\t\tString searchedPackage,\n\t\t\tString searchedFileName) throws JavaModelException {\n\t\t\n[INVOKE] [VAR]     \tfinal IPath sourceAttachmentPath = packageFragmentRoot.getSourceAttachmentPath();\n    \t\n    \tif (sourceAttachmentPath == null) {\n    \t\treturn null;\n    \t}\n    \t\n[INVOKE] [VAR]     \tfinal String searchedPath = searchedPackage.replaceAll(\"\\\\.\", \"/\");\n\t\t\n[INVOKE] [VAR] \t\tfinal IResource workspaceResource = ResourcesPlugin.getWorkspace().getRoot().findMember(sourceAttachmentPath);\n\t\t\n\t\t\n\t\tif (workspaceResource != null) {\n[INVOKE] \t\t\tif (workspaceResource.getType() == IResource.FOLDER) {\n[VAR] \t\t\t\tIFolder folder = (IFolder) workspaceResource;\n[INVOKE] [VAR] \t\t\t\tIFile r = (IFile) folder.findMember(searchedPath + \"/\" + searchedFileName);\n[INVOKE] \t\t\t\tif (r != null && r.exists()) {\n\t\t\t\t\treturn new FileEditorInput(r);\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\t\n\t\t\t}\n\t\t}\n\t\t\n\t\t\n\t\t\n[INVOKE] [VAR] \t\tfinal IPath sourceAbsolutePath = toOSAbsoluteIPath(sourceAttachmentPath);\n\t\t\n[INVOKE] \t\tif (sourceAbsolutePath.toFile().isDirectory()) {\n[INVOKE] [VAR] \t\t\tfinal File maybeSourceFile = sourceAbsolutePath.append(searchedPath + \"/\" + searchedFileName).toFile();\n[INVOKE] \t\t\tif (maybeSourceFile.exists()) {\n\t\t\t\treturn new LocalFileStorageEditorInput(\n\t\t\t\t\t\tnew LocalFileStorage(maybeSourceFile));\n\t\t\t} else {\n\t\t\t\t\n\t\t\t}\n\t\t} else {\n[VAR] \t\t\tZipFile zipFile;\n\t\t\ttry {\n[INVOKE] \t\t\t\tzipFile = new JarFile(sourceAbsolutePath.toFile(), true, JarFile.OPEN_READ);\n[INVOKE] [VAR] \t\t\t\tZipEntry zipEntry = zipFile.getEntry(searchedPath + \"/\" + searchedFileName);\n\t\t\t\tif (zipEntry != null) {\n\t\t\t\t\treturn new ZipEntryStorageEditorInput(\n\t\t\t\t\t\t\tnew ZipEntryStorage(zipFile, zipEntry));\n\t\t\t\t} else {\n\t\t\t\t\t\n\t\t\t\t}\n\t\t\t} catch (IOException e) {\n[INVOKE] \t\t\t\tCCWPlugin.logError(\"Error trying to open \" + sourceAbsolutePath, e);\n\t\t\t}\n\t\t}\n\t\treturn null;\n\t}\n\n    \n[METH]     private static String getFileName(final String path) {\n[INVOKE]     \treturn ( path.contains(\"/\") )  \n[INVOKE]     \t\t\t? path.substring(1 + path.lastIndexOf('/')) \n    \t\t\t: path; \n    }\n    \n[METH]     private static boolean openInEditor(final String searchedNS, \n    \t\t                            final String initialSearchedFileName, \n    \t\t                            final int line, \n    \t\t                            final String projectName, \n    \t\t                            final boolean onlyExportedEntries) \n    \t\t                            \t\tthrows PartInitException {\n    \t\n    \tif (initialSearchedFileName == null) {\n    \t\treturn false;\n    \t}\n    \t\n[INVOKE] [VAR]     \tfinal String searchedFileName = getFileName(initialSearchedFileName);\n    \t\n[INVOKE] [VAR] \t\tfinal IProject project = ResourcesPlugin.getWorkspace().getRoot().getProject(projectName);\n\t\t\n[INVOKE] [VAR] \t\tfinal IJavaProject javaProject = JavaCore.create(project);\n\t\t\n\t\ttry {\n[INVOKE] \t\t\tSystem.out.println(\"search file name : \" + searchedFileName);\n[INVOKE] \t\t\tSystem.out.println(\"searched ns : \" + searchedNS);\n\t\t\t\n[INVOKE] [VAR] \t\t\tfinal String searchedPackage = namespaceToPackage(searchedNS);\n[INVOKE] \t\t\tSystem.out.println(\"searched package: \" + searchedPackage);\n\t\t\t\n[INVOKE] \t\t\tfor (IPackageFragmentRoot packageFragmentRoot: javaProject.getAllPackageFragmentRoots()) {\n\t\t\t\t\n[VAR] \t\t\t\tfinal IEditorInput editorInput = \n[INVOKE] \t\t\t\t\t\tfindEditorInput(packageFragmentRoot, \n\t\t\t\t\t\t\t\t        searchedPackage, \n\t\t\t\t\t\t\t\t        searchedFileName);\n\t\t\t\t\n\t\t\t\tif (editorInput != null) {\n[INVOKE] [VAR] \t\t\t\t\tIEditorPart editor = IDE.openEditor(CCWPlugin.getActivePage(), editorInput, ClojureEditor.ID);\n[INVOKE] \t\t\t\t\tgotoEditorLine(editor, line);\n\t\t\t\t\treturn true;\n\t\t\t\t} else {\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n\t\t\t}\n\t\t} catch (JavaModelException e) {\n[INVOKE] \t\t\te.printStackTrace();\n\t\t}\n\t\treturn false;\n\t}\n\n[METH] \tprivate static String namespaceToPackage(final String searchedNS) {\n[INVOKE] [VAR] \t\tString packagePart = (searchedNS.contains(\".\")) ? searchedNS.substring(0, searchedNS.lastIndexOf(\".\")) : \"\";\n\t\t\n[INVOKE] \t\treturn packagePart.replace('-', '_');\n\t}\n    \n[METH]     public static IPath toOSAbsoluteIPath(IPath path) {\n[INVOKE] \t\tif (ClojureCore.isWorkspaceRelativeIPath(path)) {\n[INVOKE] [VAR] \t\t\tboolean isFolder = path.getFileExtension() == null;\n\t\t\tif (isFolder) {\n[INVOKE] \t\t\t\tpath = ResourcesPlugin.getWorkspace().getRoot().getFolder(path).getLocation();\n\t\t\t} else {\n[INVOKE] \t\t\t\tpath = ResourcesPlugin.getWorkspace().getRoot().getFile(path).getLocation();\n\t\t\t}\n\t\t}\n\t\treturn path;\n    }\n    \n[METH]     public static boolean isWorkspaceRelativeIPath(IPath path) {\n[INVOKE]     \treturn ResourcesPlugin.getWorkspace().getRoot().exists(path);\n\t}\n\n[METH] \tpublic static String getPackageNameFromNamespaceName(String nsName) {\n[INVOKE]     \treturn (nsName.lastIndexOf(\".\") < 0) ? \"\" : nsName.substring(0, nsName.lastIndexOf(\".\")).replace('-', '_');\n    }\n\n[METH] \tpublic static String getNamespaceNameFromPackageName(String packageName) {\n[INVOKE] \t\treturn packageName.toString().replace('/', '.').replace('_', '-');\n\t}\n\t\n[VAR] \tprivate final static Pattern SEARCH_DECLARING_NAMESPACE_PATTERN\n[INVOKE] \t\t= Pattern.compile(\"\\\\(\\\\s*(?:in-)?ns\\\\s+([^\\\\s\\\\)#\\\\[\\\\'\\\\{]+)\"); \n\n[METH] \tpublic static String findDeclaringNamespace(String sourceText) {\n[INVOKE] [VAR] \t\tVar sexp = RT.var(\"paredit.parser\", \"sexp\");\n\t\ttry {\n[INVOKE] \t\t\treturn (String) findDeclaringNamespace((Map) sexp.invoke(sourceText));\n\t\t} catch (Exception e) {\n\t\t\treturn null;\n\t\t}\n\t}\n[METH] \tpublic static String findDeclaringNamespace(Map tree) {\n[INVOKE] [VAR] \t\tVar findNamespace = RT.var(\"paredit.static-analysis\", \"find-namespace\");\n\t\ttry {\n[INVOKE] \t\t\treturn (String) findNamespace.invoke(tree);\n\t\t} catch (Exception e) {\n[INVOKE] \t\t\tCCWPlugin.logError(\"exception while trying to find declaring namespace for \" + tree, e);\n\t\t\treturn null;\n\t\t}\n\t}\n\t\n[INVOKE] [VAR] \tprivate final static Pattern HAS_NS_CALL_PATTERN = Pattern.compile(\"^\\\\s*\\\\(ns(\\\\s.*|$)\", Pattern.MULTILINE);\n\t\n[METH] \tprivate static boolean hasNsCall(String sourceCode) {\n[INVOKE] [VAR] \t\tMatcher matcher = HAS_NS_CALL_PATTERN.matcher(sourceCode);\n[INVOKE] \t\treturn matcher.find(); \n\t}\n\n\t\n[METH]     public static String findMaybeLibNamespace(IFile file) {\n    \ttry {\n[INVOKE] [VAR]     \t\tIJavaProject jProject = JavaCore.create(file.getProject());\n[INVOKE] [VAR]     \t\tIPackageFragmentRoot[] froots = jProject.getAllPackageFragmentRoots();\n    \t\tfor (IPackageFragmentRoot froot: froots) {\n[INVOKE]     \t\t\tif (froot.getPath().isPrefixOf(file.getFullPath())) {\n[INVOKE] [VAR]     \t\t\t\tString ret = findMaybeLibNamespace(file, froot.getPath());\n    \t\t\t\tif (ret != null) {\n    \t\t\t\t\treturn ret;\n    \t\t\t\t} else {\n    \t\t\t\t\tcontinue;\n    \t\t\t\t}\n    \t\t\t}\n    \t\t}\n\t\t} catch (JavaModelException e) {\n[INVOKE] \t\t\tCCWPlugin.logError(\"unable to determine the fragment root of the file \" + file, e);\n\t\t}\n\t\treturn null;\n    }\n    \n[METH]     public static String findMaybeLibNamespace(IFile file, IPath sourcePath) {\n[INVOKE]     \tif (!CLOJURE_FILE_EXTENSION.equals(file.getFileExtension())) {\n    \t\treturn null;\n    \t}\n[INVOKE] [VAR] \t\tIPath path = file.getFullPath().removeFirstSegments(sourcePath.segmentCount()).removeFileExtension();\n\t\tif (path == null) {\n\t\t\t\n\t\t\treturn null;\n\t\t} else {\n[INVOKE] [VAR] \t\t\tString sourceCode = getFileText(file);\n[INVOKE] \t\t\tif (hasNsCall(sourceCode)) {\n\n[INVOKE] \t\t\t\treturn getNamespaceNameFromPackageName(path.toPortableString());\n\t\t\t} else {\n\n\t\t\t\treturn null;\n\t\t\t}\n\t\t}\n    }\n    \n[METH]     private static String getFileText(IFile file) {\n    \ttry {\n[INVOKE] \t\t\treturn (String) RT.var(\"clojure.core\", \"slurp\").invoke(file.getLocation().toOSString());\n\t\t} catch (Exception e) {\n[INVOKE] \t\t\tCCWPlugin.logError(\"error while getting text from file \" + file, e);\n\t\t\treturn null;\n\t\t}\n    }\n    \n[METH]     private static boolean tryNonJavaResources(Object[] nonJavaResources, String searchedFileName, int line) throws PartInitException {\n\t\tfor (Object nonJavaResource: nonJavaResources) {\n[VAR] \t\t\tString nonJavaResourceName = null;\n[INVOKE] \t\t\tif (IFile.class.isInstance(nonJavaResource)) {\n\t\t\t\tnonJavaResourceName = ((IFile) nonJavaResource).getName();\n[INVOKE] \t\t\t} else if (IJarEntryResource.class.isInstance(nonJavaResource)) {\n\t\t\t\tnonJavaResourceName = ((IJarEntryResource) nonJavaResource).getName();\n\t\t\t}\n[INVOKE] \t\t\tif (searchedFileName.equals(nonJavaResourceName)) {\n[INVOKE] [VAR] \t\t\t\tIEditorPart editor = EditorUtility.openInEditor(nonJavaResource);\n[INVOKE] \t\t\t\tgotoEditorLine(editor, line);\n\t\t\t\treturn true;\n\t\t\t}\n\t\t}\n\t\treturn false;\n    }\n\n[METH] \tpublic static void gotoEditorLine(Object editor, int line) {\n[INVOKE] \t\tif (ITextEditor.class.isInstance(editor)) {\n[VAR] \t\t\tITextEditor textEditor = (ITextEditor) editor;\n[VAR] \t\t\tIRegion lineRegion;\n\t\t\ttry {\n[INVOKE] \t\t\t\tlineRegion = textEditor.getDocumentProvider().getDocument(textEditor.getEditorInput()).getLineInformation(line - 1);\n[INVOKE] \t\t\t\ttextEditor.selectAndReveal(lineRegion.getOffset(), lineRegion.getLength());\n\t\t\t} catch (BadLocationException e) {\n\t\t\t\t\n[INVOKE] \t\t\t\tCCWPlugin.logError(\"unable to select line \" + line + \" in the file\", e);\n\t\t\t}\n\t\t}\n\t}\n\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-27T14:31:37.544072"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.6190162897109985,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0071509527042508125,
+      "Adapter": 0.013123039156198502,
+      "Builder": 0.6190162897109985,
+      "Decorator": 0.0057673160918056965,
+      "Facade": 0.23070262372493744,
+      "FactoryMethod": 0.013380562886595726,
+      "Memento": 0.019857456907629967,
+      "None": 0.019174035638570786,
+      "Observer": 0.004615128971636295,
+      "Prototype": 0.006242289673537016,
+      "Proxy": 0.03053039126098156,
+      "Singleton": 0.008616594597697258,
+      "Visitor": 0.021823318675160408
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcc",
+      "w",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "jar",
+      "Jar",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "re",
+      "gex",
+      "Mat",
+      "cher",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "re",
+      "gex",
+      "Pattern",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "zip",
+      "Zip",
+      "Entry",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "zip",
+      "Zip",
+      "File",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "files",
+      "ystem",
+      "E",
+      "FS",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "files",
+      "ystem",
+      "IF",
+      "ile",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "older",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Resources",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IP",
+      "ath",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Pref",
+      "erences",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "debug",
+      "core",
+      "source",
+      "look",
+      "up",
+      "cont",
+      "ainers",
+      "Local",
+      "File",
+      "Storage",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "debug",
+      "core",
+      "source",
+      "look",
+      "up",
+      "cont",
+      "ainers",
+      "Zip",
+      "Entry",
+      "Storage",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "IJ",
+      "ar",
+      "Entry",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "IJ",
+      "ava",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "IP",
+      "ack",
+      "age",
+      "Frag",
+      "ment",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "IP",
+      "ack",
+      "age",
+      "Frag",
+      "ment",
+      "Root",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "Java",
+      "Core",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "Java",
+      "Model",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "internal",
+      "debug",
+      "ui",
+      "Local",
+      "File",
+      "Storage",
+      "Editor",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "internal",
+      "debug",
+      "ui",
+      "Zip",
+      "Entry",
+      "Storage",
+      "Editor",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "internal",
+      "ui",
+      "java",
+      "editor",
+      "Editor",
+      "Ut",
+      "ility",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "internal",
+      "ui",
+      "java",
+      "editor",
+      "Jar",
+      "Entry",
+      "Editor",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "laun",
+      "ching",
+      "IJ",
+      "ava",
+      "Launch",
+      "Configuration",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "ccw",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -1.586005285324126
+      },
+      {
+        "index": 5,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.43982577513725774
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautiljarJarFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 3.448280989597445
+      },
+      {
+        "index": 13,
+        "token": "javautilregexMatcher",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilregexPattern",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilzipZipEntry",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javautilzipZipFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecorefilesystemEFS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecorefilesystemIFileStore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreresourcesIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecoreresourcesIProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecoreresourcesIProjectDescription",
+        "type": "identifier",
+        "shap_value": 0.0005663632097911391
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecoreresourcesResourcesPlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecoreruntimePreferences",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsedebugcoresourcelookupcontainersLocalFileStorage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsedebugcoresourcelookupcontainersZipEntryStorage",
+        "type": "identifier",
+        "shap_value": 0.7682594765085549
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsejdtcoreIJarEntryResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.641274311984156
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsejdtcoreIJavaProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipsejdtcoreIPackageFragment",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipsejdtcoreIPackageFragmentRoot",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipsejdtcoreJavaCore",
+        "type": "identifier",
+        "shap_value": -0.992730810433025
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipsejdtcoreJavaModelException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgeclipsejdtinternaldebuguiLocalFileStorageEditorInput",
+        "type": "identifier",
+        "shap_value": 0.6312692689767102
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgeclipsejdtinternaldebuguiZipEntryStorageEditorInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgeclipsejdtinternaluijavaeditorEditorUtility",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgeclipsejdtinternaluijavaeditorJarEntryEditorInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgeclipsejdtlaunchingIJavaLaunchConfigurationConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orge",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccw",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -1.586005285324126
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.43982577513725774
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautiljarJarFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        3.448280989597445
+      ],
+      [
+        "javautilregexMatcher",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilregexPattern",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilzipZipEntry",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilzipZipFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemEFS",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemIFileStore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProjectDescription",
+        "identifier",
+        0.0005663632097911391
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesResourcesPlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimePreferences",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebugcoresourcelookupcontainersLocalFileStorage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebugcoresourcelookupcontainersZipEntryStorage",
+        "identifier",
+        0.7682594765085549
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreIJarEntryResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        1.641274311984156
+      ],
+      [
+        "orgeclipsejdtcoreIJavaProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreIPackageFragment",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreIPackageFragmentRoot",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreJavaCore",
+        "identifier",
+        -0.992730810433025
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreJavaModelException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtinternaldebuguiLocalFileStorageEditorInput",
+        "identifier",
+        0.6312692689767102
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtinternaldebuguiZipEntryStorageEditorInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtinternaluijavaeditorEditorUtility",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtinternaluijavaeditorJarEntryEditorInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtlaunchingIJavaLaunchConfigurationConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orge",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.40736429826203135,
+    "syntax_shap_sum": 3.943375791394733,
+    "identifier_count": 26,
+    "syntax_count": 44,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Facade",
+    "correct": false,
+    "confidence": 0.6190162897109985
+  },
+  "ground_truth": {
+    "true_pattern": "Facade",
+    "correct": false
+  }
+}

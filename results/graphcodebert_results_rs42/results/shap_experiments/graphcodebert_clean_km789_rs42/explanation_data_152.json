@@ -1,0 +1,1118 @@
+{
+  "sample_index": 152,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.internal.core.pdom.indexer;\n\nimport java.io.File;\nimport java.util.HashMap;\n\nimport org.eclipse.cdt.core.CCorePlugin;\nimport org.eclipse.cdt.core.index.IIndexFileLocation;\nimport org.eclipse.cdt.core.index.IndexLocationFactory;\nimport org.eclipse.cdt.core.model.AbstractLanguage;\nimport org.eclipse.cdt.core.model.CModelException;\nimport org.eclipse.cdt.core.model.CoreModel;\nimport org.eclipse.cdt.core.model.CoreModelUtil;\nimport org.eclipse.cdt.core.model.ICProject;\nimport org.eclipse.cdt.core.model.ILanguage;\nimport org.eclipse.cdt.core.model.ITranslationUnit;\nimport org.eclipse.cdt.core.model.LanguageManager;\nimport org.eclipse.cdt.core.parser.FileContent;\nimport org.eclipse.cdt.core.parser.IScannerInfo;\nimport org.eclipse.cdt.core.parser.ScannerInfo;\nimport org.eclipse.cdt.internal.core.CCoreInternals;\nimport org.eclipse.cdt.internal.core.parser.InternalParserUtil;\nimport org.eclipse.cdt.internal.core.pdom.AbstractIndexerTask.UnusedHeaderStrategy;\nimport org.eclipse.cdt.internal.core.pdom.IndexerInputAdapter;\nimport org.eclipse.cdt.internal.core.resources.PathCanonicalizationStrategy;\nimport org.eclipse.cdt.utils.UNCPathConverter;\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.ResourcesPlugin;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.core.runtime.Path;\nimport org.eclipse.core.runtime.Platform;\nimport org.eclipse.core.runtime.content.IContentType;\n\n\npublic class ProjectIndexerInputAdapter extends IndexerInputAdapter {\n\tprivate static final boolean CASE_INSENSITIVE_FILE_SYSTEM = new File(\"a\").equals(new File(\"A\")); \n\tprivate static final AbstractLanguage[] NO_LANGUAGE = new AbstractLanguage[0];\n\n\tprivate final ICProject fCProject;\n\tprivate final HashMap<String, IIndexFileLocation> fIflCache;\n\tprivate final FileExistsCache fExistsCache;\n\tprivate AbstractLanguage fLangC;\n\tprivate AbstractLanguage fLangCpp;\n\tprivate String fProjectPrefix;\n\n\tpublic ProjectIndexerInputAdapter(ICProject cproject) {\n\t\tthis(cproject, true);\n\t}\n\n\tpublic ProjectIndexerInputAdapter(ICProject cproject, boolean useCache) {\n\t\tfCProject= cproject;\n\t\tfProjectPrefix= cproject.getProject().getFullPath().toString() + IPath.SEPARATOR;\n\t\tif (useCache) {\n\t\t\tfIflCache= new HashMap<String, IIndexFileLocation>();\n\t\t\tfExistsCache= new FileExistsCache(isCaseInsensitiveFileSystem());\n\t\t} else {\n\t\t\tfIflCache= null;\n\t\t\tfExistsCache= null;\n\t\t}\n\t\tILanguage l= LanguageManager.getInstance().getLanguageForContentTypeID(CCorePlugin.CONTENT_TYPE_CHEADER);\n\t\tif (l instanceof AbstractLanguage) {\n\t\t\tfLangC= (AbstractLanguage) l;\n\t\t}\n\t\tl= LanguageManager.getInstance().getLanguageForContentTypeID(CCorePlugin.CONTENT_TYPE_CXXHEADER);\n\t\tif (l instanceof AbstractLanguage) {\n\t\t\tfLangCpp= (AbstractLanguage) l;\n\t\t}\n\t}\n\n\t@Override\n\tpublic boolean isCaseInsensitiveFileSystem() {\n\t\tif (Platform.OS_MACOSX.equals(Platform.getOS()))\n\t\t\treturn true;\n\t\treturn CASE_INSENSITIVE_FILE_SYSTEM; \n\t}\n\n\t@Override\n\tpublic IIndexFileLocation resolveASTPath(String astPath) {\n\t\tif (fIflCache == null) {\n\t\t\treturn doResolveASTPath(astPath);\n\t\t}\n\t\tIIndexFileLocation result= fIflCache.get(astPath);\n\t\tif (result == null) {\n\t\t\tresult = doResolveASTPath(astPath);\n\t\t\tfIflCache.put(astPath, result);\n\t\t}\n\t\treturn result;\n\t}\n\n\tprivate IIndexFileLocation doResolveASTPath(String astPath) {\n\t\treturn IndexLocationFactory.getIFLExpensive(fCProject, astPath);\n\t}\n\n\t@Override\n\tpublic IIndexFileLocation resolveIncludeFile(String includePath) {\n\t\tif (fIflCache == null) {\n\t\t\treturn doResolveASTPath(includePath);\n\t\t}\n\t\tif (!fExistsCache.isFile(includePath)) {\n\t\t\treturn null;\n\t\t}\n\t\tIIndexFileLocation result= fIflCache.get(includePath);\n\t\tif (result == null) {\n\t\t\tresult = doResolveASTPath(includePath);\n\t\t\tif (result.getFullPath() == null && !UNCPathConverter.isUNC(includePath)) {\n\t\t\t\tFile location= new File(includePath);\n\t\t\t\tString canonicalPath= PathCanonicalizationStrategy.getCanonicalPath(location);\n\t\t\t\tif (!includePath.equals(canonicalPath)) {\n\t\t\t\t\tresult= IndexLocationFactory.getExternalIFL(canonicalPath);\n\t\t\t\t\tfIflCache.put(canonicalPath, result);\n\t\t\t\t}\n\t\t\t}\n\t\t\tfIflCache.put(includePath, result);\n\t\t}\n\t\treturn result;\n\t}\n\t\n\t@Override\n\tpublic boolean doesIncludeFileExist(String includePath) {\n\t\tif (fExistsCache != null) {\n\t\t\treturn fExistsCache.isFile(includePath);\n\t\t}\n\t\treturn new File(includePath).isFile();\n\t}\n\t\n\t@Override\n\tpublic long getFileSize(String astFilePath) {\n\t\treturn new File(astFilePath).length();\n\t}\n\n\t@Override\n\tpublic String getASTPath(IIndexFileLocation ifl) {\n\t\tIPath path= IndexLocationFactory.getAbsolutePath(ifl);\n\t\tif (path != null) {\n\t\t\treturn path.toOSString();\n\t\t}\n\t\treturn ifl.getURI().getPath();\n\t}\n\n\t@Override\n\tpublic IScannerInfo getBuildConfiguration(int linkageID, Object tu) {\n\t\tIScannerInfo info= ((ITranslationUnit) tu).getScannerInfo(true);\n\t\tif (info == null) {\n\t\t\tinfo= new ScannerInfo();\n\t\t}\n\t\treturn info;\n\t}\n\n\t@Override\n\tpublic long getLastModified(IIndexFileLocation ifl) {\n\t\tString fullPath= ifl.getFullPath();\n\t\tif (fullPath != null) {\n\t\t\tIResource res= ResourcesPlugin.getWorkspace().getRoot().findMember(new Path(fullPath));\n\t\t\tif (res != null) {\n\t\t\t\treturn res.getLocalTimeStamp();\n\t\t\t}\n\t\t\treturn 0;\n\t\t}\n\t\tIPath location= IndexLocationFactory.getAbsolutePath(ifl);\n\t\tif (location != null) {\n\t\t\treturn location.toFile().lastModified();\n\t\t}\n\t\treturn 0;\n\t}\n\n\t@Override\n\tpublic long getFileSize(IIndexFileLocation ifl) {\n\t\tString fullPath= ifl.getFullPath();\n\t\tIPath location= null;\n\t\tif (fullPath != null) {\n\t\t\tIResource res= ResourcesPlugin.getWorkspace().getRoot().findMember(new Path(fullPath));\n\t\t\tif (res != null) {\n\t\t\t\tlocation = res.getLocation();\n\t\t\t}\n\t\t} else {\n\t\t\tlocation= IndexLocationFactory.getAbsolutePath(ifl);\n\t\t}\n\t\tif (location != null) {\n\t\t\treturn location.toFile().length();\n\t\t}\n\t\treturn 0;\n\t}\n\n\t@Override\n\tpublic String getEncoding(IIndexFileLocation ifl) {\n\t\tString fullPath= ifl.getFullPath();\n\t\tif (fullPath != null) {\n\t\t\tIResource res= ResourcesPlugin.getWorkspace().getRoot().findMember(new Path(fullPath));\n\t\t\tif (res instanceof IFile) {\n\t\t\t\ttry {\n\t\t\t\t\treturn ((IFile) res).getCharset();\n\t\t\t\t} catch (CoreException e) {\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn InternalParserUtil.SYSTEM_DEFAULT_ENCODING;\n\t}\n\n\t@Override\n\tpublic AbstractLanguage[] getLanguages(Object tuo, UnusedHeaderStrategy strategy) {\n\t\tif (tuo instanceof PotentialTranslationUnit) {\n\t\t\tif (fLangC != null) {\n\t\t\t\tif (fLangCpp != null) {\n\t\t\t\t\treturn new AbstractLanguage[] {fLangC, fLangCpp};\n\t\t\t\t}\n\t\t\t\treturn new AbstractLanguage[] {fLangC};\n\t\t\t}\n\t\t\tif (fLangCpp != null) {\n\t\t\t\treturn new AbstractLanguage[] {fLangCpp};\n\t\t\t}\n\t\t\treturn NO_LANGUAGE;\n\t\t}\n\t\t\n\t\tITranslationUnit tu= (ITranslationUnit) tuo;\n\t\ttry {\n\t\t\tILanguage lang= tu.getLanguage();\n\t\t\tif (lang instanceof AbstractLanguage) {\n\t\t\t\tfinal boolean both = strategy == UnusedHeaderStrategy.useBoth;\n\t\t\t\tfinal boolean useC = strategy == UnusedHeaderStrategy.useC;\n\t\t\t\tfinal boolean useCpp = strategy == UnusedHeaderStrategy.useCPP;\n\t\t\t\tif ((both || useC || useCpp) && tu.isHeaderUnit()) {\n\t\t\t\t\tString filename= tu.getElementName();\n\t\t\t\t\tif (filename.indexOf('.') >= 0) {\n\t\t\t\t\t\tfinal String contentTypeId= tu.getContentTypeId();\n\t\t\t\t\t\tif (contentTypeId.equals(CCorePlugin.CONTENT_TYPE_CXXHEADER) && fLangC != null) {\n\t\t\t\t\t\t\tif (both) \n\t\t\t\t\t\t\t\treturn new AbstractLanguage[] {(AbstractLanguage) lang, fLangC};\n\t\t\t\t\t\t\tif (useC)\n\t\t\t\t\t\t\t\treturn new AbstractLanguage[] {fLangC};\n\t\t\t\t\t\t} else if (contentTypeId.equals(CCorePlugin.CONTENT_TYPE_CHEADER) && fLangCpp != null) {\n\t\t\t\t\t\t\tif (both) \n\t\t\t\t\t\t\t\treturn new AbstractLanguage[] {(AbstractLanguage) lang, fLangCpp};\n\t\t\t\t\t\t\tif (useCpp)\n\t\t\t\t\t\t\t\treturn new AbstractLanguage[] {fLangCpp};\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\treturn new AbstractLanguage[] {(AbstractLanguage) lang};\n\t\t\t}\n\t\t}\n\t\tcatch (CoreException e) {\n\t\t\tCCorePlugin.log(e);\n\t\t}\n\t\treturn NO_LANGUAGE;\n\t}\n\n\t@Override\n\tpublic boolean isFileBuildConfigured(Object tuo) {\n\t\tITranslationUnit tu= (ITranslationUnit) tuo;\n\t\treturn !CoreModel.isScannerInformationEmpty(tu.getResource());\n\t}\n\n\t@Override\n\tpublic boolean isIndexedOnlyIfIncluded(Object tu) {\n\t\treturn tu instanceof PotentialTranslationUnit;\n\t}\n\n\t@Override\n\tpublic boolean isIndexedUnconditionally(IIndexFileLocation ifl) {\n\t\treturn CCoreInternals.getPDOMManager().isFileIndexedUnconditionally(ifl);\n\t}\n\n\t@Override\n\tpublic boolean isSourceUnit(Object tuo) {\n\t\tITranslationUnit tu= (ITranslationUnit) tuo;\n\t\treturn tu.isSourceUnit();\n\t}\n\t\n\t@Override\n\tpublic boolean isSource(String filename) {\n\t\tIContentType ct= CCorePlugin.getContentType(fCProject.getProject(), filename);\n\t\tif (ct != null) {\n\t\t\tString id = ct.getId();\n\t\t\tif (CCorePlugin.CONTENT_TYPE_CSOURCE.equals(id) || CCorePlugin.CONTENT_TYPE_CXXSOURCE.equals(id)) {\n\t\t\t\treturn true;\n\t\t\t}\n\t\t}\n\t\treturn false;\n\t}\n\n\t@Override\n\tpublic IIndexFileLocation resolveFile(Object tuo) {\n\t\tITranslationUnit tu= (ITranslationUnit) tuo;\n\t\treturn IndexLocationFactory.getIFL(tu);\n\t}\n\t\n\t@Override\n\tpublic boolean canBePartOfSDK(IIndexFileLocation ifl) {\n\t\tfinal String fullPath = ifl.getFullPath();\n\t\treturn fullPath == null || !fullPath.startsWith(fProjectPrefix);\n\t}\n\n\t@Override\n\tpublic Object getInputFile(IIndexFileLocation location) {\n\t\ttry {\n\t\t\treturn CoreModelUtil.findTranslationUnitForLocation(location, fCProject);\n\t\t} catch (CModelException e) {\n\t\t\tCCorePlugin.log(e);\n\t\t}\n\t\treturn null;\n\t}\n\n\t@Override\n\tpublic FileContent getCodeReader(Object tuo) {\n\t\tITranslationUnit tu= (ITranslationUnit) tuo;\n\t\tif (tu.getLocation() == null)\n\t\t\treturn null;\n\n\t\tfinal FileContent reader= FileContent.create(tu);\n\t\tif (reader != null) {\n\t\t\tIIndexFileLocation ifl= IndexLocationFactory.getIFL(tu);\n\t\t\tfIflCache.put(reader.getFileLocation(), ifl);\n\t\t}\n\t\treturn reader;\n\t}\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-31T07:47:06.846219"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.7775354385375977,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.005651721265166998,
+      "Adapter": 0.03312290087342262,
+      "Builder": 0.07887177169322968,
+      "Decorator": 0.0050263660959899426,
+      "Facade": 0.7775354385375977,
+      "FactoryMethod": 0.03192337229847908,
+      "Memento": 0.003970152698457241,
+      "None": 0.011975236237049103,
+      "Observer": 0.0030802367255091667,
+      "Prototype": 0.002688614185899496,
+      "Proxy": 0.019153038039803505,
+      "Singleton": 0.012780603021383286,
+      "Visitor": 0.01422053761780262
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "p",
+      "dom",
+      "index",
+      "er",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "CC",
+      "ore",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "index",
+      "II",
+      "nd",
+      "ex",
+      "File",
+      "Location",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "index",
+      "Index",
+      "Location",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Abstract",
+      "Language",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "C",
+      "Model",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Core",
+      "Model",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Core",
+      "Model",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IC",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IL",
+      "anguage",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IT",
+      "rans",
+      "lation",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Language",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "parser",
+      "File",
+      "Content",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "parser",
+      "IS",
+      "can",
+      "ner",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "parser",
+      "Scan",
+      "ner",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "CC",
+      "ore",
+      "Intern",
+      "als",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "parser",
+      "Internal",
+      "Parser",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "p",
+      "dom",
+      "Abstract",
+      "Index",
+      "er",
+      "Task",
+      "Un",
+      "used",
+      "Header",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "p",
+      "dom",
+      "Index",
+      "er",
+      "Input",
+      "Adapter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "resources",
+      "Path",
+      "Can",
+      "on",
+      "ical",
+      "ization",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "utils",
+      "UN",
+      "CP",
+      "ath",
+      "Con",
+      "ver",
+      "ter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Resources",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IP",
+      "ath",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Path",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtinternalcorepdomindexer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.14103765164359838
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgeclipsecdtcoreCCorePlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsecdtcoreindexIIndexFileLocation",
+        "type": "identifier",
+        "shap_value": -0.608054084241143
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecdtcoreindexIndexLocationFactory",
+        "type": "identifier",
+        "shap_value": -0.5530290051898763
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecdtcoremodelAbstractLanguage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecdtcoremodelCModelException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecdtcoremodelCoreModel",
+        "type": "identifier",
+        "shap_value": 0.2906466098584519
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecdtcoremodelCoreModelUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecdtcoremodelICProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecdtcoremodelILanguage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecdtcoremodelITranslationUnit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecdtcoremodelLanguageManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecdtcoreparserFileContent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecdtcoreparserIScannerInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecdtcoreparserScannerInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecdtinternalcoreCCoreInternals",
+        "type": "identifier",
+        "shap_value": 1.2541855299732347
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.201178267371406
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecdtinternalcoreparserInternalParserUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecdtinternalcorepdomAbstractIndexerTaskUnusedHeaderStrategy",
+        "type": "identifier",
+        "shap_value": 0.061603987831089065
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecdtinternalcorepdomIndexerInputAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsecdtinternalcoreresourcesPathCanonicalizationStrategy",
+        "type": "identifier",
+        "shap_value": 0.8941738139949407
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsecdtutilsUNCPathConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipsecoreresourcesResourcesPlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": -0.1496089582148553
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipsecoreruntimePath",
+        "type": "identifier",
+        "shap_value": 0.30657996877772276
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgeclipsecore",
+        "type": "identifier",
+        "shap_value": 0.20079786622137513
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcorepdomindexer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.14103765164359838
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreCCorePlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreindexIIndexFileLocation",
+        "identifier",
+        -0.608054084241143
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreindexIndexLocationFactory",
+        "identifier",
+        -0.5530290051898763
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelAbstractLanguage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCModelException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCoreModel",
+        "identifier",
+        0.2906466098584519
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCoreModelUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelICProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelILanguage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelITranslationUnit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelLanguageManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreparserFileContent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreparserIScannerInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreparserScannerInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoreCCoreInternals",
+        "identifier",
+        1.2541855299732347
+      ],
+      [
+        "import",
+        "syntax",
+        1.201178267371406
+      ],
+      [
+        "orgeclipsecdtinternalcoreparserInternalParserUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcorepdomAbstractIndexerTaskUnusedHeaderStrategy",
+        "identifier",
+        0.061603987831089065
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcorepdomIndexerInputAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoreresourcesPathCanonicalizationStrategy",
+        "identifier",
+        0.8941738139949407
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtutilsUNCPathConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesResourcesPlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        -0.1496089582148553
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimePath",
+        "identifier",
+        0.30657996877772276
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecore",
+        "identifier",
+        0.20079786622137513
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.6972957290109396,
+    "syntax_shap_sum": 1.3422159190150045,
+    "identifier_count": 28,
+    "syntax_count": 32,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Adapter",
+    "correct": false,
+    "confidence": 0.7775354385375977
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": false
+  }
+}

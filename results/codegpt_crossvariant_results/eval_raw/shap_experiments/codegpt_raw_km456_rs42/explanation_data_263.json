@@ -1,0 +1,1996 @@
+{
+  "sample_index": 263,
+  "sample_metadata": {
+    "original_text": "// Copyright (c) 2006 - 2008, Clark & Parsia, LLC. <http://www.clarkparsia.com>\n// This source code is available under the terms of the Affero General Public License v3.\n//\n// Please see LICENSE.txt for full license terms, including the availability of proprietary exceptions.\n// Questions, comments, or requests for clarification: licensing@clarkparsia.com\n\npackage org.mindswap.pellet;\n\nimport java.util.HashMap;\nimport java.util.HashSet;\nimport java.util.Map;\nimport java.util.Set;\nimport java.util.logging.Level;\nimport java.util.logging.Logger;\n\nimport org.mindswap.pellet.utils.Pair;\nimport org.mindswap.pellet.utils.fsm.State;\nimport org.mindswap.pellet.utils.fsm.Transition;\nimport org.mindswap.pellet.utils.fsm.TransitionGraph;\n\nimport aterm.ATermList;\n\n/**\n * @author Evren Sirin\n */\npublic class FSMBuilder {\n\tpublic static Logger\tlog\t= Logger.getLogger( FSMBuilder.class.getName() );\n\t\n\tprivate RBox rbox;\n\n\tpublic FSMBuilder(RBox rbox) {\n\t\tthis.rbox = rbox;\n\t}\n\t\n\tpublic boolean build(Role s) {\n\t\treturn build(s, new HashSet<Role>()) != null;\n\t}\n\n\tprivate TransitionGraph<Role> build(Role s, Set<Role> visited) {\n\t\tif( !visited.add( s ) ) {\n\t\t\treturn null;\n\t\t}\n\n\t\tTransitionGraph<Role> tg = s.getFSM();\n\t\tif( tg == null ) {\n\t\t\tif( log.isLoggable( Level.FINE ) )\n\t\t\t\tlog.fine( \"Building NFA for \" + s );\n\n\t\t\ttg = buildNondeterministicFSM( s, visited );\n\t\t\t\n\t\t\tif( tg == null ) {\n\t\t\t\tlog.warning( \"Cycle detected in the complex subproperty chain involving \" + s );\n\t\t\t\ts.setForceSimple( true );\n\t\t\t\trbox.ignoreTransitivity( s );\n\t\t\t\treturn null;\n\t\t\t}\n\n\t\t\tassert tg.isConnected();\n\n\t\t\tif( log.isLoggable( Level.FINE ) )\n\t\t\t\tlog.fine( \"Determinize \" + s + \": \" + tg.size() + \"\\n\" + tg );\n\t\t\t\n\t\t\ttg.determinize();\n\n\t\t\tassert tg.isConnected();\n\t\t\tassert tg.isDeterministic();\n\n\t\t\tif( log.isLoggable( Level.FINE ) )\n\t\t\t\tlog.fine( \"Minimize NFA for \" + s + \": \" + tg.size() + \"\\n\" + tg );\n\n\t\t\ttg.minimize();\n\n\t\t\tif( log.isLoggable( Level.FINE ) )\n\t\t\t\tlog.fine( \"Minimized NFA for \" + s + \": \" + tg.size() + \"\\n\" + tg );\n\n\t\t\tassert tg.isConnected();\n\n\t\t\ttg.renumber();\n\n\t\t\tif( log.isLoggable( Level.FINE ) )\n\t\t\t\tlog.fine( \"Renumbered \" + s + \": \" + tg.size() + \"\\n\" + tg );\n\t\t\t\n\t\t\tassert tg.isConnected();\n\n\t\t\tsetFSM( s, tg );\n\n\t\t\tsetFSM( s.getInverse(), mirror( tg ).determinize().renumber() );\n\t\t}\n\n\t\tvisited.remove( s );\n\n\t\treturn tg;\n\t}\n\n\tprivate void setFSM(Role s, TransitionGraph<Role> tg) {\n\t\tif( log.isLoggable( Level.FINE ) )\n\t\t\tlog.fine( \"NFA for \" + s + \":\\n\" + tg );\n\n\t\ts.setFSM( tg );\n\t\t\n\t\tSet<Role> eqRoles = s.getEquivalentProperties();\n\t\teqRoles.remove( s );\n\t\tfor( Role eqRole : eqRoles ) {\n\t\t\teqRole.setFSM( tg );\n\t\t}\n\t}\n\t\n\tprivate TransitionGraph<Role> buildNondeterministicFSM(Role s, Set<Role> visited) {\n\t\tTransitionGraph<Role> tg = new TransitionGraph<Role>();\n\n\t\tState<Role> i = tg.newState();\n\t\tState<Role> f = tg.newState();\n\n\t\ttg.setInitialState( i );\n\t\ttg.addFinalState( f );\n\n\t\ttg.addTransition( i, s, f );\n\t\t\n\t\tif( s.isBuiltin() )\n\t\t\treturn tg;\n\n\t\tfor( Role sub : s.getProperSubRoles() ) {\n\t\t\tif( !sub.isBottom() && !sub.getInverse().isBottom() )\n\t\t\t\ttg.addTransition( i, sub, f );\n\t\t}\n\n\t\tfor( ATermList subChain : s.getSubRoleChains() ) {\n\t\t\tif( !addRoleChainTransition( tg, s, subChain ) )\n\t\t\t\treturn null;\n\t\t}\n\t\t\n\t\tSet<Role> alphabet = new HashSet<Role>( tg.getAlpahabet() );\n\t\tfor( Role r : alphabet ) {\n\t\t\tfor( Pair<State<Role>, State<Role>> pair : tg.findTransitions( r ) ) {\n\t\t\t\tif( s.isEquivalent( r ) ) {\n\t\t\t\t\tif( tg.isInitial( pair.first ) || tg.isFinal( pair.second )\n\t\t\t\t\t\t\t|| (tg.isFinal( pair.first ) && tg.isInitial( pair.second )) )\n\t\t\t\t\t\tcontinue;\n\t\t\t\t\telse\n\t\t\t\t\t\treturn null;\n\t\t\t\t}\n\n\t\t\t\tTransitionGraph<Role> newGraph = build( r, visited );\n\n\t\t\t\tif( newGraph == null )\n\t\t\t\t\treturn null;\n\n\t\t\t\ttg.insert( newGraph, pair.first, pair.second );\n\t\t\t}\n\t\t}\n\n\t\treturn tg;\n\t}\n\t\n\tprivate boolean addRoleChainTransition(TransitionGraph<Role> tg, Role s, ATermList chain) {\n\t\tRole firstRole = rbox.getRole( chain.getFirst() );\n\t\tRole lastRole = rbox.getRole( chain.getLast() );\n\t\tboolean firstRoleSame = s.isEquivalent( firstRole );\n\t\tboolean lastRoleSame = s.isEquivalent( lastRole ); \n\t\tint length = chain.getLength();\n\t\t\n\t\tif( firstRoleSame ) {\n\t\t\tif( lastRoleSame && length != 2 )\n\t\t\t\treturn false;\t\t\t\t\n\n\t\t\taddRoleChainTransition( tg, tg.getFinalState(), tg.getFinalState(), chain.getNext(), length - 1 );\n\t\t}\n\t\telse if( lastRoleSame ) {\n\t\t\taddRoleChainTransition( tg, tg.getInitialState(), tg.getInitialState(), chain, length - 1 );\t\t\t\n\t\t}\n\t\telse {\n\t\t\taddRoleChainTransition( tg, tg.getInitialState(), tg.getFinalState(), chain, length );\n\t\t}\t\t\n\t\t\n\t\treturn true;\n\t}\n\t\n\tprivate void addRoleChainTransition(TransitionGraph<Role> tg, State<Role> initialState, State<Role> finalState, ATermList chain, int length) {\t\n\t\tState<Role> prev = initialState; \n\t\tfor( int i = 0; i < length; i++, chain = chain.getNext() ) {\n\t\t\tRole role = rbox.getRole( chain.getFirst() );\n\t\t\tState<Role> next = i == length - 1 ? finalState : tg.newState();\n\t\t\ttg.addTransition( prev, role, next );\n\t\t\tprev = next;\n\t\t}\t\t\t\t\n\t}\n\n\tprivate TransitionGraph<Role> mirror(TransitionGraph<Role> tg) {\n\t\tMap<State<Role>, State<Role>> newStates = new HashMap<State<Role>, State<Role>>();\n\n\t\tTransitionGraph<Role> mirror = new TransitionGraph<Role>();\n\n\t\tState<Role> oldInitialState = tg.getInitialState();\n\t\tState<Role> newFinalState = copyState( oldInitialState, mirror, newStates );\n\n\t\tmirror.addFinalState( newFinalState );\n\n\t\tSet<State<Role>> oldFinalStates = tg.getFinalStates();\n\t\tState<Role> newInitialState = null;\n\t\tif( oldFinalStates.size() == 1 ) {\n\t\t\tState<Role> oldFinalState = oldFinalStates.iterator().next();\n\t\t\tnewInitialState = newStates.get( oldFinalState );\n\t\t}\n\t\telse {\n\t\t\tnewInitialState = mirror.newState();\n\t\t\tfor( State<Role> oldFinalState : oldFinalStates ) {\n\t\t\t\tmirror.addTransition( newInitialState, newStates.get( oldFinalState ) );\n\t\t\t}\n\t\t}\n\n\t\tmirror.setInitialState( newInitialState );\n\n\t\treturn mirror;\n\t}\n\n\tprivate State<Role> copyState(State<Role> oldState, TransitionGraph<Role> newTG, Map<State<Role>, State<Role>> newStates) {\n\t\tState<Role> newState = newStates.get( oldState );\n\t\tif( newState == null ) {\n\t\t\tnewState = newTG.newState();\n\t\t\tnewStates.put( oldState, newState );\n\t\t\tfor( Transition<Role> t : oldState.getTransitions() ) {\n\t\t\t\tState<Role> oldTo = t.getTo();\n\t\t\t\tState<Role> newFrom = copyState( oldTo, newTG, newStates );\n\t\t\t\tif( t.isEpsilon() )\n\t\t\t\t\tnewTG.addTransition( newFrom, newState );\n\t\t\t\telse\n\t\t\t\t\tnewTG.addTransition( newFrom, t.getName().getInverse(), newState );\n\t\t\t}\n\t\t}\n\n\t\treturn newState;\n\t}\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T14:46:52.182184"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.6975200176239014,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.001255438313819468,
+      "Adapter": 0.017589641734957695,
+      "Builder": 0.6975200176239014,
+      "Decorator": 0.0024317889474332333,
+      "Facade": 0.014994588680565357,
+      "FactoryMethod": 0.05055919662117958,
+      "Memento": 0.03395969048142433,
+      "None": 0.009053322486579418,
+      "Observer": 0.0349741131067276,
+      "Prototype": 0.006668216083198786,
+      "Proxy": 0.07663945853710175,
+      "Singleton": 0.024274874478578568,
+      "Visitor": 0.030079584568738937
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "ĠCopyright",
+      "c",
+      "Ġ2006",
+      "Ġ2008",
+      "ĠCl",
+      "ark",
+      "ĠPar",
+      "sia",
+      "ĠL",
+      "LC",
+      "http",
+      "www",
+      "cl",
+      "ark",
+      "par",
+      "sia",
+      "com",
+      "Ċ",
+      "ĠThis",
+      "Ġsource",
+      "Ġcode",
+      "Ġis",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠA",
+      "ffer",
+      "o",
+      "ĠGeneral",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "3",
+      "Ċ",
+      "Ċ",
+      "ĠPlease",
+      "Ġsee",
+      "ĠL",
+      "IC",
+      "ENSE",
+      "txt",
+      "Ġfor",
+      "Ġfull",
+      "Ġlicense",
+      "Ġterms",
+      "Ġincluding",
+      "Ġthe",
+      "Ġavailability",
+      "Ġof",
+      "Ġpro",
+      "priet",
+      "ary",
+      "Ġexceptions",
+      "Ċ",
+      "ĠQ",
+      "uest",
+      "ions",
+      "Ġcomments",
+      "Ġor",
+      "Ġrequests",
+      "Ġfor",
+      "Ġcl",
+      "ari",
+      "fication",
+      "Ġlic",
+      "ensing",
+      "cl",
+      "ark",
+      "par",
+      "sia",
+      "com",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "mind",
+      "swap",
+      "pel",
+      "let",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "logging",
+      "Level",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "logging",
+      "Logger",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mind",
+      "swap",
+      "pel",
+      "let",
+      "utils",
+      "Pair",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mind",
+      "swap",
+      "pel",
+      "let",
+      "utils",
+      "fsm",
+      "State",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mind",
+      "swap",
+      "pel",
+      "let",
+      "utils",
+      "fsm",
+      "Transition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mind",
+      "swap",
+      "pel",
+      "let",
+      "utils",
+      "fsm",
+      "Transition",
+      "Graph",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġat",
+      "erm",
+      "AT",
+      "erm",
+      "List",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "author",
+      "ĠEv",
+      "ren",
+      "ĠS",
+      "ir",
+      "in",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠFSM",
+      "Builder",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġstatic",
+      "ĠLogger",
+      "ĉ",
+      "log",
+      "ĉ",
+      "ĠLogger",
+      "getLogger",
+      "ĠFSM",
+      "Builder",
+      "class",
+      "getName",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠR",
+      "Box",
+      "Ġr",
+      "box",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "public",
+      "ĠFSM",
+      "Builder",
+      "R",
+      "Box",
+      "Ġr",
+      "box",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "r",
+      "box",
+      "Ġr",
+      "box",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġboolean",
+      "Ġbuild",
+      "Role",
+      "Ġs",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "return",
+      "Ġbuild",
+      "s",
+      "Ġnew",
+      "ĠHash",
+      "Set",
+      "Role",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠTransition",
+      "Graph",
+      "Role",
+      "Ġbuild",
+      "Role",
+      "Ġs",
+      "ĠSet",
+      "Role",
+      "Ġvisited",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "visited",
+      "add",
+      "Ġs",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "return",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Transition",
+      "Graph",
+      "Role",
+      "Ġtg",
+      "Ġs",
+      "get",
+      "FSM",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "Ġtg",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "Ġlog",
+      "is",
+      "Lo",
+      "ggable",
+      "ĠLevel",
+      "FIN",
+      "E",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "log",
+      "fine",
+      "Building",
+      "ĠN",
+      "FA",
+      "Ġfor",
+      "Ġs",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "tg",
+      "Ġbuild",
+      "Non",
+      "deterministic",
+      "FSM",
+      "Ġs",
+      "Ġvisited",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "Ġtg",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "log",
+      "warning",
+      "Cycle",
+      "Ġdetected",
+      "Ġin",
+      "Ġthe",
+      "Ġcomplex",
+      "Ġsub",
+      "property",
+      "Ġchain",
+      "Ġinvol",
+      "ving"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "2006",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "2008",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Clark",
+        "type": "identifier",
+        "shap_value": 0.5127509576638669
+      },
+      {
+        "index": 4,
+        "token": "Parsia",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "LLChttpwwwclarkparsiacom",
+        "type": "identifier",
+        "shap_value": 0.30449318881799803
+      },
+      {
+        "index": 6,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "source",
+        "type": "identifier",
+        "shap_value": -0.20825776884586922
+      },
+      {
+        "index": 8,
+        "token": "code",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "Affero",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "General",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "v3",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "Please",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "see",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "LICENSEtxt",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "full",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "including",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "availability",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "proprietary",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "exceptions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "Questions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "comments",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "requests",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "clarification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "licensingclarkparsiacom",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "orgmindswappellet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "javautilloggingLevel",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "javautilloggingLogger",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "orgmindswappelletutilsPair",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "orgmindswappelletutilsfsmState",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "orgmindswappelletutilsfsmTransition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "orgmindswappelletutilsfsmTransitionGraph",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "atermATermList",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "Evren",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "Sirin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "FSMBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "log",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "LoggergetLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "FSMBuilderclassgetName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "RBox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "rbox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "FSMBuilderRBox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "rbox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "thisrbox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "rbox",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "buildRole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "s",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "builds",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "HashSetRole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "TransitionGraphRole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "buildRole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "s",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "SetRole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "visited",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "ifvisitedadd",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "s",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "TransitionGraphRole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "tg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "sgetFSM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "if",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "tg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "if",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "logisLoggable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "LevelFINE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "logfineBuilding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "NFA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "s",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "tg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "buildNondeterministicFSM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "s",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "visited",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "if",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "tg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "logwarningCycle",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "detected",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "complex",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "subproperty",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "chain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "involving",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.0
+      ],
+      [
+        "2006",
+        "identifier",
+        0.0
+      ],
+      [
+        "2008",
+        "identifier",
+        0.0
+      ],
+      [
+        "Clark",
+        "identifier",
+        0.5127509576638669
+      ],
+      [
+        "Parsia",
+        "identifier",
+        0.0
+      ],
+      [
+        "LLChttpwwwclarkparsiacom",
+        "identifier",
+        0.30449318881799803
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "source",
+        "identifier",
+        -0.20825776884586922
+      ],
+      [
+        "code",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Affero",
+        "identifier",
+        0.0
+      ],
+      [
+        "General",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "v3",
+        "identifier",
+        0.0
+      ],
+      [
+        "Please",
+        "identifier",
+        0.0
+      ],
+      [
+        "see",
+        "identifier",
+        0.0
+      ],
+      [
+        "LICENSEtxt",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "full",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "including",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "availability",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "proprietary",
+        "identifier",
+        0.0
+      ],
+      [
+        "exceptions",
+        "identifier",
+        0.0
+      ],
+      [
+        "Questions",
+        "identifier",
+        0.0
+      ],
+      [
+        "comments",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "requests",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "clarification",
+        "identifier",
+        0.0
+      ],
+      [
+        "licensingclarkparsiacom",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmindswappellet",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilloggingLevel",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilloggingLogger",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmindswappelletutilsPair",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmindswappelletutilsfsmState",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmindswappelletutilsfsmTransition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmindswappelletutilsfsmTransitionGraph",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "atermATermList",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.0
+      ],
+      [
+        "Evren",
+        "identifier",
+        0.0
+      ],
+      [
+        "Sirin",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "FSMBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "log",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggergetLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "FSMBuilderclassgetName",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "RBox",
+        "identifier",
+        0.0
+      ],
+      [
+        "rbox",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "FSMBuilderRBox",
+        "identifier",
+        0.0
+      ],
+      [
+        "rbox",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisrbox",
+        "identifier",
+        0.0
+      ],
+      [
+        "rbox",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "buildRole",
+        "identifier",
+        0.0
+      ],
+      [
+        "s",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "builds",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashSetRole",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "TransitionGraphRole",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildRole",
+        "identifier",
+        0.0
+      ],
+      [
+        "s",
+        "identifier",
+        0.0
+      ],
+      [
+        "SetRole",
+        "identifier",
+        0.0
+      ],
+      [
+        "visited",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifvisitedadd",
+        "identifier",
+        0.0
+      ],
+      [
+        "s",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "TransitionGraphRole",
+        "identifier",
+        0.0
+      ],
+      [
+        "tg",
+        "identifier",
+        0.0
+      ],
+      [
+        "sgetFSM",
+        "identifier",
+        0.0
+      ],
+      [
+        "if",
+        "syntax",
+        0.0
+      ],
+      [
+        "tg",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "if",
+        "syntax",
+        0.0
+      ],
+      [
+        "logisLoggable",
+        "identifier",
+        0.0
+      ],
+      [
+        "LevelFINE",
+        "identifier",
+        0.0
+      ],
+      [
+        "logfineBuilding",
+        "identifier",
+        0.0
+      ],
+      [
+        "NFA",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "s",
+        "identifier",
+        0.0
+      ],
+      [
+        "tg",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildNondeterministicFSM",
+        "identifier",
+        0.0
+      ],
+      [
+        "s",
+        "identifier",
+        0.0
+      ],
+      [
+        "visited",
+        "identifier",
+        0.0
+      ],
+      [
+        "if",
+        "syntax",
+        0.0
+      ],
+      [
+        "tg",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "logwarningCycle",
+        "identifier",
+        0.0
+      ],
+      [
+        "detected",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "complex",
+        "identifier",
+        0.0
+      ],
+      [
+        "subproperty",
+        "identifier",
+        0.0
+      ],
+      [
+        "chain",
+        "identifier",
+        0.0
+      ],
+      [
+        "involving",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.6089863776359957,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 95,
+    "syntax_count": 37,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      19,
+      20,
+      21,
+      22,
+      23,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      39,
+      40,
+      42,
+      56,
+      58,
+      60,
+      62,
+      64,
+      65,
+      66,
+      67,
+      70,
+      73,
+      74,
+      75,
+      76,
+      78,
+      79,
+      81,
+      82,
+      83,
+      84,
+      87,
+      88,
+      90,
+      92,
+      93,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      103,
+      104,
+      105,
+      106,
+      108,
+      109,
+      111,
+      112,
+      113,
+      114,
+      116,
+      117,
+      118,
+      119,
+      120,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131
+    ],
+    "syntax_indices": [
+      18,
+      24,
+      38,
+      41,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      57,
+      59,
+      61,
+      63,
+      68,
+      69,
+      71,
+      72,
+      77,
+      80,
+      85,
+      86,
+      89,
+      91,
+      94,
+      102,
+      107,
+      110,
+      115,
+      121
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.6975200176239014
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

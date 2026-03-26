@@ -1,0 +1,1327 @@
+{
+  "sample_index": 171,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.internal.ui.refactoring;\n\nimport java.util.ArrayList;\nimport java.util.HashSet;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Set;\n\nimport org.eclipse.core.filebuffers.FileBuffers;\nimport org.eclipse.core.filebuffers.ITextFileBuffer;\nimport org.eclipse.core.filebuffers.ITextFileBufferManager;\nimport org.eclipse.core.filebuffers.LocationKind;\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.ResourceAttributes;\nimport org.eclipse.core.runtime.Assert;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IAdaptable;\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.IStatus;\nimport org.eclipse.core.runtime.NullProgressMonitor;\nimport org.eclipse.jface.text.BadLocationException;\nimport org.eclipse.jface.text.DefaultLineTracker;\nimport org.eclipse.jface.text.DocumentEvent;\nimport org.eclipse.jface.text.IDocument;\nimport org.eclipse.jface.text.IDocumentListener;\nimport org.eclipse.swt.widgets.Display;\n\nimport org.eclipse.cdt.core.model.BufferChangedEvent;\nimport org.eclipse.cdt.core.model.CModelException;\nimport org.eclipse.cdt.core.model.IBuffer;\nimport org.eclipse.cdt.core.model.IBufferChangedListener;\nimport org.eclipse.cdt.core.model.IOpenable;\nimport org.eclipse.cdt.core.model.ITranslationUnit;\nimport org.eclipse.cdt.core.model.IWorkingCopy;\nimport org.eclipse.cdt.ui.CUIPlugin;\n\nimport org.eclipse.cdt.internal.core.model.IBufferFactory;\n\n\n[CLASS] public class DocumentAdapter implements IBuffer, IAdaptable, IDocumentListener {\n\t\n[CLASS] \tprotected class DocumentSetCommand implements Runnable {\n[VAR] \t\tprivate String fContents;\n\t\t\n\t\t@Override\n[METH] \t\tpublic void run() {\n[INVOKE] \t\t\tfDocument.set(fContents);\n\t\t}\n\t\n[METH] \t\tpublic void set(String contents) {\n\t\t\tfContents= contents;\n[INVOKE] \t\t\tDisplay.getDefault().syncExec(this);\n\t\t}\n\t}\n\n\t\n[CLASS] \tprotected class DocumentReplaceCommand implements Runnable {\n[VAR] \t\tprivate int fOffset;\n[VAR] \t\tprivate int fLength;\n[VAR] \t\tprivate String fText;\n\t\t\n\t\t@Override\n[METH] \t\tpublic void run() {\n\t\t\ttry {\n[INVOKE] \t\t\t\tfDocument.replace(fOffset, fLength, fText);\n\t\t\t} catch (BadLocationException x) {\n\t\t\t\t\n\t\t\t}\n\t\t}\n\t\t\n[METH] \t\tpublic void replace(int offset, int length, String text) {\n\t\t\tfOffset= offset;\n\t\t\tfLength= length;\n\t\t\tfText= text;\n[INVOKE] \t\t\tDisplay.getDefault().syncExec(this);\n\t\t}\n\t}\n\n[VAR] \tprivate static final boolean DEBUG_LINE_DELIMITERS= true;\n[VAR] \tpublic static final IBuffer NULL_BUFFER = new IBuffer() {\n\t\t@Override\n[METH] \t\tpublic void addBufferChangedListener(IBufferChangedListener listener) {}\n\t\t@Override\n[METH] \t\tpublic void append(char[] text) {}\n\t\t@Override\n[METH] \t\tpublic void append(String text) {}\n\t\t@Override\n[METH] \t\tpublic void close() {}\n\t\t@Override\n[METH] \t\tpublic char getChar(int position) { return 0; }\n\t\t@Override\n[METH] \t\tpublic char[] getCharacters() { return new char[0]; }\n\t\t@Override\n[METH] \t\tpublic String getContents() { return \"\"; } \n\t\t@Override\n[METH] \t\tpublic int getLength() { return 0; }\n\t\t@Override\n[METH] \t\tpublic IOpenable getOwner() {return null;}\n\t\t@Override\n[METH] \t\tpublic String getText(int offset, int length) { return \"\"; } \n\t\t@Override\n[METH] \t\tpublic IResource getUnderlyingResource() { return null; }\n\t\t@Override\n[METH] \t\tpublic boolean hasUnsavedChanges() { return false; }\n\t\t@Override\n[METH] \t\tpublic boolean isClosed() { return false; }\n\t\t@Override\n[METH] \t\tpublic boolean isReadOnly() { return true; }\n\t\t@Override\n[METH] \t\tpublic void removeBufferChangedListener(IBufferChangedListener listener) {}\n\t\t@Override\n[METH] \t\tpublic void replace(int position, int length, char[] text) {}\n\t\t@Override\n[METH] \t\tpublic void replace(int position, int length, String text) {}\n\t\t@Override\n[METH] \t\tpublic void save(IProgressMonitor progress, boolean force) throws CModelException {}\n\t\t@Override\n[METH] \t\tpublic void setContents(char[] contents) {}\n\t\t@Override\n[METH] \t\tpublic void setContents(String contents) {}\n\t};\n\n[VAR]     public static IBufferFactory FACTORY= new IBufferFactory() {\n        @Override\n[METH] \t\tpublic IBuffer createBuffer(IOpenable owner) {\n        \tif (owner instanceof IWorkingCopy) {\n[VAR]         \t\tIWorkingCopy wc= (IWorkingCopy) owner;\n[INVOKE] [VAR]         \t\tITranslationUnit tu= wc.getOriginalElement();\n        \t\tif (tu != null) {\n[INVOKE] [VAR]         \t\t\tIResource r= tu.getResource();\n        \t\t\tif (r instanceof IFile) {\n        \t\t\t\treturn new DocumentAdapter(wc, (IFile) r);\n        \t\t\t}\n        \t\t}\n        \t}\n        \tassert false;\n        \treturn DocumentAdapter.NULL_BUFFER;\n        }\n    };\n\n[VAR] \tprivate ITranslationUnit fTranslationUnit;\n[VAR] \tprivate IWorkingCopy fOwner;\n[VAR] \tprivate IFile fFile;\n[VAR] \tprivate ITextFileBuffer fTextFileBuffer;\n[VAR] \tIDocument fDocument;\n\n[VAR] \tprivate DocumentSetCommand fSetCmd= new DocumentSetCommand();\n[VAR] \tprivate DocumentReplaceCommand fReplaceCmd= new DocumentReplaceCommand();\n\n[VAR] \tprivate Set<String> fLegalLineDelimiters;\n\n[VAR] \tprivate List<IBufferChangedListener> fBufferListeners= new ArrayList<IBufferChangedListener>(3);\n[VAR] \tprivate IStatus fStatus;\n\n\t\n[METH] \tpublic DocumentAdapter(IWorkingCopy owner, IFile file) {\n\t\tfOwner= owner;\n\t\tfFile= file;\n[INVOKE] \t\tfTranslationUnit= owner.getOriginalElement();\n\t\tif (fTranslationUnit != null) {\n[INVOKE] \t\t\taddBufferChangedListener(fTranslationUnit);\n\t\t}\n[INVOKE] \t\tinitialize();\t\t\t\n\t}\n\n[METH] \tprivate void initialize() {\n[INVOKE] [VAR] \t\tITextFileBufferManager manager= FileBuffers.getTextFileBufferManager();\n[INVOKE] [VAR] \t\tIPath location= fFile.getFullPath();\n\t\ttry {\n[INVOKE] \t\t\tmanager.connect(location, LocationKind.IFILE, new NullProgressMonitor());\n[INVOKE] \t\t\tfTextFileBuffer= manager.getTextFileBuffer(location, LocationKind.IFILE);\n[INVOKE] \t\t\tfDocument= fTextFileBuffer.getDocument();\n\t\t} catch (CoreException x) {\n[INVOKE] \t\t\tfStatus= x.getStatus();\n[INVOKE] \t\t\tfDocument= manager.createEmptyDocument(location, LocationKind.IFILE);\n\t\t}\n[INVOKE] \t\tfDocument.addPrenotifiedDocumentListener(this);\n\t}\n\n\t\n[METH] \tpublic IStatus getStatus() {\n\t\tif (fStatus != null)\n\t\t\treturn fStatus;\n\t\tif (fTextFileBuffer != null)\n[INVOKE] \t\t\treturn fTextFileBuffer.getStatus();\n\t\treturn null;\n\t}\n\t\n\t\n[METH] \tpublic IDocument getDocument() {\n\t\treturn fDocument;\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void addBufferChangedListener(IBufferChangedListener listener) {\n[INVOKE] \t\tAssert.isNotNull(listener);\n[INVOKE] \t\tif (!fBufferListeners.contains(listener))\n[INVOKE] \t\t\tfBufferListeners.add(listener);\n\t}\n\t\n\t\n\t@Override\n[METH] \tpublic void removeBufferChangedListener(IBufferChangedListener listener) {\n[INVOKE] \t\tAssert.isNotNull(listener);\n[INVOKE] \t\tfBufferListeners.remove(listener);\n\t}\n\t\n\n\t\n\t@Override\n[METH] \tpublic void append(char[] text) {\n[INVOKE] \t\tappend(new String(text));\t\t\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void append(String text) {\n\t\tif (DEBUG_LINE_DELIMITERS) {\n[INVOKE] \t\t\tvalidateLineDelimiters(text);\n\t\t}\n[INVOKE] \t\tfReplaceCmd.replace(fDocument.getLength(), 0, text);\t\t\n\t}\n\n\n\t\n\t@Override\n[METH] \tpublic void close() {\n[INVOKE] \t\tif (isClosed())\n\t\t\treturn;\n\t\t\t\n[VAR] \t\tIDocument d= fDocument;\n\t\tfDocument= null;\n[INVOKE] \t\td.removePrenotifiedDocumentListener(this);\n\t\t\n\t\tif (fTextFileBuffer != null) {\n[INVOKE] [VAR] \t\t\tITextFileBufferManager manager= FileBuffers.getTextFileBufferManager();\n\t\t\ttry {\n[INVOKE] \t\t\t\tmanager.disconnect(fTextFileBuffer.getLocation(), LocationKind.IFILE, new NullProgressMonitor());\n\t\t\t} catch (CoreException x) {\n\t\t\t\t\n\t\t\t}\n\t\t\tfTextFileBuffer= null;\n\t\t}\n\t\t\n[INVOKE] \t\tfireBufferChanged(new BufferChangedEvent(this, 0, 0, null));\n[INVOKE] \t\tfBufferListeners.clear();\n\t}\n\n\t\n\t@Override\n[METH] \tpublic char getChar(int position) {\n\t\ttry {\n[INVOKE] \t\t\treturn fDocument.getChar(position);\n\t\t} catch (BadLocationException x) {\n\t\t\tthrow new ArrayIndexOutOfBoundsException();\n\t\t}\n\t}\n\n\t\n\t@Override\n[METH] \tpublic char[] getCharacters() {\n[INVOKE] [VAR] \t\tString content= getContents();\n[INVOKE] \t\treturn content == null ? null : content.toCharArray();\n\t}\n\n\t\n\t@Override\n[METH] \tpublic String getContents() {\n[INVOKE] \t\treturn fDocument.get();\n\t}\n\n\t\n\t@Override\n[METH] \tpublic int getLength() {\n[INVOKE] \t\treturn fDocument.getLength();\n\t}\n\n\t\n\t@Override\n[METH] \tpublic IOpenable getOwner() {\n\t\treturn fOwner;\n\t}\n\n\t\n\t@Override\n[METH] \tpublic String getText(int offset, int length) {\n\t\ttry {\n[INVOKE] \t\t\treturn fDocument.get(offset, length);\n\t\t} catch (BadLocationException x) {\n\t\t\tthrow new ArrayIndexOutOfBoundsException();\n\t\t}\n\t}\n\n\t\n\t@Override\n[METH] \tpublic IResource getUnderlyingResource() {\n\t\treturn fFile;\n\t}\n\n\t\n\t@Override\n[METH] \tpublic boolean hasUnsavedChanges() {\n[INVOKE] \t\treturn fTextFileBuffer != null ? fTextFileBuffer.isDirty() : false;\n\t}\n\n\t\n\t@Override\n[METH] \tpublic boolean isClosed() {\n\t\treturn fDocument == null;\n\t}\n\n\t\n\t@Override\n[METH] \tpublic boolean isReadOnly() {\n[INVOKE] [VAR] \t\tIResource resource= getUnderlyingResource();\n\t\tif (resource != null) {\n[INVOKE] [VAR] \t\t\tResourceAttributes attributes = resource.getResourceAttributes();\n\t\t\tif (attributes != null) {\n[INVOKE] \t\t\t\treturn attributes.isReadOnly();\n\t\t\t}\n\t\t}\n\t\treturn false;\t\t\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void replace(int position, int length, char[] text) {\n[INVOKE] \t\treplace(position, length, new String(text));\t\t\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void replace(int position, int length, String text) {\n\t\tif (DEBUG_LINE_DELIMITERS) {\n[INVOKE] \t\t\tvalidateLineDelimiters(text);\n\t\t}\n[INVOKE] \t\tfReplaceCmd.replace(position, length, text);\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void save(IProgressMonitor progress, boolean force) throws CModelException {\n\t\ttry {\n\t\t\tif (fTextFileBuffer != null)\n[INVOKE] \t\t\t\tfTextFileBuffer.commit(progress, force);\n\t\t} catch (CoreException e) {\n\t\t\tthrow new CModelException(e);\n\t\t}\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void setContents(char[] contents) {\n[INVOKE] \t\tsetContents(new String(contents));\t\t\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void setContents(String contents) {\n[INVOKE] [VAR] \t\tint oldLength= fDocument.getLength();\n\t\t\n\t\tif (contents == null) {\n\t\t\tif (oldLength != 0)\n[INVOKE] \t\t\t\tfSetCmd.set(\"\"); \n\t\t} else {\n\t\t\t\n\t\t\tif (DEBUG_LINE_DELIMITERS) {\n[INVOKE] \t\t\t\tvalidateLineDelimiters(contents);\n\t\t\t}\n\t\t\t\n[INVOKE] [VAR] \t\t\tint newLength= contents.length();\n[INVOKE] \t\t\tif (oldLength != newLength || !contents.equals(fDocument.get()))\n[INVOKE] \t\t\t\tfSetCmd.set(contents);\n\t\t}\n\t}\n\n[METH] \tprivate void validateLineDelimiters(String contents) {\n\t\tif (fLegalLineDelimiters == null) {\n\t\t\t\n[VAR] \t\t\tHashSet<String> existingDelimiters= new HashSet<String>();\n\n[INVOKE] \t\t\tfor (int i= fDocument.getNumberOfLines() - 1; i >= 0; i-- ) {\n\t\t\t\ttry {\n[INVOKE] [VAR] \t\t\t\t\tString curr= fDocument.getLineDelimiter(i);\n\t\t\t\t\tif (curr != null) {\n[INVOKE] \t\t\t\t\t\texistingDelimiters.add(curr);\n\t\t\t\t\t}\n\t\t\t\t} catch (BadLocationException e) {\n[INVOKE] \t\t\t\t\tCUIPlugin.log(e);\n\t\t\t\t}\n\t\t\t}\n[INVOKE] \t\t\tif (existingDelimiters.isEmpty()) {\n\t\t\t\treturn; \n\t\t\t}\n\t\t\tfLegalLineDelimiters= existingDelimiters;\n\t\t\t\n\t\t}\n\t\t\n[VAR] \t\tDefaultLineTracker tracker= new DefaultLineTracker();\n[INVOKE] \t\ttracker.set(contents);\n\t\t\n[INVOKE] [VAR] \t\tint lines= tracker.getNumberOfLines();\n\t\tif (lines <= 1)\n\t\t\treturn;\n\t\t\n\t\tfor (int i= 0; i < lines; i++) {\n\t\t\ttry {\n[INVOKE] [VAR] \t\t\t\tString curr= tracker.getLineDelimiter(i);\n[INVOKE] \t\t\t\tif (curr != null && !fLegalLineDelimiters.contains(curr)) {\n[VAR] \t\t\t\t\tStringBuffer buf= new StringBuffer(\"New line delimiter added to new code: \"); \n[INVOKE] \t\t\t\t\tfor (int k= 0; k < curr.length(); k++) {\n[INVOKE] \t\t\t\t\t\tbuf.append(String.valueOf((int) curr.charAt(k)));\n\t\t\t\t\t}\n[INVOKE] \t\t\t\t\tCUIPlugin.log(new Exception(buf.toString()));\n\t\t\t\t}\n\t\t\t} catch (BadLocationException e) {\n[INVOKE]                 CUIPlugin.log(e);\n\t\t\t}\n\t\t}\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void documentAboutToBeChanged(DocumentEvent event) {\n\t\t\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void documentChanged(DocumentEvent event) {\n[INVOKE] \t\tfireBufferChanged(new BufferChangedEvent(this, event.getOffset(), event.getLength(), event.getText()));\n\t}\n\t\n[METH] \tprivate void fireBufferChanged(BufferChangedEvent event) {\n[INVOKE] \t\tif (fBufferListeners != null && fBufferListeners.size() > 0) {\n[INVOKE] [VAR] \t\t\tIterator<IBufferChangedListener> e= new ArrayList<IBufferChangedListener>(fBufferListeners).iterator();\n[INVOKE] \t\t\twhile (e.hasNext())\n[INVOKE] \t\t\t\te.next().bufferChanged(event);\n\t\t}\n\t}\n\n[METH] \tpublic ITextFileBuffer getTextFileBuffer() {\n\t\treturn fTextFileBuffer;\n\t}\n\n\t@Override\n\t@SuppressWarnings({ \"unchecked\", \"rawtypes\" })\n[METH] \tpublic Object getAdapter(Class adapter) {\n[INVOKE] \t\tif (adapter.isAssignableFrom(ITextFileBuffer.class)) {\n\t\t\treturn fTextFileBuffer;\n[INVOKE] \t\t} else if (adapter.isAssignableFrom(IDocument.class)) {\n\t\t\treturn fDocument;\n\t\t}\n\t\treturn null;\n\t}\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T04:51:07.313462"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.30435171723365784,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.01870075985789299,
+      "Adapter": 0.03334677591919899,
+      "Builder": 0.08816976100206375,
+      "Decorator": 0.0033201337791979313,
+      "Facade": 0.30435171723365784,
+      "FactoryMethod": 0.11060363054275513,
+      "Memento": 0.027575960382819176,
+      "None": 0.1451636701822281,
+      "Observer": 0.05143728107213974,
+      "Prototype": 0.022315094247460365,
+      "Proxy": 0.014129219576716423,
+      "Singleton": 0.038675807416439056,
+      "Visitor": 0.1422102004289627
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "ui",
+      "re",
+      "fact",
+      "oring",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "HashSet",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "file",
+      "buffers",
+      "File",
+      "Buffers",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "file",
+      "buffers",
+      "IT",
+      "ext",
+      "File",
+      "Buffer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "file",
+      "buffers",
+      "IT",
+      "ext",
+      "File",
+      "Buffer",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "file",
+      "buffers",
+      "Location",
+      "Kind",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "resources",
+      "I",
+      "File",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "resources",
+      "I",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "resources",
+      "Resource",
+      "Attributes",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "Assert",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "CoreException",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "I",
+      "Adapt",
+      "able",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "I",
+      "Path",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "I",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "Null",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "face",
+      "text",
+      "Bad",
+      "Location",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "face",
+      "text",
+      "Default",
+      "Line",
+      "Tracker",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "face",
+      "text",
+      "Document",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "face",
+      "text",
+      "ID",
+      "oc",
+      "ument",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "face",
+      "text",
+      "ID",
+      "oc",
+      "ument",
+      "Listener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "sw",
+      "t",
+      "widgets",
+      "Display",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Buffer",
+      "ChangedEvent",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "C",
+      "Model",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Buffer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Buffer",
+      "Changed",
+      "Listener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Open",
+      "able",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Translation",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Working",
+      "Copy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "ui",
+      "C",
+      "UI",
+      "Plugin",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "model",
+      "I",
+      "Buffer",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠDocument",
+      "Adapter",
+      "Ġimplements",
+      "ĠI",
+      "Buffer",
+      "ĠI",
+      "Adapt",
+      "able",
+      "ĠID",
+      "oc",
+      "ument",
+      "Listener"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtinternaluirefactoring",
+        "type": "identifier",
+        "shap_value": 0.8677712708666513
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.3964012795744277
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilHashSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": -0.27997486929473
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecorefilebuffersFileBuffers",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecorefilebuffersITextFileBuffer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecorefilebuffersITextFileBufferManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecorefilebuffersLocationKind",
+        "type": "identifier",
+        "shap_value": 0.09054984781490036
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecoreresourcesResourceAttributes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.021249293894898602
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreruntimeAssert",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecoreruntimeIAdaptable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecoreruntimeIStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecoreruntimeNullProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsejfacetextBadLocationException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsejfacetextDefaultLineTracker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsejfacetextDocumentEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsejfacetextIDocument",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsejfacetextIDocumentListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipseswtwidgetsDisplay",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipsecdtcoremodelBufferChangedEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipsecdtcoremodelCModelException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipsecdtcoremodelIBuffer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgeclipsecdtcoremodelIBufferChangedListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgeclipsecdtcoremodelIOpenable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgeclipsecdtcoremodelITranslationUnit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgeclipsecdtcoremodelIWorkingCopy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgeclipsecdtuiCUIPlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgeclipsecdtinternalcoremodelIBufferFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "DocumentAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "IBuffer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "IAdaptable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "IDocumentListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternaluirefactoring",
+        "identifier",
+        0.8677712708666513
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.3964012795744277
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        -0.27997486929473
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersFileBuffers",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersITextFileBuffer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersITextFileBufferManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilebuffersLocationKind",
+        "identifier",
+        0.09054984781490036
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesResourceAttributes",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.021249293894898602
+      ],
+      [
+        "orgeclipsecoreruntimeAssert",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIAdaptable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeNullProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextBadLocationException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextDefaultLineTracker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextDocumentEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextIDocument",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextIDocumentListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseswtwidgetsDisplay",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelBufferChangedEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCModelException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelIBuffer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelIBufferChangedListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelIOpenable",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelITranslationUnit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelIWorkingCopy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtuiCUIPlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoremodelIBufferFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "DocumentAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IBuffer",
+        "identifier",
+        0.0
+      ],
+      [
+        "IAdaptable",
+        "identifier",
+        0.0
+      ],
+      [
+        "IDocumentListener",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.9583211186815517,
+    "syntax_shap_sum": 0.09517711638479914,
+    "identifier_count": 34,
+    "syntax_count": 44,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      73,
+      75,
+      76,
+      77
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      71,
+      72,
+      74
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Adapter",
+    "correct": false,
+    "confidence": 0.30435171723365784
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": false
+  }
+}

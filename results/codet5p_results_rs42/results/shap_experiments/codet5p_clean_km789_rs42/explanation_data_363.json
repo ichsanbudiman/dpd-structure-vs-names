@@ -1,0 +1,1428 @@
+{
+  "sample_index": 363,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.orion.server.git;\n\nimport java.io.File;\nimport java.io.IOException;\nimport java.net.URI;\nimport java.net.URISyntaxException;\nimport javax.servlet.http.HttpServletRequest;\nimport org.eclipse.core.filesystem.EFS;\nimport org.eclipse.core.filesystem.IFileStore;\nimport org.eclipse.core.runtime.*;\nimport org.eclipse.jgit.api.Git;\nimport org.eclipse.jgit.lib.Constants;\nimport org.eclipse.jgit.lib.Repository;\nimport org.eclipse.jgit.storage.file.FileRepository;\nimport org.eclipse.jgit.storage.file.FileRepositoryBuilder;\nimport org.eclipse.orion.internal.server.core.IWebResourceDecorator;\nimport org.eclipse.orion.internal.server.servlets.ProtocolConstants;\nimport org.eclipse.orion.internal.server.servlets.ServletResourceHandler.Method;\nimport org.eclipse.orion.internal.server.servlets.workspace.WebProject;\nimport org.eclipse.orion.server.core.*;\nimport org.eclipse.orion.server.git.objects.*;\nimport org.eclipse.orion.server.git.objects.Status;\nimport org.eclipse.orion.server.git.servlets.GitServlet;\nimport org.eclipse.orion.server.git.servlets.GitUtils;\nimport org.json.*;\n\n\npublic class GitFileDecorator implements IWebResourceDecorator {\n\n\t@Override\n\tpublic void addAtributesFor(HttpServletRequest request, URI resource, JSONObject representation) {\n\t\tString requestPath = request.getServletPath() + (request.getPathInfo() == null ? \"\" : request.getPathInfo());\n\t\tIPath targetPath = new Path(requestPath);\n\t\tif (targetPath.segmentCount() <= 1)\n\t\t\treturn;\n\t\tString servlet = request.getServletPath();\n\t\tif (!\"/file\".equals(servlet) && !\"/workspace\".equals(servlet)) \n\t\t\treturn;\n\n\t\tboolean isWorkspace = (\"/workspace\".equals(servlet)); \n\n\t\ttry {\n\t\t\tif (isWorkspace && Method.POST.equals(Method.fromString(request.getMethod()))) {\n\t\t\t\tString contentLocation = representation.getString(ProtocolConstants.KEY_CONTENT_LOCATION);\n\n\t\t\t\t\n\t\t\t\tinitGitRepository(request, targetPath, representation);\n\t\t\t\taddGitLinks(request, new URI(contentLocation), representation);\n\t\t\t\treturn;\n\t\t\t}\n\n\t\t\tif (isWorkspace && Method.GET.equals(Method.fromString(request.getMethod()))) {\n\t\t\t\tJSONArray children = representation.optJSONArray(ProtocolConstants.KEY_CHILDREN);\n\t\t\t\tif (children != null) {\n\t\t\t\t\tfor (int i = 0; i < children.length(); i++) {\n\t\t\t\t\t\tJSONObject child = children.getJSONObject(i);\n\t\t\t\t\t\tString location = child.getString(ProtocolConstants.KEY_LOCATION);\n\t\t\t\t\t\taddGitLinks(request, new URI(location), child);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\treturn;\n\t\t\t}\n\n\t\t\tif (!isWorkspace && Method.GET.equals(Method.fromString(request.getMethod()))) {\n\t\t\t\t\n\t\t\t\tRepository db = repositoryForPath(request, new Path(resource.getPath()));\n\t\t\t\tURI cloneLocation = BaseToCloneConverter.getCloneLocation(resource, BaseToCloneConverter.FILE);\n\t\t\t\tString branch = db == null ? null : db.getBranch();\n\t\t\t\tRemote defaultRemote = db == null ? null : new Remote(cloneLocation, db, Constants.DEFAULT_REMOTE_NAME);\n\t\t\t\tRemoteBranch defaultRemoteBranch = db == null ? null : new RemoteBranch(cloneLocation, db, defaultRemote, branch);\n\t\t\t\taddGitLinks(request, resource, representation, cloneLocation, db, defaultRemoteBranch, branch);\n\n\t\t\t\tJSONArray children = representation.optJSONArray(ProtocolConstants.KEY_CHILDREN);\n\t\t\t\tif (children != null) {\n\t\t\t\t\tfor (int i = 0; i < children.length(); i++) {\n\t\t\t\t\t\tJSONObject child = children.getJSONObject(i);\n\t\t\t\t\t\tString location = child.getString(ProtocolConstants.KEY_LOCATION);\n\t\t\t\t\t\tif (db != null) {\n\t\t\t\t\t\t\t\n\t\t\t\t\t\t\taddGitLinks(request, new URI(location), child, cloneLocation, db, defaultRemoteBranch, branch);\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t\n\t\t\t\t\t\t\taddGitLinks(request, new URI(location), child);\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t} catch (Exception e) {\n\t\t\t\n\t\t\tLogHelper.log(e);\n\t\t}\n\t}\n\n\tprivate void addGitLinks(HttpServletRequest request, URI location, JSONObject representation) throws URISyntaxException, JSONException, CoreException, IOException {\n\t\tRepository db = repositoryForPath(request, new Path(location.getPath()));\n\t\tif (db == null)\n\t\t\treturn;\n\t\tURI cloneLocation = BaseToCloneConverter.getCloneLocation(location, BaseToCloneConverter.FILE);\n\t\tString branch = db.getBranch();\n\t\tRemote defaultRemote = new Remote(cloneLocation, db, Constants.DEFAULT_REMOTE_NAME);\n\t\tRemoteBranch defaultRemoteBranch = new RemoteBranch(cloneLocation, db, defaultRemote, branch);\n\t\taddGitLinks(request, location, representation, cloneLocation, db, defaultRemoteBranch, branch);\n\t}\n\n\tprivate void addGitLinks(HttpServletRequest request, URI location, JSONObject representation, URI cloneLocation, Repository db, RemoteBranch defaultRemoteBranch, String branchName) throws URISyntaxException, JSONException {\n\t\tif (db == null)\n\t\t\treturn;\n\t\tIPath targetPath = new Path(location.getPath());\n\n\t\tJSONObject gitSection = new JSONObject();\n\n\t\t\n\t\tIPath path = new Path(GitServlet.GIT_URI + '/' + Diff.RESOURCE + '/' + GitConstants.KEY_DIFF_DEFAULT).append(targetPath);\n\t\tString contextPath = request.getContextPath();\n\t\tURI link = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_DIFF, link);\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Status.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_STATUS, link);\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Index.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_INDEX, link);\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Commit.RESOURCE).append(Constants.HEAD).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_HEAD, link);\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Commit.RESOURCE).append(branchName).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_COMMIT, link);\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Remote.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_REMOTE, link);\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + ConfigOption.RESOURCE + '/' + Clone.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_CONFIG, link);\n\n\t\t\n\t\tgitSection.put(GitConstants.KEY_DEFAULT_REMOTE_BRANCH, defaultRemoteBranch.getLocation());\n\n\t\t\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Tag.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_TAG, link);\n\n\t\t\n\t\tgitSection.put(GitConstants.KEY_CLONE, cloneLocation);\n\n\t\trepresentation.put(GitConstants.KEY_GIT, gitSection);\n\t}\n\n\tprivate Repository repositoryForPath(HttpServletRequest request, IPath targetPath) throws CoreException, IOException {\n\t\tIPath requestPath = targetPath;\n\n\t\tif (request.getContextPath().length() != 0) {\n\t\t\tIPath contextPath = new Path(request.getContextPath());\n\t\t\tif (contextPath.isPrefixOf(targetPath)) {\n\t\t\t\trequestPath = targetPath.removeFirstSegments(contextPath.segmentCount());\n\t\t\t}\n\t\t}\n\n\t\tFile gitDir = GitUtils.getGitDir(requestPath);\n\t\tif (gitDir == null)\n\t\t\treturn null;\n\n\t\tRepository db = new FileRepository(gitDir);\n\t\treturn db;\n\t}\n\n\t\n\tprivate void initGitRepository(HttpServletRequest request, IPath targetPath, JSONObject representation) {\n\t\t\n\t\tif (!(targetPath.segmentCount() == 2 && \"workspace\".equals(targetPath.segment(0)) && Method.POST.equals(Method.fromString(request.getMethod())))) \n\t\t\treturn;\n\t\tString scm = PreferenceHelper.getString(ServerConstants.CONFIG_FILE_DEFAULT_SCM, \"\").toLowerCase(); \n\t\tif (!\"git\".equals(scm)) \n\t\t\treturn;\n\t\ttry {\n\t\t\tIFileStore store = WebProject.fromId(representation.optString(ProtocolConstants.KEY_ID)).getProjectStore();\n\t\t\t\n\t\t\tFile localFile = store.toLocalFile(EFS.NONE, null);\n\t\t\tFile gitDir = GitUtils.getGitDir(localFile);\n\t\t\tif (gitDir == null) {\n\t\t\t\tgitDir = new File(localFile, Constants.DOT_GIT);\n\t\t\t\tFileRepository repo = new FileRepositoryBuilder().setGitDir(gitDir).build();\n\t\t\t\trepo.create();\n\t\t\t\t\n\t\t\t\tGit git = new Git(repo);\n\t\t\t\tgit.add().addFilepattern(\".\").call(); \n\t\t\t\tgit.commit().setMessage(\"Initial commit\").call();\n\t\t\t}\n\t\t} catch (Exception e) {\n\t\t\t\n\t\t\tLogHelper.log(e);\n\t\t}\n\t}\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T04:50:29.092891"
+  },
+  "prediction": {
+    "predicted_pattern": "Decorator",
+    "confidence": 0.9986067414283752,
+    "all_class_probabilities": {
+      "AbstractFactory": 4.769238148583099e-05,
+      "Adapter": 8.473439083900303e-05,
+      "Builder": 0.00017147534526884556,
+      "Decorator": 0.9986067414283752,
+      "Facade": 6.162718636915088e-05,
+      "FactoryMethod": 5.039077950641513e-05,
+      "Memento": 9.673530439613387e-05,
+      "None": 3.085035859839991e-05,
+      "Observer": 0.00015284314577002078,
+      "Prototype": 0.00011249156523263082,
+      "Proxy": 0.0005010910099372268,
+      "Singleton": 6.876616680528969e-05,
+      "Visitor": 1.4518911484628916e-05
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IOException",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "SyntaxException",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "servlet",
+      "http",
+      "Http",
+      "ServletRequest",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "filesystem",
+      "E",
+      "FS",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "filesystem",
+      "I",
+      "File",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "core",
+      "runtime",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "git",
+      "api",
+      "Git",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "git",
+      "lib",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "git",
+      "lib",
+      "Repository",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "git",
+      "storage",
+      "file",
+      "File",
+      "Repository",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "j",
+      "git",
+      "storage",
+      "file",
+      "File",
+      "Repository",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "core",
+      "I",
+      "Web",
+      "Resource",
+      "Decorator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "servlet",
+      "s",
+      "Protocol",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "servlet",
+      "s",
+      "Servlet",
+      "Resource",
+      "Handler",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "servlet",
+      "s",
+      "workspace",
+      "Web",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "server",
+      "core",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "objects",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "objects",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "servlet",
+      "s",
+      "Git",
+      "Servlet",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "servlet",
+      "s",
+      "Git",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "json",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠGit",
+      "File",
+      "Decorator",
+      "Ġimplements",
+      "ĠI",
+      "Web",
+      "Resource",
+      "Decorator",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Override",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġadd",
+      "A",
+      "tributes",
+      "For",
+      "Http",
+      "ServletRequest",
+      "Ġrequest",
+      "ĠURI",
+      "Ġresource",
+      "ĠJSONObject",
+      "Ġrepresentation",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "String",
+      "ĠrequestPath",
+      "Ġrequest",
+      "get",
+      "Servlet",
+      "Path",
+      "request",
+      "get",
+      "Path",
+      "Info",
+      "Ġnull",
+      "Ġrequest",
+      "get",
+      "Path",
+      "Info",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "I",
+      "Path",
+      "ĠtargetPath",
+      "Ġnew",
+      "ĠPath",
+      "request",
+      "Path",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "target",
+      "Path",
+      "segment",
+      "Count",
+      "Ġ1",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "return",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "String",
+      "Ġservlet",
+      "Ġrequest",
+      "get",
+      "Servlet",
+      "Path",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "file",
+      "equals",
+      "servlet",
+      "workspace",
+      "equals",
+      "servlet",
+      "ĠĊ",
+      "ĉĉ",
+      "ĉ",
+      "return",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "boolean",
+      "Ġis",
+      "Workspace",
+      "workspace",
+      "equals",
+      "servlet",
+      "ĠĊ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "try",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "if",
+      "is",
+      "Workspace"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipseorionservergit",
+        "type": "identifier",
+        "shap_value": 7.032320715877439
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javanetURISyntaxException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javaxservlethttpHttpServletRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecorefilesystemEFS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecorefilesystemIFileStore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecoreruntime",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsejgitapiGit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsejgitlibConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsejgitlibRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsejgitstoragefileFileRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsejgitstoragefileFileRepositoryBuilder",
+        "type": "identifier",
+        "shap_value": 0.10394436660630486
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipseorioninternalservercoreIWebResourceDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipseorioninternalserverservletsProtocolConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipseorioninternalserverservletsServletResourceHandlerMethod",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipseorioninternalserverservletsworkspaceWebProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipseorionservercore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipseorionservergitobjects",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipseorionservergitobjectsStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipseorionservergitservletsGitServlet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipseorionservergitservletsGitUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgjson",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "GitFileDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "IWebResourceDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "addAtributesForHttpServletRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "request",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "URI",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "resource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "JSONObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "representation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "requestPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "requestgetServletPathrequestgetPathInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "requestgetPathInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "IPath",
+        "type": "identifier",
+        "shap_value": -0.004277669429533816
+      },
+      {
+        "index": 68,
+        "token": "targetPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "PathrequestPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "iftargetPathsegmentCount",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "servlet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "requestgetServletPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "iffileequalsservletworkspaceequalsservlet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "Ċĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "isWorkspaceworkspaceequalsservlet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "try",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "ifisWorkspace",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergit",
+        "identifier",
+        7.032320715877439
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURISyntaxException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxservlethttpHttpServletRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemEFS",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemIFileStore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntime",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitapiGit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitlibConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitlibRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitstoragefileFileRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitstoragefileFileRepositoryBuilder",
+        "identifier",
+        0.10394436660630486
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalservercoreIWebResourceDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalserverservletsProtocolConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalserverservletsServletResourceHandlerMethod",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalserverservletsworkspaceWebProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservercore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitobjects",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitobjectsStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitservletsGitServlet",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitservletsGitUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjson",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "GitFileDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IWebResourceDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "addAtributesForHttpServletRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "request",
+        "identifier",
+        0.0
+      ],
+      [
+        "URI",
+        "identifier",
+        0.0
+      ],
+      [
+        "resource",
+        "identifier",
+        0.0
+      ],
+      [
+        "JSONObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "representation",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "requestPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "requestgetServletPathrequestgetPathInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "requestgetPathInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "IPath",
+        "identifier",
+        -0.004277669429533816
+      ],
+      [
+        "targetPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "PathrequestPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "iftargetPathsegmentCount",
+        "identifier",
+        0.0
+      ],
+      [
+        "1",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "servlet",
+        "identifier",
+        0.0
+      ],
+      [
+        "requestgetServletPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "iffileequalsservletworkspaceequalsservlet",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "isWorkspaceworkspaceequalsservlet",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "try",
+        "syntax",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifisWorkspace",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 7.13198741305421,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 47,
+    "syntax_count": 40,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      50,
+      52,
+      53,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      70,
+      71,
+      72,
+      73,
+      76,
+      77,
+      78,
+      79,
+      82,
+      83,
+      85,
+      86
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      49,
+      51,
+      54,
+      55,
+      62,
+      69,
+      74,
+      75,
+      80,
+      81,
+      84
+    ],
+    "predicted_pattern": "Decorator",
+    "true_pattern": "Decorator",
+    "correct": true,
+    "confidence": 0.9986067414283752
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": true
+  }
+}

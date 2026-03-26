@@ -1,0 +1,1744 @@
+{
+  "sample_index": 942,
+  "sample_metadata": {
+    "original_text": "/****************************************************************\n * Licensed to the Apache Software Foundation (ASF) under one   *\n * or more contributor license agreements.  See the NOTICE file *\n * distributed with this work for additional information        *\n * regarding copyright ownership.  The ASF licenses this file   *\n * to you under the Apache License, Version 2.0 (the            *\n * \"License\"); you may not use this file except in compliance   *\n * with the License.  You may obtain a copy of the License at   *\n *                                                              *\n *   http://www.apache.org/licenses/LICENSE-2.0                 *\n *                                                              *\n * Unless required by applicable law or agreed to in writing,   *\n * software distributed under the License is distributed on an  *\n * \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY       *\n * KIND, either express or implied.  See the License for the    *\n * specific language governing permissions and limitations      *\n * under the License.                                           *\n ****************************************************************/\n\npackage org.apache.james.core;\n\nimport javax.activation.DataHandler;\nimport javax.mail.Address;\nimport javax.mail.Flags;\nimport javax.mail.Folder;\nimport javax.mail.Message;\nimport javax.mail.MessagingException;\nimport javax.mail.Multipart;\nimport javax.mail.Session;\nimport javax.mail.Flags.Flag;\nimport javax.mail.internet.MimeMessage;\nimport javax.mail.search.SearchTerm;\n\nimport org.apache.james.lifecycle.api.Disposable;\nimport org.apache.james.lifecycle.api.LifecycleUtil;\n\nimport java.io.IOException;\nimport java.io.InputStream;\nimport java.io.OutputStream;\nimport java.util.Date;\nimport java.util.Enumeration;\n\n/**\n * This object wraps a \"possibly shared\" MimeMessage tracking copies and\n * automatically cloning it (if shared) when a write operation is invoked.\n */\npublic class MimeMessageCopyOnWriteProxy extends MimeMessage implements Disposable {\n\n    /**\n     * Used internally to track the reference count It is important that this is\n     * static otherwise it will keep a reference to the parent object.\n     */\n    protected static class MessageReferenceTracker {\n\n        /**\n         * reference counter\n         */\n        private int referenceCount = 1;\n\n        /**\n         * The mime message in memory\n         */\n        private MimeMessage wrapped = null;\n\n        public MessageReferenceTracker(MimeMessage ref) {\n            wrapped = ref;\n        }\n\n        protected synchronized void incrementReferenceCount() {\n            /*\n             * Used to track references while debugging try { throw new\n             * Exception(\"incrementReferenceCount: \"+(wrapped != null ?\n             * System.identityHashCode(wrapped)+\"\" :\n             * \"null\")+\" [\"+referenceCount+\"]\"); } catch (Exception e) {\n             * e.printStackTrace(); }\n             */\n            referenceCount++;\n        }\n\n        protected synchronized void decrementReferenceCount() {\n            /*\n             * Used to track references while debugging try { throw new\n             * Exception(\"decrementReferenceCount: \"+(wrapped != null ?\n             * System.identityHashCode(wrapped)+\"\" :\n             * \"null\")+\" [\"+referenceCount+\"]\"); } catch (Exception e) {\n             * e.printStackTrace(); }\n             */\n            referenceCount--;\n            if (referenceCount <= 0) {\n                LifecycleUtil.dispose(wrapped);\n                wrapped = null;\n            }\n        }\n\n        protected synchronized int getReferenceCount() {\n            return referenceCount;\n        }\n\n        public synchronized MimeMessage getWrapped() {\n            return wrapped;\n        }\n\n    }\n\n    protected MessageReferenceTracker refCount;\n\n    /**\n     * @param original\n     *            MimeMessageWrapper\n     * @throws MessagingException\n     */\n    public MimeMessageCopyOnWriteProxy(MimeMessage original) throws MessagingException {\n        this(original, false);\n    }\n\n    /**\n     * @param original\n     *            MimeMessageSource\n     * @throws MessagingException\n     */\n    public MimeMessageCopyOnWriteProxy(MimeMessageSource original) throws MessagingException {\n        this(new MimeMessageWrapper(original), true);\n    }\n\n    /**\n     * Private constructor providing an external reference counter.\n     * \n     * @param original\n     * @param writeable\n     * @throws MessagingException\n     */\n    private MimeMessageCopyOnWriteProxy(MimeMessage original, boolean writeable) throws MessagingException {\n        super(Session.getDefaultInstance(System.getProperties(), null));\n\n        if (original instanceof MimeMessageCopyOnWriteProxy) {\n            refCount = ((MimeMessageCopyOnWriteProxy) original).refCount;\n        } else {\n            refCount = new MessageReferenceTracker(original);\n        }\n\n        if (!writeable) {\n            refCount.incrementReferenceCount();\n        }\n    }\n\n    /**\n     * Check the number of references over the MimeMessage and clone it if\n     * needed before returning the reference\n     * \n     * @throws MessagingException\n     *             exception\n     */\n    protected synchronized MimeMessage getWrappedMessageForWriting() throws MessagingException {\n        if (refCount.getReferenceCount() > 1) {\n            refCount.decrementReferenceCount();\n            refCount = new MessageReferenceTracker(new MimeMessageWrapper(refCount.getWrapped()));\n        }\n        return refCount.getWrapped();\n    }\n\n    /**\n     * Return wrapped mimeMessage\n     * \n     * @return wrapped return the wrapped mimeMessage\n     */\n    public synchronized MimeMessage getWrappedMessage() {\n        return refCount.getWrapped();\n    }\n\n    /**\n     * @see org.apache.james.lifecycle.api.Disposable#dispose()\n     */\n    public synchronized void dispose() {\n        if (refCount != null) {\n            refCount.decrementReferenceCount();\n            refCount = null;\n        }\n    }\n\n    /**\n     * Rewritten for optimization purposes\n     */\n    public void writeTo(OutputStream os) throws IOException, MessagingException {\n        getWrappedMessage().writeTo(os);\n    }\n\n    /**\n     * Rewritten for optimization purposes\n     */\n    public void writeTo(OutputStream os, String[] ignoreList) throws IOException, MessagingException {\n        getWrappedMessage().writeTo(os, ignoreList);\n    }\n\n    /*\n     * Various reader methods\n     */\n\n    /**\n     * @see javax.mail.Message#getFrom()\n     */\n    public Address[] getFrom() throws MessagingException {\n        return getWrappedMessage().getFrom();\n    }\n\n    /**\n     * @see javax.mail.Message#getRecipients(javax.mail.Message.RecipientType)\n     */\n    public Address[] getRecipients(Message.RecipientType type) throws MessagingException {\n        return getWrappedMessage().getRecipients(type);\n    }\n\n    /**\n     * @see javax.mail.Message#getAllRecipients()\n     */\n    public Address[] getAllRecipients() throws MessagingException {\n        return getWrappedMessage().getAllRecipients();\n    }\n\n    /**\n     * @see javax.mail.Message#getReplyTo()\n     */\n    public Address[] getReplyTo() throws MessagingException {\n        return getWrappedMessage().getReplyTo();\n    }\n\n    /**\n     * @see javax.mail.Message#getSubject()\n     */\n    public String getSubject() throws MessagingException {\n        return getWrappedMessage().getSubject();\n    }\n\n    /**\n     * @see javax.mail.Message#getSentDate()\n     */\n    public Date getSentDate() throws MessagingException {\n        return getWrappedMessage().getSentDate();\n    }\n\n    /**\n     * @see javax.mail.Message#getReceivedDate()\n     */\n    public Date getReceivedDate() throws MessagingException {\n        return getWrappedMessage().getReceivedDate();\n    }\n\n    /**\n     * @see javax.mail.Part#getSize()\n     */\n    public int getSize() throws MessagingException {\n        return getWrappedMessage().getSize();\n    }\n\n    /**\n     * @see javax.mail.Part#getLineCount()\n     */\n    public int getLineCount() throws MessagingException {\n        return getWrappedMessage().getLineCount();\n    }\n\n    /**\n     * @see javax.mail.Part#getContentType()\n     */\n    public String getContentType() throws MessagingException {\n        return getWrappedMessage().getContentType();\n    }\n\n    /**\n     * @see javax.mail.Part#isMimeType(java.lang.String)\n     */\n    public boolean isMimeType(String mimeType) throws MessagingException {\n        return getWrappedMessage().isMimeType(mimeType);\n    }\n\n    /**\n     * @see javax.mail.Part#getDisposition()\n     */\n    public String getDisposition() throws MessagingException {\n        return getWrappedMessage().getDisposition();\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getEncoding()\n     */\n    public String getEncoding() throws MessagingException {\n        return getWrappedMessage().getEncoding();\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getContentID()\n     */\n    public String getContentID() throws MessagingException {\n        return getWrappedMessage().getContentID();\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getContentMD5()\n     */\n    public String getContentMD5() throws MessagingException {\n        return getWrappedMessage().getContentMD5();\n    }\n\n    /**\n     * @see javax.mail.Part#getDescription()\n     */\n    public String getDescription() throws MessagingException {\n        return getWrappedMessage().getDescription();\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getContentLanguage()\n     */\n    public String[] getContentLanguage() throws MessagingException {\n        return getWrappedMessage().getContentLanguage();\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#getMessageID()\n     */\n    public String getMessageID() throws MessagingException {\n        return getWrappedMessage().getMessageID();\n    }\n\n    /**\n     * @see javax.mail.Part#getFileName()\n     */\n    public String getFileName() throws MessagingException {\n        return getWrappedMessage().getFileName();\n    }\n\n    /**\n     * @see javax.mail.Part#getInputStream()\n     */\n    public InputStream getInputStream() throws IOException, MessagingException {\n        return getWrappedMessage().getInputStream();\n    }\n\n    /**\n     * @see javax.mail.Part#getDataHandler()\n     */\n    public DataHandler getDataHandler() throws MessagingException {\n        return getWrappedMessage().getDataHandler();\n    }\n\n    /**\n     * @see javax.mail.Part#getContent()\n     */\n    public Object getContent() throws IOException, MessagingException {\n        return getWrappedMessage().getContent();\n    }\n\n    /**\n     * @see javax.mail.Part#getHeader(java.lang.String)\n     */\n    public String[] getHeader(String name) throws MessagingException {\n        return getWrappedMessage().getHeader(name);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getHeader(java.lang.String,\n     *      java.lang.String)\n     */\n    public String getHeader(String name, String delimiter) throws MessagingException {\n        return getWrappedMessage().getHeader(name, delimiter);\n    }\n\n    /**\n     * @see javax.mail.Part#getAllHeaders()\n     */\n    public Enumeration getAllHeaders() throws MessagingException {\n        return getWrappedMessage().getAllHeaders();\n    }\n\n    /**\n     * @see javax.mail.Part#getMatchingHeaders(java.lang.String[])\n     */\n    public Enumeration getMatchingHeaders(String[] names) throws MessagingException {\n        return getWrappedMessage().getMatchingHeaders(names);\n    }\n\n    /**\n     * @see javax.mail.Part#getNonMatchingHeaders(java.lang.String[])\n     */\n    public Enumeration getNonMatchingHeaders(String[] names) throws MessagingException {\n        return getWrappedMessage().getNonMatchingHeaders(names);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getAllHeaderLines()\n     */\n    public Enumeration getAllHeaderLines() throws MessagingException {\n        return getWrappedMessage().getAllHeaderLines();\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getMatchingHeaderLines(java.lang.String[])\n     */\n    public Enumeration getMatchingHeaderLines(String[] names) throws MessagingException {\n        return getWrappedMessage().getMatchingHeaderLines(names);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#getNonMatchingHeaderLines(java.lang.String[])\n     */\n    public Enumeration getNonMatchingHeaderLines(String[] names) throws MessagingException {\n        return getWrappedMessage().getNonMatchingHeaderLines(names);\n    }\n\n    /**\n     * @see javax.mail.Message#getFlags()\n     */\n    public Flags getFlags() throws MessagingException {\n        return getWrappedMessage().getFlags();\n    }\n\n    /**\n     * @see javax.mail.Message#isSet(javax.mail.Flags.Flag)\n     */\n    public boolean isSet(Flags.Flag flag) throws MessagingException {\n        return getWrappedMessage().isSet(flag);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#getSender()\n     */\n    public Address getSender() throws MessagingException {\n        return getWrappedMessage().getSender();\n    }\n\n    /**\n     * @see javax.mail.Message#match(javax.mail.search.SearchTerm)\n     */\n    public boolean match(SearchTerm arg0) throws MessagingException {\n        return getWrappedMessage().match(arg0);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#getRawInputStream()\n     */\n    public InputStream getRawInputStream() throws MessagingException {\n        return getWrappedMessage().getRawInputStream();\n    }\n\n    /**\n     * @see javax.mail.Message#getFolder()\n     */\n    public Folder getFolder() {\n        return getWrappedMessage().getFolder();\n    }\n\n    /**\n     * @see javax.mail.Message#getMessageNumber()\n     */\n    public int getMessageNumber() {\n        return getWrappedMessage().getMessageNumber();\n    }\n\n    /**\n     * @see javax.mail.Message#isExpunged()\n     */\n    public boolean isExpunged() {\n        return getWrappedMessage().isExpunged();\n    }\n\n    /**\n     * @see java.lang.Object#equals(java.lang.Object)\n     */\n    public boolean equals(Object arg0) {\n        return getWrappedMessage().equals(arg0);\n    }\n\n    /**\n     * @see java.lang.Object#hashCode()\n     */\n    public int hashCode() {\n        return getWrappedMessage().hashCode();\n    }\n\n    /**\n     * @see java.lang.Object#toString()\n     */\n    public String toString() {\n        return getWrappedMessage().toString();\n    }\n\n    /*\n     * Various writer methods\n     */\n\n    /**\n     * @see javax.mail.Message#setFrom(javax.mail.Address)\n     */\n    public void setFrom(Address address) throws MessagingException {\n        getWrappedMessageForWriting().setFrom(address);\n    }\n\n    /**\n     * @see javax.mail.Message#setFrom()\n     */\n    public void setFrom() throws MessagingException {\n        getWrappedMessageForWriting().setFrom();\n    }\n\n    /**\n     * @see javax.mail.Message#addFrom(javax.mail.Address[])\n     */\n    public void addFrom(Address[] addresses) throws MessagingException {\n        getWrappedMessageForWriting().addFrom(addresses);\n    }\n\n    /**\n     * @see javax.mail.Message#setRecipients(javax.mail.Message.RecipientType,\n     *      javax.mail.Address[])\n     */\n    public void setRecipients(Message.RecipientType type, Address[] addresses) throws MessagingException {\n        getWrappedMessageForWriting().setRecipients(type, addresses);\n    }\n\n    /**\n     * @see javax.mail.Message#addRecipients(javax.mail.Message.RecipientType,\n     *      javax.mail.Address[])\n     */\n    public void addRecipients(Message.RecipientType type, Address[] addresses) throws MessagingException {\n        getWrappedMessageForWriting().addRecipients(type, addresses);\n    }\n\n    /**\n     * @see javax.mail.Message#setReplyTo(javax.mail.Address[])\n     */\n    public void setReplyTo(Address[] addresses) throws MessagingException {\n        getWrappedMessageForWriting().setReplyTo(addresses);\n    }\n\n    /**\n     * @see javax.mail.Message#setSubject(java.lang.String)\n     */\n    public void setSubject(String subject) throws MessagingException {\n        getWrappedMessageForWriting().setSubject(subject);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#setSubject(java.lang.String,\n     *      java.lang.String)\n     */\n    public void setSubject(String subject, String charset) throws MessagingException {\n        getWrappedMessageForWriting().setSubject(subject, charset);\n    }\n\n    /**\n     * @see javax.mail.Message#setSentDate(java.util.Date)\n     */\n    public void setSentDate(Date d) throws MessagingException {\n        getWrappedMessageForWriting().setSentDate(d);\n    }\n\n    /**\n     * @see javax.mail.Part#setDisposition(java.lang.String)\n     */\n    public void setDisposition(String disposition) throws MessagingException {\n        getWrappedMessageForWriting().setDisposition(disposition);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#setContentID(java.lang.String)\n     */\n    public void setContentID(String cid) throws MessagingException {\n        getWrappedMessageForWriting().setContentID(cid);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#setContentMD5(java.lang.String)\n     */\n    public void setContentMD5(String md5) throws MessagingException {\n        getWrappedMessageForWriting().setContentMD5(md5);\n    }\n\n    /**\n     * @see javax.mail.Part#setDescription(java.lang.String)\n     */\n    public void setDescription(String description) throws MessagingException {\n        getWrappedMessageForWriting().setDescription(description);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#setDescription(java.lang.String,\n     *      java.lang.String)\n     */\n    public void setDescription(String description, String charset) throws MessagingException {\n        getWrappedMessageForWriting().setDescription(description, charset);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#setContentLanguage(java.lang.String[])\n     */\n    public void setContentLanguage(String[] languages) throws MessagingException {\n        getWrappedMessageForWriting().setContentLanguage(languages);\n    }\n\n    /**\n     * @see javax.mail.Part#setFileName(java.lang.String)\n     */\n    public void setFileName(String filename) throws MessagingException {\n        getWrappedMessageForWriting().setFileName(filename);\n    }\n\n    /**\n     * @see javax.mail.Part#setDataHandler(javax.activation.DataHandler)\n     */\n    public void setDataHandler(DataHandler dh) throws MessagingException {\n        getWrappedMessageForWriting().setDataHandler(dh);\n    }\n\n    /**\n     * @see javax.mail.Part#setContent(java.lang.Object, java.lang.String)\n     */\n    public void setContent(Object o, String type) throws MessagingException {\n        getWrappedMessageForWriting().setContent(o, type);\n    }\n\n    /**\n     * @see javax.mail.Part#setText(java.lang.String)\n     */\n    public void setText(String text) throws MessagingException {\n        getWrappedMessageForWriting().setText(text);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#setText(java.lang.String,\n     *      java.lang.String)\n     */\n    public void setText(String text, String charset) throws MessagingException {\n        getWrappedMessageForWriting().setText(text, charset);\n    }\n\n    /**\n     * @see javax.mail.Part#setContent(javax.mail.Multipart)\n     */\n    public void setContent(Multipart mp) throws MessagingException {\n        getWrappedMessageForWriting().setContent(mp);\n    }\n\n    /**\n     * This does not need a writable message\n     * \n     * @see javax.mail.Message#reply(boolean)\n     */\n    public Message reply(boolean replyToAll) throws MessagingException {\n        return getWrappedMessage().reply(replyToAll);\n    }\n\n    /**\n     * @see javax.mail.Part#setHeader(java.lang.String, java.lang.String)\n     */\n    public void setHeader(String name, String value) throws MessagingException {\n        getWrappedMessageForWriting().setHeader(name, value);\n    }\n\n    /**\n     * @see javax.mail.Part#addHeader(java.lang.String, java.lang.String)\n     */\n    public void addHeader(String name, String value) throws MessagingException {\n        getWrappedMessageForWriting().addHeader(name, value);\n    }\n\n    /**\n     * @see javax.mail.Part#removeHeader(java.lang.String)\n     */\n    public void removeHeader(String name) throws MessagingException {\n        getWrappedMessageForWriting().removeHeader(name);\n    }\n\n    /**\n     * @see javax.mail.internet.MimePart#addHeaderLine(java.lang.String)\n     */\n    public void addHeaderLine(String line) throws MessagingException {\n        getWrappedMessageForWriting().addHeaderLine(line);\n    }\n\n    /**\n     * @see javax.mail.Message#setFlags(javax.mail.Flags, boolean)\n     */\n    public void setFlags(Flags flag, boolean set) throws MessagingException {\n        getWrappedMessageForWriting().setFlags(flag, set);\n    }\n\n    /**\n     * @see javax.mail.Message#saveChanges()\n     */\n    public void saveChanges() throws MessagingException {\n        getWrappedMessageForWriting().saveChanges();\n    }\n\n    /*\n     * Since JavaMail 1.2\n     */\n\n    /**\n     * @see javax.mail.internet.MimeMessage#addRecipients(javax.mail.Message.RecipientType,\n     *      java.lang.String)\n     */\n    public void addRecipients(Message.RecipientType type, String addresses) throws MessagingException {\n        getWrappedMessageForWriting().addRecipients(type, addresses);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#setRecipients(javax.mail.Message.RecipientType,\n     *      java.lang.String)\n     */\n    public void setRecipients(Message.RecipientType type, String addresses) throws MessagingException {\n        getWrappedMessageForWriting().setRecipients(type, addresses);\n    }\n\n    /**\n     * @see javax.mail.internet.MimeMessage#setSender(javax.mail.Address)\n     */\n    public void setSender(Address arg0) throws MessagingException {\n        getWrappedMessageForWriting().setSender(arg0);\n    }\n\n    /**\n     * @see javax.mail.Message#addRecipient(javax.mail.Message.RecipientType,\n     *      javax.mail.Address)\n     */\n    public void addRecipient(RecipientType arg0, Address arg1) throws MessagingException {\n        getWrappedMessageForWriting().addRecipient(arg0, arg1);\n    }\n\n    /**\n     * @see javax.mail.Message#setFlag(javax.mail.Flags.Flag, boolean)\n     */\n    public void setFlag(Flag arg0, boolean arg1) throws MessagingException {\n        getWrappedMessageForWriting().setFlag(arg0, arg1);\n    }\n\n    /**\n     * @return the message size\n     * @throws MessagingException\n     */\n    public long getMessageSize() throws MessagingException {\n        return MimeMessageUtil.getMessageSize(getWrappedMessage());\n    }\n\n    /**\n     * Since javamail 1.4\n     */\n    @Override\n    public void setText(String text, String charset, String subtype) throws MessagingException {\n        getWrappedMessage().setText(text, charset, subtype);\n    }\n\n}\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T10:57:54.973615"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.524418294429779,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.014638560824096203,
+      "Adapter": 0.000825365714263171,
+      "Builder": 0.0220384132117033,
+      "Decorator": 0.0018256097100675106,
+      "Facade": 0.524418294429779,
+      "FactoryMethod": 0.11465854942798615,
+      "Memento": 0.0009677670896053314,
+      "None": 0.008741425350308418,
+      "Observer": 0.2599180340766907,
+      "Prototype": 0.001365051488392055,
+      "Proxy": 0.021701805293560028,
+      "Singleton": 0.02416703663766384,
+      "Visitor": 0.0047340975143015385
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ċ",
+      "Ġor",
+      "Ġmore",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ċ",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ċ",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ċ",
+      "Ġto",
+      "Ġyou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "Ċ",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ċ",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ċ",
+      "Ġsoftware",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "Ċ",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "Ċ",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ċ",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ġlimitations",
+      "Ċ",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "apache",
+      "j",
+      "ames",
+      "core",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "activation",
+      "Data",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "mail",
+      "Address",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "mail",
+      "Flags",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "mail",
+      "Folder",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "mail",
+      "Message",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "mail",
+      "Mess",
+      "aging"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.2765700661951462
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.27657006619514585
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": -0.1082561873449485
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "AS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "orgapachejamescore",
+        "type": "identifier",
+        "shap_value": -0.08122011525140746
+      },
+      {
+        "index": 112,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "javaxactivationDataHandler",
+        "type": "identifier",
+        "shap_value": -0.25221482182131494
+      },
+      {
+        "index": 114,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "javaxmailAddress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "javaxmailFlags",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "javaxmailFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "javaxmailMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "javaxmailMessaging",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.2765700661951462
+      ],
+      [
+        "Software",
+        "identifier",
+        0.27657006619514585
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        -0.1082561873449485
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.0
+      ],
+      [
+        "AS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachejamescore",
+        "identifier",
+        -0.08122011525140746
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxactivationDataHandler",
+        "identifier",
+        -0.25221482182131494
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmailAddress",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmailFlags",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmailFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmailMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxmailMessaging",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.11144900797262111,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 115,
+    "syntax_count": 9,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      111,
+      113,
+      115,
+      117,
+      119,
+      121,
+      123
+    ],
+    "syntax_indices": [
+      21,
+      99,
+      110,
+      112,
+      114,
+      116,
+      118,
+      120,
+      122
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Proxy",
+    "correct": false,
+    "confidence": 0.524418294429779
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": false
+  }
+}

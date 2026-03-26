@@ -1,0 +1,1237 @@
+{
+  "sample_index": 1057,
+  "sample_metadata": {
+    "original_text": "package org.jclouds.http.httpnio.config;\n\nimport static com.google.common.base.Preconditions.checkState;\n\nimport java.io.Closeable;\nimport java.io.IOException;\nimport java.net.URI;\nimport java.util.concurrent.ArrayBlockingQueue;\nimport java.util.concurrent.BlockingQueue;\nimport java.util.concurrent.ExecutorService;\nimport java.util.concurrent.LinkedBlockingQueue;\nimport java.util.concurrent.Semaphore;\n\nimport javax.inject.Inject;\nimport javax.inject.Named;\nimport javax.inject.Provider;\nimport javax.inject.Singleton;\n\nimport org.apache.http.ConnectionReuseStrategy;\nimport org.apache.http.HttpEntity;\nimport org.apache.http.HttpVersion;\nimport org.apache.http.impl.DefaultConnectionReuseStrategy;\nimport org.apache.http.impl.nio.reactor.DefaultConnectingIOReactor;\nimport org.apache.http.nio.NHttpConnection;\nimport org.apache.http.nio.entity.BufferingNHttpEntity;\nimport org.apache.http.nio.entity.ConsumingNHttpEntity;\nimport org.apache.http.nio.protocol.AsyncNHttpClientHandler;\nimport org.apache.http.nio.protocol.NHttpRequestExecutionHandler;\nimport org.apache.http.nio.reactor.IOReactorException;\nimport org.apache.http.nio.util.ByteBufferAllocator;\nimport org.apache.http.nio.util.HeapByteBufferAllocator;\nimport org.apache.http.params.BasicHttpParams;\nimport org.apache.http.params.CoreConnectionPNames;\nimport org.apache.http.params.CoreProtocolPNames;\nimport org.apache.http.params.HttpParams;\nimport org.apache.http.params.HttpProtocolParams;\nimport org.apache.http.protocol.BasicHttpProcessor;\nimport org.apache.http.protocol.RequestConnControl;\nimport org.apache.http.protocol.RequestContent;\nimport org.apache.http.protocol.RequestExpectContinue;\nimport org.apache.http.protocol.RequestTargetHost;\nimport org.apache.http.protocol.RequestUserAgent;\nimport org.jclouds.Constants;\nimport org.jclouds.http.HttpCommandRendezvous;\nimport org.jclouds.http.HttpUtils;\nimport org.jclouds.http.TransformingHttpCommandExecutorService;\nimport org.jclouds.http.config.ConfiguresHttpCommandExecutorService;\nimport org.jclouds.http.httpnio.pool.NioHttpCommandConnectionPool;\nimport org.jclouds.http.httpnio.pool.NioHttpCommandExecutionHandler;\nimport org.jclouds.http.httpnio.pool.NioTransformingHttpCommandExecutorService;\nimport org.jclouds.http.httpnio.pool.NioHttpCommandExecutionHandler.ConsumingNHttpEntityFactory;\nimport org.jclouds.http.pool.config.ConnectionPoolCommandExecutorServiceModule;\nimport org.jclouds.lifecycle.Closer;\n\nimport com.google.inject.Provides;\nimport com.google.inject.Scopes;\nimport com.google.inject.TypeLiteral;\n\n\n@ConfiguresHttpCommandExecutorService\npublic class NioTransformingHttpCommandExecutorServiceModule extends\n         ConnectionPoolCommandExecutorServiceModule<NHttpConnection> {\n\n   @Provides\n   \n   public AsyncNHttpClientHandler provideAsyncNttpConnectionHandler(\n            BasicHttpProcessor httpProcessor, NHttpRequestExecutionHandler execHandler,\n            ConnectionReuseStrategy connStrategy, ByteBufferAllocator allocator, HttpParams params) {\n      return new AsyncNHttpClientHandler(httpProcessor, execHandler, connStrategy, allocator,\n               params);\n\n   }\n\n   @Provides\n   @Singleton\n   public BasicHttpProcessor provideConnectionProcessor() {\n      BasicHttpProcessor httpproc = new BasicHttpProcessor();\n      httpproc.addInterceptor(new RequestContent());\n      httpproc.addInterceptor(new RequestTargetHost());\n      httpproc.addInterceptor(new RequestConnControl());\n      httpproc.addInterceptor(new RequestUserAgent());\n      httpproc.addInterceptor(new RequestExpectContinue());\n      return httpproc;\n   }\n\n   @Singleton\n   @Provides\n   HttpParams newBasicHttpParams(HttpUtils utils) {\n      BasicHttpParams params = new BasicHttpParams();\n\n      params.setIntParameter(CoreConnectionPNames.SOCKET_BUFFER_SIZE, 8 * 1024)\n               .setBooleanParameter(CoreConnectionPNames.STALE_CONNECTION_CHECK, true)\n               .setBooleanParameter(CoreConnectionPNames.TCP_NODELAY, true).setParameter(\n                        CoreProtocolPNames.ORIGIN_SERVER, \"jclouds/1.0\");\n\n      if (utils.getConnectionTimeout() > 0) {\n         params.setIntParameter(CoreConnectionPNames.CONNECTION_TIMEOUT, utils\n                  .getConnectionTimeout());\n      }\n\n      if (utils.getSocketOpenTimeout() > 0) {\n         params.setIntParameter(CoreConnectionPNames.SO_TIMEOUT, utils.getSocketOpenTimeout());\n      }\n\n      HttpProtocolParams.setVersion(params, HttpVersion.HTTP_1_1);\n      return params;\n   }\n\n   protected void configure() {\n      super.configure();\n      bind(TransformingHttpCommandExecutorService.class).to(\n               NioTransformingHttpCommandExecutorService.class);\n      bind(new TypeLiteral<BlockingQueue<HttpCommandRendezvous<?>>>() {\n      }).to(new TypeLiteral<LinkedBlockingQueue<HttpCommandRendezvous<?>>>() {\n      }).in(Scopes.SINGLETON);\n      bind(NioHttpCommandExecutionHandler.ConsumingNHttpEntityFactory.class).to(\n               ConsumingNHttpEntityFactoryImpl.class).in(Scopes.SINGLETON);\n      bind(NHttpRequestExecutionHandler.class).to(NioHttpCommandExecutionHandler.class).in(\n               Scopes.SINGLETON);\n      bind(ConnectionReuseStrategy.class).to(DefaultConnectionReuseStrategy.class).in(\n               Scopes.SINGLETON);\n      bind(ByteBufferAllocator.class).to(HeapByteBufferAllocator.class);\n      bind(NioHttpCommandConnectionPool.Factory.class).to(Factory.class).in(Scopes.SINGLETON);\n   }\n\n   private static class Factory implements NioHttpCommandConnectionPool.Factory {\n\n      Closer closer;\n      ExecutorService executor;\n      int maxConnectionReuse;\n      int maxSessionFailures;\n      Provider<Semaphore> allConnections;\n      Provider<BlockingQueue<HttpCommandRendezvous<?>>> commandQueue;\n      Provider<BlockingQueue<NHttpConnection>> available;\n      Provider<AsyncNHttpClientHandler> clientHandler;\n      Provider<DefaultConnectingIOReactor> ioReactor;\n      HttpParams params;\n\n      @SuppressWarnings(\"unused\")\n      @Inject\n      Factory(Closer closer, @Named(Constants.PROPERTY_USER_THREADS) ExecutorService executor,\n               @Named(Constants.PROPERTY_MAX_CONNECTION_REUSE) int maxConnectionReuse,\n               @Named(Constants.PROPERTY_MAX_SESSION_FAILURES) int maxSessionFailures,\n               Provider<Semaphore> allConnections,\n               Provider<BlockingQueue<HttpCommandRendezvous<?>>> commandQueue,\n               Provider<BlockingQueue<NHttpConnection>> available,\n               Provider<AsyncNHttpClientHandler> clientHandler,\n               Provider<DefaultConnectingIOReactor> ioReactor, HttpParams params) {\n         this.closer = closer;\n         this.executor = executor;\n         this.maxConnectionReuse = maxConnectionReuse;\n         this.maxSessionFailures = maxSessionFailures;\n         this.allConnections = allConnections;\n         this.commandQueue = commandQueue;\n         this.available = available;\n         this.clientHandler = clientHandler;\n         this.ioReactor = ioReactor;\n         this.params = params;\n      }\n\n      public NioHttpCommandConnectionPool create(URI endPoint) {\n         NioHttpCommandConnectionPool pool = new NioHttpCommandConnectionPool(executor,\n                  allConnections.get(), commandQueue.get(), available.get(), clientHandler.get(),\n                  ioReactor.get(), params, endPoint, maxConnectionReuse, maxSessionFailures);\n         pool.start();\n         closer.addToClose(new PoolCloser(pool));\n         return pool;\n      }\n\n      private static class PoolCloser implements Closeable {\n         private final NioHttpCommandConnectionPool pool;\n\n         protected PoolCloser(NioHttpCommandConnectionPool pool) {\n            this.pool = pool;\n         }\n\n         public void close() throws IOException {\n            pool.shutdown();\n         }\n      }\n\n   }\n\n   private static class ConsumingNHttpEntityFactoryImpl implements ConsumingNHttpEntityFactory {\n      @Inject\n      javax.inject.Provider<ByteBufferAllocator> allocatorProvider;\n\n      public ConsumingNHttpEntity create(HttpEntity httpEntity) {\n         return new BufferingNHttpEntity(httpEntity, allocatorProvider.get());\n      }\n   }\n\n   @Override\n   public BlockingQueue<NHttpConnection> provideAvailablePool(HttpUtils utils) throws Exception {\n      return new ArrayBlockingQueue<NHttpConnection>(utils.getMaxConnectionsPerHost() != 0 ? utils\n               .getMaxConnectionsPerHost() : utils.getMaxConnections(), true);\n   }\n\n   @Provides\n   \n   public DefaultConnectingIOReactor provideDefaultConnectingIOReactor(\n            @Named(Constants.PROPERTY_IO_WORKER_THREADS) int maxWorkerThreads, HttpParams params)\n            throws IOReactorException {\n      checkState(maxWorkerThreads > 0, \"io reactor needs at least 1 thread\");\n      return new DefaultConnectingIOReactor(maxWorkerThreads, params);\n   }\n\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-29T22:37:25.075772"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.6191375255584717,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.006364250089973211,
+      "Adapter": 0.010820779018104076,
+      "Builder": 0.057107824832201004,
+      "Decorator": 0.007234079763293266,
+      "Facade": 0.6191375255584717,
+      "FactoryMethod": 0.014999755658209324,
+      "Memento": 0.009938349016010761,
+      "None": 0.07136653363704681,
+      "Observer": 0.004052905365824699,
+      "Prototype": 0.005271152127534151,
+      "Proxy": 0.128339022397995,
+      "Singleton": 0.05019824206829071,
+      "Visitor": 0.01516944169998169
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "j",
+      "cloud",
+      "s",
+      "http",
+      "http",
+      "n",
+      "io",
+      "config",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġstatic",
+      "Ġcom",
+      "google",
+      "common",
+      "base",
+      "Pre",
+      "cond",
+      "itions",
+      "check",
+      "State",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Close",
+      "able",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Array",
+      "Bl",
+      "ocking",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Bl",
+      "ocking",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Exec",
+      "utor",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Link",
+      "ed",
+      "Bl",
+      "ocking",
+      "Queue",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "Sem",
+      "aph",
+      "ore",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "in",
+      "ject",
+      "In",
+      "ject",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "in",
+      "ject",
+      "N",
+      "amed",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "in",
+      "ject",
+      "Provider",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "in",
+      "ject",
+      "Sing",
+      "leton",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Connection",
+      "Re",
+      "use",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Entity",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Version",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Connection",
+      "Re",
+      "use",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "n",
+      "io",
+      "re",
+      "actor",
+      "Default",
+      "Connect",
+      "ing",
+      "IOR",
+      "e",
+      "actor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "NH",
+      "ttp",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "entity",
+      "Buff",
+      "ering",
+      "NH",
+      "ttp",
+      "Entity",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "entity",
+      "Cons",
+      "uming",
+      "NH",
+      "ttp",
+      "Entity",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "prot",
+      "ocol",
+      "Async",
+      "NH",
+      "ttp",
+      "Client",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "prot",
+      "ocol",
+      "NH",
+      "ttp",
+      "Request",
+      "Exec",
+      "ution",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "re",
+      "actor",
+      "IOR",
+      "e",
+      "actor",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "util",
+      "Byte",
+      "Buffer",
+      "All",
+      "oc",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "n",
+      "io",
+      "util",
+      "He",
+      "ap",
+      "Byte",
+      "Buffer",
+      "All",
+      "oc",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Basic",
+      "Http",
+      "Par",
+      "ams",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Core",
+      "Connection",
+      "PN",
+      "ames",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Core",
+      "Prot",
+      "ocol",
+      "PN",
+      "ames",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Http",
+      "Par",
+      "ams",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Http",
+      "Prot",
+      "ocol",
+      "Par",
+      "ams",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Basic",
+      "Http",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Request",
+      "Conn"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgjcloudshttphttpnioconfig",
+        "type": "identifier",
+        "shap_value": 0.12154880499215318
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "comgooglecommonbasePreconditionscheckState",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "javaioCloseable",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.008930460907759886
+      },
+      {
+        "index": 9,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "javautilconcurrentArrayBlockingQueue",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "javautilconcurrentBlockingQueue",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "javautilconcurrentExecutorService",
+        "type": "syntax",
+        "shap_value": 0.08077420151203044
+      },
+      {
+        "index": 17,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "javautilconcurrentLinkedBlockingQueue",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "javautilconcurrentSemaphore",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "javaxinjectInject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "javaxinjectNamed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "javaxinjectProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "javaxinjectSingleton",
+        "type": "identifier",
+        "shap_value": 0.19516420062100437
+      },
+      {
+        "index": 29,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.008930460907759886
+      },
+      {
+        "index": 30,
+        "token": "orgapachehttpConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": 0.05622409669225416
+      },
+      {
+        "index": 31,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.12154880499215312
+      },
+      {
+        "index": 32,
+        "token": "orgapachehttpHttpEntity",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "orgapachehttpHttpVersion",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": 0.05622409669225416
+      },
+      {
+        "index": 37,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "orgapachehttpimplnioreactorDefaultConnectingIOReactor",
+        "type": "identifier",
+        "shap_value": 0.008930460907759886
+      },
+      {
+        "index": 39,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "orgapachehttpnioNHttpConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "orgapachehttpnioentityBufferingNHttpEntity",
+        "type": "identifier",
+        "shap_value": 0.04060445278023764
+      },
+      {
+        "index": 43,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "orgapachehttpnioentityConsumingNHttpEntity",
+        "type": "identifier",
+        "shap_value": -0.24486190670352748
+      },
+      {
+        "index": 45,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "orgapachehttpnioprotocolAsyncNHttpClientHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "orgapachehttpnioprotocolNHttpRequestExecutionHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "orgapachehttpnioreactorIOReactorException",
+        "type": "identifier",
+        "shap_value": 0.06515455760001403
+      },
+      {
+        "index": 51,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "orgapachehttpnioutilByteBufferAllocator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "orgapachehttpnioutilHeapByteBufferAllocator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "orgapachehttpparamsBasicHttpParams",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "orgapachehttpparamsCoreConnectionPNames",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "orgapachehttpparamsCoreProtocolPNames",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "orgapachehttpparamsHttpParams",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "orgapachehttpparamsHttpProtocolParams",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "orgapachehttpprotocolBasicHttpProcessor",
+        "type": "identifier",
+        "shap_value": 0.05622409669225416
+      },
+      {
+        "index": 67,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "orgapachehttpprotocolRequestConn",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjcloudshttphttpnioconfig",
+        "identifier",
+        0.12154880499215318
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommonbasePreconditionscheckState",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioCloseable",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.008930460907759886
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentArrayBlockingQueue",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentBlockingQueue",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentExecutorService",
+        "syntax",
+        0.08077420151203044
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentLinkedBlockingQueue",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentSemaphore",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectInject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectNamed",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinjectSingleton",
+        "identifier",
+        0.19516420062100437
+      ],
+      [
+        "import",
+        "syntax",
+        0.008930460907759886
+      ],
+      [
+        "orgapachehttpConnectionReuseStrategy",
+        "identifier",
+        0.05622409669225416
+      ],
+      [
+        "import",
+        "syntax",
+        0.12154880499215312
+      ],
+      [
+        "orgapachehttpHttpEntity",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpVersion",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "identifier",
+        0.05622409669225416
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplnioreactorDefaultConnectingIOReactor",
+        "identifier",
+        0.008930460907759886
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioNHttpConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioentityBufferingNHttpEntity",
+        "identifier",
+        0.04060445278023764
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioentityConsumingNHttpEntity",
+        "identifier",
+        -0.24486190670352748
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioprotocolAsyncNHttpClientHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioprotocolNHttpRequestExecutionHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioreactorIOReactorException",
+        "identifier",
+        0.06515455760001403
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioutilByteBufferAllocator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpnioutilHeapByteBufferAllocator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsBasicHttpParams",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsCoreConnectionPNames",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsCoreProtocolPNames",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsHttpParams",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsHttpProtocolParams",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolBasicHttpProcessor",
+        "identifier",
+        0.05622409669225416
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolRequestConn",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.3552128602744041,
+    "syntax_shap_sum": 0.22018392831970332,
+    "identifier_count": 26,
+    "syntax_count": 43,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      4,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Singleton",
+    "correct": false,
+    "confidence": 0.6191375255584717
+  },
+  "ground_truth": {
+    "true_pattern": "Singleton",
+    "correct": false
+  }
+}

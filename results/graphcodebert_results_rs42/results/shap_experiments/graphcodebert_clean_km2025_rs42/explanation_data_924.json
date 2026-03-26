@@ -1,0 +1,1179 @@
+{
+  "sample_index": 924,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.dsf.debug.ui.viewmodel.expression;\n\nimport java.util.Map;\n\nimport org.eclipse.cdt.dsf.concurrent.CountingRequestMonitor;\nimport org.eclipse.cdt.dsf.concurrent.DataRequestMonitor;\nimport org.eclipse.cdt.dsf.concurrent.RequestMonitor;\nimport org.eclipse.cdt.dsf.ui.viewmodel.DefaultVMModelProxyStrategy;\nimport org.eclipse.cdt.dsf.ui.viewmodel.IVMNode;\nimport org.eclipse.cdt.dsf.ui.viewmodel.VMDelta;\nimport org.eclipse.debug.core.model.IExpression;\nimport org.eclipse.debug.internal.ui.viewers.model.provisional.IModelDelta;\nimport org.eclipse.jface.viewers.TreePath;\n\n\npublic class ExpressionVMProviderModelProxyStrategy extends DefaultVMModelProxyStrategy {\n\n    public ExpressionVMProviderModelProxyStrategy(ExpressionVMProvider provider, Object rootElement) {\n        super(provider, rootElement);\n    }\n\n    private ExpressionVMProvider getExpressionVMProvider() {\n        return (ExpressionVMProvider)getVMProvider();\n    }\n    \n    public int getDeltaFlagsForExpression(IExpression expression, Object event) {\n        final IExpressionVMNode matchingNode = getExpressionVMProvider().findNodeToParseExpression(null, expression);\n\n        if (matchingNode != null) {\n            return getNodeDeltaFlagsForExpression(matchingNode, expression, event);\n        }\n        return IModelDelta.NO_CHANGE;\n    }\n    \n    private int getNodeDeltaFlagsForExpression(IExpressionVMNode node, IExpression expression, Object event) {\n        int flags = node.getDeltaFlagsForExpression(expression, event);\n\n        IExpressionVMNode matchingNode = getExpressionVMProvider().findNodeToParseExpression(node, expression);\n        if (matchingNode != null && !matchingNode.equals(node)) {\n            flags = flags | getNodeDeltaFlagsForExpression(matchingNode, expression, event);\n        } else {\n            \n            \n            for (IVMNode childNode : getVMProvider().getChildVMNodes(node)) {\n                if (!childNode.equals(node)) {\n                    int childNodeDeltaFlags = getDeltaFlags(childNode, null, event);\n                    if ((childNodeDeltaFlags & IModelDelta.CONTENT) != 0) {\n                        childNodeDeltaFlags &= ~IModelDelta.CONTENT;\n                        childNodeDeltaFlags |= IModelDelta.STATE;\n                    }\n                    flags |= childNodeDeltaFlags;\n                }\n            }\n        }\n        return flags;\n    }\n\n    public void buildDeltaForExpression(IExpression expression, int expressionElementIdx, Object event, \n        VMDelta parentDelta, TreePath path, RequestMonitor rm) \n    {\n        final IExpressionVMNode matchingNode = getExpressionVMProvider().findNodeToParseExpression(null, expression);\n\n        if (matchingNode != null) {\n            buildNodeDeltaForExpression(matchingNode, expression, expressionElementIdx, event,\n                parentDelta, path, rm);\n        } else {\n            rm.done();\n        }\n    }\n    \n    private void buildNodeDeltaForExpression(final IExpressionVMNode node, final IExpression expression, \n        final int expressionElementIdx, final Object event, final VMDelta parentDelta, final TreePath path, \n        final RequestMonitor rm) \n    {\n        node.buildDeltaForExpression(\n            expression, expressionElementIdx, event, parentDelta, path, \n            new RequestMonitor(getVMProvider().getExecutor(), rm) {\n                @Override\n                protected void handleSuccess() {\n                    final IExpressionVMNode matchingNode = \n                        getExpressionVMProvider().findNodeToParseExpression(node, expression);\n                    if (matchingNode != null && !matchingNode.equals(node)) {\n                        buildNodeDeltaForExpression(\n                            matchingNode, expression, expressionElementIdx, event, parentDelta, path, rm); \n                    } else {\n                        getExpressionVMProvider().update(new VMExpressionUpdate(\n                            parentDelta, getVMProvider().getPresentationContext(), expression, \n                            new DataRequestMonitor<Object>(getVMProvider().getExecutor(), rm) {\n                                @Override\n                                protected void handleSuccess() {\n                                    buildDeltaForExpressionElement(\n                                        node, expression, getData(), expressionElementIdx, event, parentDelta, path, rm);\n                                }\n                                \n                                @Override\n                                protected void handleErrorOrWarning() {\n                                    \n                                    \n                                    rm.done();\n                                }\n                            }));\n                    }\n                }\n            });\n    }\n    \n    \n    private void buildDeltaForExpressionElement(IExpressionVMNode node, IExpression expression, Object expressionElement, \n        int expressionElementIdx, Object event, VMDelta parentDelta, TreePath path, RequestMonitor rm) \n    {\n        CountingRequestMonitor multiRm = new CountingRequestMonitor(getVMProvider().getExecutor(), rm);\n        int multiRmCount = 0;\n        \n        node.buildDeltaForExpressionElement(expressionElement, expressionElementIdx, event, parentDelta, multiRm);\n        multiRmCount++;\n        \n        \n        Map<IVMNode,Integer> childNodesWithDeltaFlags = getChildNodesWithDeltaFlags(node, parentDelta, event);\n\n        \n        if (childNodesWithDeltaFlags.size() != 0) {\n            callChildNodesToBuildDelta(\n                node, childNodesWithDeltaFlags, \n                parentDelta.addNode(expressionElement, expressionElementIdx, IModelDelta.NO_CHANGE), \n                event, multiRm);\n            multiRmCount++;\n        }            \n     \n        if (event instanceof ExpressionsChangedEvent) {\n            buildDeltaForExpressionsChangedEvent(expressionElement, expressionElementIdx, \n                (ExpressionsChangedEvent)event, parentDelta, multiRm);\n            multiRmCount++;\n        }\n        \n        multiRm.setDoneCount(multiRmCount);\n    }\n    \n    private void buildDeltaForExpressionsChangedEvent(Object element, int elementIdx, ExpressionsChangedEvent event, \n        VMDelta parentDelta, final RequestMonitor rm) \n    {\n        switch (event.getType()) {\n        case ADDED:\n            \n            \n            \n            \n            int parentCount = parentDelta.getChildCount();\n            if (elementIdx == -1 && parentCount > 1) {\n                elementIdx = parentCount - 2;\n            }\n            parentDelta.addNode(element, elementIdx, IModelDelta.ADDED);            \n            break;\n        case CHANGED:\n            parentDelta.setFlags(parentDelta.getFlags() | IModelDelta.CONTENT);\n            break;\n        case MOVED:\n            parentDelta.addNode(element, -1, IModelDelta.REMOVED);\n            parentDelta.addNode(element, elementIdx, IModelDelta.INSERTED);\n            break;\n        case REMOVED:\n            parentDelta.addNode(element, -1, IModelDelta.REMOVED);\n            break;\n        case INSERTED:\n            parentDelta.addNode(element, elementIdx, IModelDelta.INSERTED);\n            break;\n        default:\n            break;\n        }\n        rm.done();\n    }\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-31T11:50:47.601299"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.978356659412384,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0009285880951210856,
+      "Adapter": 0.0010019392939284444,
+      "Builder": 0.001173261203803122,
+      "Decorator": 0.0007611580076627433,
+      "Facade": 0.007687166333198547,
+      "FactoryMethod": 0.0007316839764826,
+      "Memento": 0.0013954084133729339,
+      "None": 0.0011792485602200031,
+      "Observer": 0.0005816746852360666,
+      "Prototype": 0.0023262794129550457,
+      "Proxy": 0.978356659412384,
+      "Singleton": 0.002462274394929409,
+      "Visitor": 0.0014146260218694806
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "debug",
+      "ui",
+      "view",
+      "model",
+      "expression",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "con",
+      "current",
+      "Count",
+      "ing",
+      "Request",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "con",
+      "current",
+      "Data",
+      "Request",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "con",
+      "current",
+      "Request",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "ui",
+      "view",
+      "model",
+      "Default",
+      "VM",
+      "Model",
+      "Proxy",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "ui",
+      "view",
+      "model",
+      "IV",
+      "M",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "ds",
+      "f",
+      "ui",
+      "view",
+      "model",
+      "V",
+      "MD",
+      "elta",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "debug",
+      "core",
+      "model",
+      "I",
+      "Exp",
+      "ression",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "debug",
+      "internal",
+      "ui",
+      "view",
+      "ers",
+      "model",
+      "pro",
+      "vision",
+      "al",
+      "IM",
+      "od",
+      "el",
+      "Delta",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "Tree",
+      "Path",
+      "ĊĊ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠExpression",
+      "VM",
+      "Provider",
+      "Model",
+      "Proxy",
+      "Str",
+      "ategy",
+      "Ġextends",
+      "ĠDefault",
+      "VM",
+      "Model",
+      "Proxy",
+      "Str",
+      "ategy",
+      "ĊĊ",
+      "Ġpublic",
+      "ĠExpression",
+      "VM",
+      "Provider",
+      "Model",
+      "Proxy",
+      "Str",
+      "ategy",
+      "Exp",
+      "ression",
+      "VM",
+      "Provider",
+      "Ġprovider",
+      "ĠObject",
+      "Ġroot",
+      "Element",
+      "Ċ",
+      "Ġsuper",
+      "prov",
+      "ider",
+      "Ġroot",
+      "Element",
+      "Ċ",
+      "ĊĊ",
+      "Ġprivate",
+      "ĠExpression",
+      "VM",
+      "Provider",
+      "Ġget",
+      "Exp",
+      "ression",
+      "VM",
+      "Provider",
+      "Ċ",
+      "Ġreturn",
+      "Exp",
+      "ression",
+      "VM",
+      "Provider",
+      "get",
+      "VM",
+      "Provider",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġint",
+      "Ġget",
+      "Delta",
+      "Flags",
+      "For",
+      "Exp",
+      "ression",
+      "I",
+      "Exp",
+      "ression",
+      "Ġexpression",
+      "ĠObject",
+      "Ġevent",
+      "Ċ",
+      "Ġfinal",
+      "ĠI",
+      "Exp",
+      "ression",
+      "VM",
+      "Node",
+      "Ġmatching",
+      "Node",
+      "Ġget",
+      "Exp",
+      "ression",
+      "VM",
+      "Provider",
+      "find",
+      "Node",
+      "To",
+      "Par",
+      "se",
+      "Exp",
+      "ression",
+      "null",
+      "Ġexpression",
+      "ĊĊ",
+      "Ġif",
+      "match",
+      "ing",
+      "Node",
+      "Ġnull",
+      "Ċ",
+      "Ġreturn",
+      "Ġget",
+      "Node",
+      "Delta",
+      "Flags",
+      "For",
+      "Exp",
+      "ression",
+      "match",
+      "ing",
+      "Node",
+      "Ġexpression",
+      "Ġevent",
+      "Ċ",
+      "Ċ",
+      "Ġreturn",
+      "ĠI",
+      "Model",
+      "Delta",
+      "NO",
+      "CH",
+      "ANGE",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġint",
+      "Ġget",
+      "Node",
+      "Delta",
+      "Flags",
+      "For",
+      "Exp",
+      "ression",
+      "I",
+      "Exp",
+      "ression",
+      "VM",
+      "Node",
+      "Ġnode",
+      "ĠI",
+      "Exp",
+      "ression",
+      "Ġexpression",
+      "ĠObject",
+      "Ġevent",
+      "Ċ",
+      "Ġint",
+      "Ġflags",
+      "Ġnode",
+      "get"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtdsfdebuguiviewmodelexpression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgeclipsecdtdsfconcurrentCountingRequestMonitor",
+        "type": "identifier",
+        "shap_value": -6.511511610620673
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 8.231335930116071
+      },
+      {
+        "index": 7,
+        "token": "orgeclipsecdtdsfconcurrentDataRequestMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsecdtdsfconcurrentRequestMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecdtdsfuiviewmodelDefaultVMModelProxyStrategy",
+        "type": "identifier",
+        "shap_value": -0.7676032437699365
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecdtdsfuiviewmodelIVMNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecdtdsfuiviewmodelVMDelta",
+        "type": "identifier",
+        "shap_value": 0.8426522526658883
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsedebugcoremodelIExpression",
+        "type": "identifier",
+        "shap_value": 0.3218516989193503
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsedebuginternaluiviewersmodelprovisionalIModelDelta",
+        "type": "identifier",
+        "shap_value": 0.1464269202363499
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsejfaceviewersTreePath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 4.748328132387851
+      },
+      {
+        "index": 23,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "ExpressionVMProviderModelProxyStrategy",
+        "type": "identifier",
+        "shap_value": -3.919464260614828
+      },
+      {
+        "index": 25,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "DefaultVMModelProxyStrategy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ExpressionVMProviderModelProxyStrategyExpressionVMProvider",
+        "type": "identifier",
+        "shap_value": -6.663895212723775
+      },
+      {
+        "index": 29,
+        "token": "provider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "rootElement",
+        "type": "identifier",
+        "shap_value": -1.3187533428310338
+      },
+      {
+        "index": 32,
+        "token": "superprovider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "rootElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "ExpressionVMProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "getExpressionVMProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "returnExpressionVMProvidergetVMProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "getDeltaFlagsForExpressionIExpression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "expression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "event",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "IExpressionVMNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "matchingNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "getExpressionVMProviderfindNodeToParseExpressionnull",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "expression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "ifmatchingNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "getNodeDeltaFlagsForExpressionmatchingNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "expression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "event",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "IModelDeltaNOCHANGE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "getNodeDeltaFlagsForExpressionIExpressionVMNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "node",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "IExpression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "expression",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "event",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "flags",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "nodeget",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfdebuguiviewmodelexpression",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentCountingRequestMonitor",
+        "identifier",
+        -6.511511610620673
+      ],
+      [
+        "import",
+        "syntax",
+        8.231335930116071
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentDataRequestMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfconcurrentRequestMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfuiviewmodelDefaultVMModelProxyStrategy",
+        "identifier",
+        -0.7676032437699365
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfuiviewmodelIVMNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtdsfuiviewmodelVMDelta",
+        "identifier",
+        0.8426522526658883
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebugcoremodelIExpression",
+        "identifier",
+        0.3218516989193503
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsedebuginternaluiviewersmodelprovisionalIModelDelta",
+        "identifier",
+        0.1464269202363499
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersTreePath",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        4.748328132387851
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ExpressionVMProviderModelProxyStrategy",
+        "identifier",
+        -3.919464260614828
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "DefaultVMModelProxyStrategy",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "ExpressionVMProviderModelProxyStrategyExpressionVMProvider",
+        "identifier",
+        -6.663895212723775
+      ],
+      [
+        "provider",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "rootElement",
+        "identifier",
+        -1.3187533428310338
+      ],
+      [
+        "superprovider",
+        "identifier",
+        0.0
+      ],
+      [
+        "rootElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ExpressionVMProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "getExpressionVMProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "returnExpressionVMProvidergetVMProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "getDeltaFlagsForExpressionIExpression",
+        "identifier",
+        0.0
+      ],
+      [
+        "expression",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "event",
+        "identifier",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "IExpressionVMNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "matchingNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "getExpressionVMProviderfindNodeToParseExpressionnull",
+        "identifier",
+        0.0
+      ],
+      [
+        "expression",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifmatchingNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "getNodeDeltaFlagsForExpressionmatchingNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "expression",
+        "identifier",
+        0.0
+      ],
+      [
+        "event",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "IModelDeltaNOCHANGE",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "getNodeDeltaFlagsForExpressionIExpressionVMNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "node",
+        "identifier",
+        0.0
+      ],
+      [
+        "IExpression",
+        "identifier",
+        0.0
+      ],
+      [
+        "expression",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "event",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "flags",
+        "identifier",
+        0.0
+      ],
+      [
+        "nodeget",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -17.870296798738657,
+    "syntax_shap_sum": 12.979664062503922,
+    "identifier_count": 43,
+    "syntax_count": 25,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      24,
+      26,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      35,
+      36,
+      37,
+      40,
+      41,
+      42,
+      43,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      52,
+      53,
+      54,
+      56,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      66,
+      67
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      23,
+      25,
+      27,
+      34,
+      38,
+      39,
+      44,
+      51,
+      55,
+      57,
+      58,
+      65
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.978356659412384
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

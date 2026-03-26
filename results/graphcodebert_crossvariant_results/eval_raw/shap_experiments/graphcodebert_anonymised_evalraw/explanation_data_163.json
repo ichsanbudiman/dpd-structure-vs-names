@@ -1,0 +1,1701 @@
+{
+  "sample_index": 163,
+  "sample_metadata": {
+    "original_text": "/*\n * Copyright (c) 2004 - 2012 Eike Stepper (Berlin, Germany) and others.\n * All rights reserved. This program and the accompanying materials\n * are made available under the terms of the Eclipse Public License v1.0\n * which accompanies this distribution, and is available at\n * http://www.eclipse.org/legal/epl-v10.html\n *\n * Contributors:\n *    Eike Stepper - initial API and implementation\n *    Martin Fluegge - bug 247226: Transparently support legacy models\n */\npackage org.eclipse.emf.internal.cdo.object;\n\nimport org.eclipse.emf.cdo.CDONotification;\nimport org.eclipse.emf.cdo.common.model.EMFUtil;\nimport org.eclipse.emf.cdo.transaction.CDOTransaction;\nimport org.eclipse.emf.cdo.util.CDOUtil;\n\nimport org.eclipse.emf.internal.cdo.CDOObjectImpl;\nimport org.eclipse.emf.internal.cdo.bundle.OM;\n\nimport org.eclipse.net4j.util.om.trace.ContextTracer;\n\nimport org.eclipse.emf.common.notify.Adapter;\nimport org.eclipse.emf.common.notify.Notification;\nimport org.eclipse.emf.common.notify.Notifier;\nimport org.eclipse.emf.ecore.EReference;\nimport org.eclipse.emf.ecore.EStructuralFeature;\nimport org.eclipse.emf.ecore.InternalEObject;\nimport org.eclipse.emf.spi.cdo.CDOStore;\nimport org.eclipse.emf.spi.cdo.FSMUtil;\n\nimport java.util.List;\n\n/**\n * @author Eike Stepper\n * @since 2.0\n */\npublic class CDOLegacyAdapter extends CDOLegacyWrapper implements Adapter.Internal\n{\n  private static final ContextTracer TRACER = new ContextTracer(OM.DEBUG_OBJECT, CDOLegacyAdapter.class);\n\n  /**\n   * @since 3.0\n   */\n  public CDOLegacyAdapter(InternalEObject object)\n  {\n    super(object);\n\n    instance.eAdapters().add(this);\n    ((org.eclipse.emf.common.notify.impl.BasicNotifierImpl.EObservableAdapterList)instance.eAdapters())\n        .addListener(new AdapterListListener());\n  }\n\n  public void setTarget(Notifier newTarget)\n  {\n    instance = (InternalEObject)newTarget;\n  }\n\n  public void unsetTarget(Notifier oldTarget)\n  {\n    if (instance == oldTarget)\n    {\n      instance = null;\n    }\n  }\n\n  public Notifier getTarget()\n  {\n    return instance;\n  }\n\n  public boolean isAdapterForType(Object type)\n  {\n    return type == CDOLegacyAdapter.class;\n  }\n\n  public void notifyChanged(Notification msg)\n  {\n    if (msg.isTouch() || msg instanceof CDONotification)\n    {\n      return;\n    }\n\n    EStructuralFeature feature = (EStructuralFeature)msg.getFeature();\n    if (view == null || feature == null || !(view instanceof CDOTransaction))\n    {\n      return;\n    }\n\n    if (EMFUtil.isPersistent(feature))\n    {\n      int eventType = msg.getEventType();\n      int position = msg.getPosition();\n      Object oldValue = msg.getOldValue();\n      Object newValue = msg.getNewValue();\n\n      switch (eventType)\n      {\n      case Notification.SET:\n        notifySet(feature, position, oldValue, newValue);\n        break;\n\n      case Notification.UNSET:\n        notifyUnset(feature, oldValue);\n        break;\n\n      case Notification.MOVE:\n        notifyMove(feature, position, oldValue);\n        break;\n\n      case Notification.ADD:\n        notifyAdd(feature, position, newValue);\n        break;\n\n      case Notification.ADD_MANY:\n        notifyAddMany(feature, position, newValue);\n        break;\n\n      case Notification.REMOVE:\n        notifyRemove(feature, position);\n        break;\n\n      case Notification.REMOVE_MANY:\n        notifyRemoveMany(feature, oldValue);\n        break;\n      }\n\n      // Align Container for bidirectional references because this is not set in the store. See Bugzilla_246622_Test\n      instanceToRevisionContainment();\n    }\n  }\n\n  protected void notifySet(EStructuralFeature feature, int position, Object oldValue, Object newValue)\n  {\n    CDOStore store = view.getStore();\n    store.set(instance, feature, position, newValue);\n    if (feature instanceof EReference)\n    {\n      EReference reference = (EReference)feature;\n      if (reference.isContainment())\n      {\n        if (oldValue != null)\n        {\n          InternalEObject oldChild = (InternalEObject)oldValue;\n          setContainer(store, oldChild, null, 0);\n        }\n\n        if (newValue != null)\n        {\n          InternalEObject newChild = (InternalEObject)newValue;\n          setContainer(store, newChild, this, reference.getFeatureID());\n        }\n      }\n    }\n  }\n\n  protected void notifyUnset(EStructuralFeature feature, Object oldValue)\n  {\n    CDOStore store = view.getStore();\n    if (feature instanceof EReference)\n    {\n      EReference reference = (EReference)feature;\n      if (reference.isContainment())\n      {\n        @SuppressWarnings(\"unchecked\")\n        List<Object> list = (List<Object>)oldValue;\n        for (Object child : list)\n        {\n          if (child != null)\n          {\n            setContainer(store, (InternalEObject)child, null, 0);\n          }\n        }\n      }\n    }\n\n    store.unset(instance, feature);\n  }\n\n  protected void notifyMove(EStructuralFeature feature, int position, Object oldValue)\n  {\n    CDOStore store = view.getStore();\n    store.move(instance, feature, position, (Integer)oldValue);\n  }\n\n  protected void notifyAdd(EStructuralFeature feature, int position, Object newValue)\n  {\n    CDOStore store = view.getStore();\n    store.add(instance, feature, position, newValue);\n    if (newValue != null && feature instanceof EReference)\n    {\n      EReference reference = (EReference)feature;\n      if (reference.isContainment())\n      {\n        InternalEObject newChild = (InternalEObject)newValue;\n        setContainer(store, newChild, this, reference.getFeatureID());\n      }\n    }\n  }\n\n  protected void notifyAddMany(EStructuralFeature feature, int position, Object newValue)\n  {\n    CDOStore store = view.getStore();\n    int pos = position;\n    @SuppressWarnings(\"unchecked\")\n    List<Object> list = (List<Object>)newValue;\n    for (Object object : list)\n    {\n      store.add(instance, feature, pos++, object);\n      if (object != null && feature instanceof EReference)\n      {\n        EReference reference = (EReference)feature;\n        if (reference.isContainment())\n        {\n          InternalEObject newChild = (InternalEObject)object;\n          setContainer(store, newChild, this, reference.getFeatureID());\n        }\n      }\n    }\n  }\n\n  protected void notifyRemove(EStructuralFeature feature, int position)\n  {\n    CDOStore store = view.getStore();\n\n    Object oldChild = store.remove(instance, feature, position);\n    if (oldChild instanceof InternalEObject)\n    {\n      if (feature instanceof EReference)\n      {\n        EReference reference = (EReference)feature;\n        if (reference.isContainment())\n        {\n          InternalEObject oldChildEObject = (InternalEObject)oldChild;\n          setContainer(store, oldChildEObject, null, 0);\n        }\n      }\n    }\n  }\n\n  protected void notifyRemoveMany(EStructuralFeature feature, Object oldValue)\n  {\n    CDOStore store = view.getStore();\n\n    @SuppressWarnings(\"unchecked\")\n    List<Object> list = (List<Object>)oldValue;\n    for (int i = list.size() - 1; i >= 0; --i)\n    {\n      Object oldChild = store.remove(instance, feature, i);\n      if (oldChild instanceof InternalEObject)\n      {\n        if (feature instanceof EReference)\n        {\n          EReference reference = (EReference)feature;\n          if (reference.isContainment())\n          {\n            InternalEObject oldChildEObject = (InternalEObject)oldChild;\n            setContainer(store, oldChildEObject, null, 0);\n          }\n        }\n      }\n    }\n  }\n\n  private void setContainer(CDOStore store, InternalEObject object, InternalEObject container, int containingFeatureID)\n  {\n    if (object instanceof CDOObjectImpl)\n    {\n      // Don't touch native objects\n      return;\n    }\n\n    if (FSMUtil.isTransient(CDOUtil.getCDOObject(object)))\n    {\n      // Don't touch transient objects\n      return;\n    }\n\n    store.setContainer(object, null, container, InternalEObject.EOPPOSITE_FEATURE_BASE - containingFeatureID);\n  }\n\n  /**\n   * @author Martin Flgge\n   * @since 3.0\n   */\n  protected class AdapterListListener implements\n      org.eclipse.emf.common.notify.impl.BasicNotifierImpl.EObservableAdapterList.Listener\n  {\n    /**\n     * @since 4.0\n     */\n    public AdapterListListener()\n    {\n    }\n\n    public void added(Notifier notifier, Adapter adapter)\n    {\n      if (TRACER.isEnabled())\n      {\n        TRACER.format(\"Added : {0} to {1} \", adapter, CDOLegacyAdapter.this); //$NON-NLS-1$\n      }\n\n      if (!FSMUtil.isTransient(CDOLegacyAdapter.this))\n      {\n        cdoView().handleAddAdapter(CDOLegacyAdapter.this, adapter);\n      }\n    }\n\n    public void removed(Notifier notifier, Adapter adapter)\n    {\n      if (TRACER.isEnabled())\n      {\n        TRACER.format(\"Removed : {0} from {1} \", adapter, CDOLegacyAdapter.this); //$NON-NLS-1$\n      }\n\n      if (!FSMUtil.isTransient(CDOLegacyAdapter.this))\n      {\n        cdoView().handleRemoveAdapter(CDOLegacyAdapter.this, adapter);\n      }\n    }\n  }\n}\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T02:55:37.294570"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.374426007270813,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.17153458297252655,
+      "Adapter": 0.0013601299142464995,
+      "Builder": 0.033322397619485855,
+      "Decorator": 0.0011240667663514614,
+      "Facade": 0.374426007270813,
+      "FactoryMethod": 0.06167575716972351,
+      "Memento": 0.028266673907637596,
+      "None": 0.007718365173786879,
+      "Observer": 0.004409448243677616,
+      "Prototype": 0.014285617507994175,
+      "Proxy": 0.2246014028787613,
+      "Singleton": 0.061134304851293564,
+      "Visitor": 0.016141220927238464
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2004",
+      "Ġ2012",
+      "ĠE",
+      "ike",
+      "ĠSte",
+      "pper",
+      "Ber",
+      "lin",
+      "ĠGermany",
+      "Ġand",
+      "Ġothers",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "ĠThis",
+      "Ġprogram",
+      "Ġand",
+      "Ġthe",
+      "Ġaccompanying",
+      "Ġmaterials",
+      "Ċ",
+      "Ġare",
+      "Ġmade",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠEclipse",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "1",
+      "0",
+      "Ċ",
+      "Ġwhich",
+      "Ġaccompanies",
+      "Ġthis",
+      "Ġdistribution",
+      "Ġand",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "e",
+      "clipse",
+      "org",
+      "legal",
+      "e",
+      "pl",
+      "v",
+      "10",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠContribut",
+      "ors",
+      "Ċ",
+      "ĠE",
+      "ike",
+      "ĠSte",
+      "pper",
+      "Ġinitial",
+      "ĠAPI",
+      "Ġand",
+      "Ġimplementation",
+      "Ċ",
+      "ĠMartin",
+      "ĠFl",
+      "ue",
+      "g",
+      "ge",
+      "Ġbug",
+      "Ġ247",
+      "226",
+      "ĠTrans",
+      "parent",
+      "ly",
+      "Ġsupport",
+      "Ġlegacy",
+      "Ġmodels",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "internal",
+      "c",
+      "do",
+      "object",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "CD",
+      "ON",
+      "ot",
+      "ification",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "common",
+      "model",
+      "EM",
+      "F",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "trans",
+      "action",
+      "CD",
+      "OT",
+      "rans",
+      "action",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "util",
+      "CD",
+      "OU",
+      "til",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "internal",
+      "c",
+      "do",
+      "CD",
+      "O",
+      "Object",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "internal",
+      "c",
+      "do",
+      "b",
+      "undle",
+      "OM",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "net",
+      "4",
+      "j",
+      "util",
+      "om",
+      "trace",
+      "Context",
+      "Tr",
+      "acer",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Adapter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Not",
+      "ification",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Not",
+      "ifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "ER",
+      "ef",
+      "erence",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "E",
+      "Struct",
+      "ural",
+      "Feature",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "Internal",
+      "EO",
+      "b",
+      "ject",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "sp",
+      "i",
+      "c",
+      "do",
+      "CD",
+      "O",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "sp",
+      "i",
+      "c",
+      "do",
+      "FS",
+      "M",
+      "Ut",
+      "il",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "author",
+      "ĠE",
+      "ike",
+      "ĠSte",
+      "pper",
+      "Ċ",
+      "since",
+      "Ġ2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠCD",
+      "OL",
+      "eg",
+      "acy",
+      "Adapter",
+      "Ġextends",
+      "ĠCD",
+      "OL",
+      "eg",
+      "acy",
+      "Wra",
+      "pper",
+      "Ġimplements",
+      "ĠAdapter",
+      "Internal",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠContext",
+      "Tr",
+      "acer",
+      "ĠTR",
+      "AC",
+      "ER",
+      "Ġnew",
+      "ĠContext",
+      "Tr",
+      "acer",
+      "OM",
+      "DEBUG",
+      "OB",
+      "JECT",
+      "ĠCD",
+      "OL"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "2004",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "2012",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Eike",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "StepperBerlin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Germany",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "others",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": -0.0673826417343585
+      },
+      {
+        "index": 13,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": -0.0023812768289935404
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "accompanying",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.031018403465356597
+      },
+      {
+        "index": 20,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "Eclipse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.03101840346535659
+      },
+      {
+        "index": 28,
+        "token": "v10",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "accompanies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": -0.05344034564650247
+      },
+      {
+        "index": 37,
+        "token": "httpwwweclipseorglegaleplv10html",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "Eike",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "Stepper",
+        "type": "identifier",
+        "shap_value": 0.32414357976751906
+      },
+      {
+        "index": 41,
+        "token": "initial",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "API",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "Martin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "Fluegge",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "bug",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "247226",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "Transparently",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "support",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "legacy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "models",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "orgeclipseemfinternalcdoobject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "orgeclipseemfcdoCDONotification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "orgeclipseemfcdocommonmodelEMFUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "orgeclipseemfcdotransactionCDOTransaction",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "orgeclipseemfcdoutilCDOUtil",
+        "type": "identifier",
+        "shap_value": -0.15204039607395564
+      },
+      {
+        "index": 63,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "orgeclipseemfinternalcdoCDOObjectImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "orgeclipseemfinternalcdobundleOM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "orgeclipsenet4jutilomtraceContextTracer",
+        "type": "identifier",
+        "shap_value": 0.028718735750665896
+      },
+      {
+        "index": 69,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "orgeclipseemfcommonnotifyAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.05254649018070784
+      },
+      {
+        "index": 72,
+        "token": "orgeclipseemfcommonnotifyNotification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "orgeclipseemfcommonnotifyNotifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "orgeclipseemfecoreEReference",
+        "type": "identifier",
+        "shap_value": -0.07228251797446265
+      },
+      {
+        "index": 77,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "orgeclipseemfecoreEStructuralFeature",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "orgeclipseemfecoreInternalEObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "orgeclipseemfspicdoCDOStore",
+        "type": "identifier",
+        "shap_value": -0.16499380918947318
+      },
+      {
+        "index": 83,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "orgeclipseemfspicdoFSMUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "Eike",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "Stepper",
+        "type": "identifier",
+        "shap_value": -0.037541400402846606
+      },
+      {
+        "index": 90,
+        "token": "since",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "CDOLegacyAdapter",
+        "type": "identifier",
+        "shap_value": 0.05856820090249887
+      },
+      {
+        "index": 95,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": -0.12286068135364615
+      },
+      {
+        "index": 96,
+        "token": "CDOLegacyWrapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "AdapterInternal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "ContextTracer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "TRACER",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "ContextTracerOMDEBUGOBJECT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "CDOL",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        0.0
+      ],
+      [
+        "2004",
+        "identifier",
+        0.0
+      ],
+      [
+        "2012",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eike",
+        "identifier",
+        0.0
+      ],
+      [
+        "StepperBerlin",
+        "identifier",
+        0.0
+      ],
+      [
+        "Germany",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "others",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        -0.0673826417343585
+      ],
+      [
+        "and",
+        "identifier",
+        -0.0023812768289935404
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanying",
+        "identifier",
+        0.0
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.031018403465356597
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eclipse",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.03101840346535659
+      ],
+      [
+        "v10",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanies",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        -0.05344034564650247
+      ],
+      [
+        "httpwwweclipseorglegaleplv10html",
+        "identifier",
+        0.0
+      ],
+      [
+        "Contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eike",
+        "identifier",
+        0.0
+      ],
+      [
+        "Stepper",
+        "identifier",
+        0.32414357976751906
+      ],
+      [
+        "initial",
+        "identifier",
+        0.0
+      ],
+      [
+        "API",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "Martin",
+        "identifier",
+        0.0
+      ],
+      [
+        "Fluegge",
+        "identifier",
+        0.0
+      ],
+      [
+        "bug",
+        "identifier",
+        0.0
+      ],
+      [
+        "247226",
+        "identifier",
+        0.0
+      ],
+      [
+        "Transparently",
+        "identifier",
+        0.0
+      ],
+      [
+        "support",
+        "identifier",
+        0.0
+      ],
+      [
+        "legacy",
+        "identifier",
+        0.0
+      ],
+      [
+        "models",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfinternalcdoobject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdoCDONotification",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdocommonmodelEMFUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdotransactionCDOTransaction",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdoutilCDOUtil",
+        "identifier",
+        -0.15204039607395564
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfinternalcdoCDOObjectImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfinternalcdobundleOM",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsenet4jutilomtraceContextTracer",
+        "identifier",
+        0.028718735750665896
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.05254649018070784
+      ],
+      [
+        "orgeclipseemfcommonnotifyNotification",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyNotifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEReference",
+        "identifier",
+        -0.07228251797446265
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEStructuralFeature",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreInternalEObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfspicdoCDOStore",
+        "identifier",
+        -0.16499380918947318
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfspicdoFSMUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eike",
+        "identifier",
+        0.0
+      ],
+      [
+        "Stepper",
+        "identifier",
+        -0.037541400402846606
+      ],
+      [
+        "since",
+        "identifier",
+        0.0
+      ],
+      [
+        "20",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "CDOLegacyAdapter",
+        "identifier",
+        0.05856820090249887
+      ],
+      [
+        "extends",
+        "syntax",
+        -0.12286068135364615
+      ],
+      [
+        "CDOLegacyWrapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "AdapterInternal",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ContextTracer",
+        "identifier",
+        0.0
+      ],
+      [
+        "TRACER",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ContextTracerOMDEBUGOBJECT",
+        "identifier",
+        0.0
+      ],
+      [
+        "CDOL",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.07659506449919559,
+    "syntax_shap_sum": -0.17540717153435398,
+    "identifier_count": 80,
+    "syntax_count": 27,
+    "vote": "syntax",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      87,
+      88,
+      89,
+      90,
+      91,
+      94,
+      96,
+      98,
+      102,
+      103,
+      105,
+      106
+    ],
+    "syntax_indices": [
+      26,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      86,
+      92,
+      93,
+      95,
+      97,
+      99,
+      100,
+      101,
+      104
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Adapter",
+    "correct": false,
+    "confidence": 0.374426007270813
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": false
+  }
+}

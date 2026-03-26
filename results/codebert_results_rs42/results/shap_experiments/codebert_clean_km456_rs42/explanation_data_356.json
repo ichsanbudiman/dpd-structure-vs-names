@@ -1,0 +1,1101 @@
+{
+  "sample_index": 356,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.internal.ui.viewsupport;\n\nimport java.util.List;\n\nimport org.eclipse.core.resources.IMarker;\nimport org.eclipse.core.resources.IProject;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.IResourceStatus;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.ListenerList;\nimport org.eclipse.jface.resource.ImageDescriptor;\nimport org.eclipse.jface.viewers.IBaseLabelProvider;\nimport org.eclipse.jface.viewers.IDecoration;\nimport org.eclipse.jface.viewers.ILabelDecorator;\nimport org.eclipse.jface.viewers.ILabelProviderListener;\nimport org.eclipse.jface.viewers.ILightweightLabelDecorator;\nimport org.eclipse.jface.viewers.LabelProviderChangedEvent;\nimport org.eclipse.swt.graphics.Image;\nimport org.eclipse.swt.graphics.Point;\nimport org.eclipse.swt.graphics.Rectangle;\nimport org.eclipse.ui.texteditor.MarkerUtilities;\n\nimport org.eclipse.cdt.core.language.settings.providers.ILanguageSettingsProvider;\nimport org.eclipse.cdt.core.language.settings.providers.ILanguageSettingsProvidersKeeper;\nimport org.eclipse.cdt.core.language.settings.providers.LanguageSettingsManager;\nimport org.eclipse.cdt.core.language.settings.providers.ScannerDiscoveryLegacySupport;\nimport org.eclipse.cdt.core.model.CModelException;\nimport org.eclipse.cdt.core.model.CoreModel;\nimport org.eclipse.cdt.core.model.ICElement;\nimport org.eclipse.cdt.core.model.ISourceRange;\nimport org.eclipse.cdt.core.model.ISourceReference;\nimport org.eclipse.cdt.core.model.ITranslationUnit;\nimport org.eclipse.cdt.core.settings.model.ICConfigurationDescription;\nimport org.eclipse.cdt.core.settings.model.ICLanguageSettingEntry;\nimport org.eclipse.cdt.core.settings.model.ICProjectDescription;\nimport org.eclipse.cdt.core.settings.model.ICResourceDescription;\nimport org.eclipse.cdt.ui.CElementImageDescriptor;\nimport org.eclipse.cdt.ui.CUIPlugin;\n\nimport org.eclipse.cdt.internal.ui.CPluginImages;\nimport org.eclipse.cdt.internal.ui.util.IProblemChangedListener;\nimport org.eclipse.cdt.internal.ui.util.ImageDescriptorRegistry;\n\n\npublic class ProblemsLabelDecorator implements ILabelDecorator, ILightweightLabelDecorator {\n\n\t\n\tpublic static class ProblemsLabelChangedEvent extends LabelProviderChangedEvent {\n\n\t\tprivate boolean fMarkerChange;\n\n\t\t\n\t\tpublic ProblemsLabelChangedEvent(IBaseLabelProvider source, IResource[] changedResource, boolean isMarkerChange) {\n\t\t\tsuper(source, changedResource);\n\t\t\tfMarkerChange= isMarkerChange;\n\t\t}\n\n\t\t\n\t\tpublic boolean isMarkerChange() {\n\t\t\treturn fMarkerChange;\n\t\t}\n\n\t}\n\n\tprivate static final int ERRORTICK_WARNING= CElementImageDescriptor.WARNING;\n\tprivate static final int ERRORTICK_ERROR= CElementImageDescriptor.ERROR;\n\tprivate static final int TICK_CONFIGURATION = CElementImageDescriptor.SETTINGS;\n\n\tprivate ImageDescriptorRegistry fRegistry;\n\tprivate boolean fUseNewRegistry= false;\n\tprivate IProblemChangedListener fProblemChangedListener;\n\n\tprivate ListenerList fListeners;\n\n\t\n\tpublic ProblemsLabelDecorator() {\n\t\tthis(null);\n\t\tfUseNewRegistry= true;\n\t}\n\n\t\n\t\n\tpublic ProblemsLabelDecorator(ImageDescriptorRegistry registry) {\n\t\tfRegistry= registry;\n\t\tfProblemChangedListener= null;\n\t}\n\n\tprivate ImageDescriptorRegistry getRegistry() {\n\t\tif (fRegistry == null) {\n\t\t\tfRegistry= fUseNewRegistry ? new ImageDescriptorRegistry() : CUIPlugin.getImageDescriptorRegistry();\n\t\t}\n\t\treturn fRegistry;\n\t}\n\n\n\t\n\t@Override\n\tpublic String decorateText(String text, Object element) {\n\t\treturn text;\n\t}\n\n\t\n\t@Override\n\tpublic Image decorateImage(Image image, Object obj) {\n\t\tint adornmentFlags= computeAdornmentFlags(obj);\n\t\tif (adornmentFlags != 0) {\n\t\t\tImageDescriptor baseImage= new ImageImageDescriptor(image);\n\t\t\tRectangle bounds= image.getBounds();\n\t\t\treturn getRegistry().get(new CElementImageDescriptor(baseImage, adornmentFlags, new Point(bounds.width, bounds.height)));\n\t\t}\n\t\treturn image;\n\t}\n\n\t\n\tprotected int computeAdornmentFlags(Object obj) {\n\t\ttry {\n\t\t\tif (obj instanceof ICElement) {\n\t\t\t\tICElement element= (ICElement) obj;\n\t\t\t\tint type= element.getElementType();\n\t\t\t\tswitch (type) {\n\t\t\t\t\tcase ICElement.C_PROJECT:\n\t\t\t\t\tcase ICElement.C_CCONTAINER:\n\t\t\t\t\t\treturn getErrorTicksFromMarkers(element.getResource(), IResource.DEPTH_INFINITE, null) | getTicks(element.getResource());\n\t\t\t\t\tcase ICElement.C_UNIT:\n\t\t\t\t\t\treturn getErrorTicksFromMarkers(element.getResource(), IResource.DEPTH_ONE, null) | getTicks(element.getResource());\n\t\t\t\t\tcase ICElement.C_FUNCTION:\n\t\t\t\t\tcase ICElement.C_CLASS:\n\t\t\t\t\tcase ICElement.C_UNION:\n\t\t\t\t\tcase ICElement.C_STRUCT:\n\t\t\t\t\tcase ICElement.C_VARIABLE:\n\t\t\t\t\tcase ICElement.C_METHOD:\n\t\t\t\t\t\tITranslationUnit tu= ((ISourceReference)element).getTranslationUnit();\n\t\t\t\t\t\tif (tu != null && tu.exists()) {\n\t\t\t\t\t\t\treturn getErrorTicksFromMarkers(tu.getResource(), IResource.DEPTH_ONE, (ISourceReference)element);\n\t\t\t\t\t\t}\n\t\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t} else if (obj instanceof IResource) {\n\t\t\t\treturn getErrorTicksFromMarkers((IResource) obj, IResource.DEPTH_INFINITE, null) | getTicks((IResource)obj);\n\t\t\t}\n\t\t} catch (CoreException e) {\n\t\t\tif (e instanceof CModelException) {\n\n\n\n\t\t\t}\n\t\t\tif (e.getStatus().getCode() == IResourceStatus.MARKER_NOT_FOUND) {\n\t\t\t\treturn 0;\n\t\t\t}\n\n\t\t\tCUIPlugin.log(e);\n\t\t}\n\t\treturn 0;\n\t}\n\n\tprivate int getErrorTicksFromMarkers(IResource res, int depth, ISourceReference sourceElement) throws CoreException {\n\t\tif (res == null || !res.isAccessible()) {\n\t\t\treturn 0;\n\t\t}\n\t\tint info= 0;\n\n\t\tIMarker[] markers= res.findMarkers(IMarker.PROBLEM, true, depth);\n\t\tif (markers != null) {\n\t\t\tfor (int i= 0; i < markers.length && (info != ERRORTICK_ERROR); i++) {\n\t\t\t\tIMarker curr= markers[i];\n\t\t\t\tif (sourceElement == null || isMarkerInRange(curr, sourceElement)) {\n\t\t\t\t\tint priority= curr.getAttribute(IMarker.SEVERITY, -1);\n\t\t\t\t\tif (priority == IMarker.SEVERITY_WARNING) {\n\t\t\t\t\t\tinfo= ERRORTICK_WARNING;\n\t\t\t\t\t} else if (priority == IMarker.SEVERITY_ERROR) {\n\t\t\t\t\t\tinfo= ERRORTICK_ERROR;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn info;\n\t}\n\n\tprivate boolean isMarkerInRange(IMarker marker, ISourceReference sourceElement) throws CoreException {\n\t\tif (marker.isSubtypeOf(IMarker.TEXT)) {\n\t\t\tint pos= marker.getAttribute(IMarker.CHAR_START, -1);\n\t\t\tif (pos == -1) {\n\t\t\t\tint line= MarkerUtilities.getLineNumber(marker);\n\t\t\t\tif (line >= 0) {\n\t\t\t\t\treturn isInside( -1, line, sourceElement);\n\t\t\t\t}\n\t\t\t}\n\t\t\treturn isInside(pos, -1, sourceElement);\n\n\t\t}\n\t\treturn false;\n\t}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t\n\tprotected boolean isInside(int offSet, int line, ISourceReference sourceElement) throws CoreException {\n\t\tISourceRange range= sourceElement.getSourceRange();\n\t\tif (range != null) {\n\t\t\tif (offSet ==-1) {\n\t\t\t\treturn (line >= range.getStartLine() && line <= range.getEndLine());\n\t\t\t}\n\t\t\tint rangeOffset= range.getStartPos();\n\t\t\treturn (rangeOffset <= offSet && rangeOffset + range.getLength() > offSet);\n\t\t}\n\t\treturn false;\n\t}\n\n\t\n\t@Override\n\tpublic void dispose() {\n\t\tif (fProblemChangedListener != null) {\n\t\t\tCUIPlugin.getDefault().getProblemMarkerManager().removeListener(fProblemChangedListener);\n\t\t\tfProblemChangedListener= null;\n\t\t}\n\t\tif (fRegistry != null && fUseNewRegistry) {\n\t\t\tfRegistry.dispose();\n\t\t}\n\t}\n\n\t\n\t@Override\n\tpublic boolean isLabelProperty(Object element, String property) {\n\t\treturn true;\n\t}\n\n\t\n\t@Override\n\tpublic void addListener(ILabelProviderListener listener) {\n\t\tif (fListeners == null) {\n\t\t\tfListeners= new ListenerList();\n\t\t}\n\t\tfListeners.add(listener);\n\t\tif (fProblemChangedListener == null) {\n\t\t\tfProblemChangedListener= new IProblemChangedListener() {\n\t\t\t\t@Override\n\t\t\t\tpublic void problemsChanged(IResource[] changedResources, boolean isMarkerChange) {\n\t\t\t\t\tfireProblemsChanged(changedResources, isMarkerChange);\n\t\t\t\t}\n\t\t\t};\n\t\t\tCUIPlugin.getDefault().getProblemMarkerManager().addListener(fProblemChangedListener);\n\t\t}\n\t}\n\n\t\n\t@Override\n\tpublic void removeListener(ILabelProviderListener listener) {\n\t\tif (fListeners != null) {\n\t\t\tfListeners.remove(listener);\n\t\t\tif (fListeners.isEmpty() && fProblemChangedListener != null) {\n\t\t\t\tCUIPlugin.getDefault().getProblemMarkerManager().removeListener(fProblemChangedListener);\n\t\t\t\tfProblemChangedListener= null;\n\t\t\t}\n\t\t}\n\t}\n\n\tprotected void fireProblemsChanged(IResource[] changedResources, boolean isMarkerChange) {\n\t\tif (fListeners != null && !fListeners.isEmpty()) {\n\t\t\tLabelProviderChangedEvent event= new ProblemsLabelChangedEvent(this, changedResources, isMarkerChange);\n\t\t\tObject[] listeners= fListeners.getListeners();\n\t\t\tfor (Object listener : listeners) {\n\t\t\t\t((ILabelProviderListener) listener).labelProviderChanged(event);\n\t\t\t}\n\t\t}\n\t}\n\n\t\n\t@Override\n\tpublic void decorate(Object element, IDecoration decoration) {\n\t\tint adornmentFlags= computeAdornmentFlags(element);\n\n\t\tif ((adornmentFlags & TICK_CONFIGURATION) != 0) {\n\t\t\tdecoration.addOverlay(CPluginImages.DESC_OVR_SETTING);\n\t\t\tadornmentFlags &= ~TICK_CONFIGURATION;\n\t\t}\n\n\t\tif (adornmentFlags == ERRORTICK_ERROR) {\n\t\t\tdecoration.addOverlay(CPluginImages.DESC_OVR_ERROR);\n\t\t} else if (adornmentFlags == ERRORTICK_WARNING) {\n\t\t\tdecoration.addOverlay(CPluginImages.DESC_OVR_WARNING);\n\t\t}\n\t}\n\n\tprivate static boolean isCustomizedResource(ICConfigurationDescription cfgDescription, IResource rc) {\n\t\tif (rc instanceof IProject)\n\t\t\treturn false;\n\n\t\tif (!ScannerDiscoveryLegacySupport.isLanguageSettingsProvidersFunctionalityEnabled(rc.getProject())) {\n\t\t\tICResourceDescription rcDescription = cfgDescription.getResourceDescription(rc.getProjectRelativePath(), true);\n\t\t\treturn rcDescription != null;\n\t\t}\n\n\t\tif (cfgDescription instanceof ILanguageSettingsProvidersKeeper) {\n\t\t\tfor (ILanguageSettingsProvider provider: ((ILanguageSettingsProvidersKeeper) cfgDescription).getLanguageSettingProviders()) {\n\t\t\t\tfor (String languageId : LanguageSettingsManager.getLanguages(rc, cfgDescription)) {\n\t\t\t\t\tList<ICLanguageSettingEntry> list = provider.getSettingEntries(cfgDescription, rc, languageId);\n\t\t\t\t\tif (list != null) {\n\t\t\t\t\t\tList<ICLanguageSettingEntry> listDefault = provider.getSettingEntries(cfgDescription, rc.getParent(), languageId);\n\t\t\t\t\t\t\n\t\t\t\t\t\tif (list != listDefault)\n\t\t\t\t\t\t\treturn true;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\treturn false;\n\t}\n\n\t\n\tprivate int getTicks (IResource rc) {\n\t\tif (rc == null || rc instanceof IProject)\n\t\t\treturn 0;\n\n\t\tint result = 0;\n\t\tICProjectDescription prjDescription = CoreModel.getDefault().getProjectDescription(rc.getProject(), false);\n\t\tif (prjDescription != null) {\n\t\t\tICConfigurationDescription cfgDescription = prjDescription.getDefaultSettingConfiguration();\n\t\t\tif (cfgDescription != null) {\n\t\t\t\tif (isCustomizedResource(cfgDescription, rc))\n\t\t\t\t\tresult |= TICK_CONFIGURATION;\n\t\t\t}\n\t\t}\n\t\treturn result;\n\t}\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-23T22:32:48.212990"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.773189902305603,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0014317238237708807,
+      "Adapter": 0.773189902305603,
+      "Builder": 0.09636205434799194,
+      "Decorator": 0.002434446942061186,
+      "Facade": 0.08002766966819763,
+      "FactoryMethod": 0.00568471010774374,
+      "Memento": 0.002225580858066678,
+      "None": 0.002436758019030094,
+      "Observer": 0.006222094409167767,
+      "Prototype": 0.0024376376532018185,
+      "Proxy": 0.016645582392811775,
+      "Singleton": 0.005858239252120256,
+      "Visitor": 0.0050436463207006454
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "internal",
+      "ui",
+      "view",
+      "support",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IM",
+      "ark",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Listener",
+      "List",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "resource",
+      "Image",
+      "Desc",
+      "ript",
+      "or",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "IB",
+      "ase",
+      "Label",
+      "Provider",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "ID",
+      "ec",
+      "oration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "IL",
+      "abel",
+      "Dec",
+      "or",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "IL",
+      "abel",
+      "Provider",
+      "Listener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "IL",
+      "ight",
+      "weight",
+      "Label",
+      "Dec",
+      "or",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "face",
+      "view",
+      "ers",
+      "Label",
+      "Provider",
+      "Changed",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "sw",
+      "t",
+      "g",
+      "raphics",
+      "Image",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "sw",
+      "t",
+      "g",
+      "raphics",
+      "Point",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "sw",
+      "t",
+      "g",
+      "raphics",
+      "Rect",
+      "angle",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "ui",
+      "text",
+      "editor",
+      "Mark",
+      "er",
+      "Ut",
+      "ilities",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "language",
+      "settings",
+      "prov",
+      "iders",
+      "IL",
+      "anguage",
+      "Settings",
+      "Provider",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "language",
+      "settings",
+      "prov",
+      "iders",
+      "IL",
+      "anguage",
+      "Settings",
+      "Prov",
+      "iders",
+      "K",
+      "eeper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "language",
+      "settings",
+      "prov",
+      "iders",
+      "Language",
+      "Settings",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "language",
+      "settings",
+      "prov",
+      "iders",
+      "Scan",
+      "ner",
+      "D",
+      "iscovery",
+      "Leg",
+      "acy",
+      "Support",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "C",
+      "Model",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Core",
+      "Model",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "ICE",
+      "lement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IS",
+      "ource",
+      "Range",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IS",
+      "ource",
+      "Reference",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IT",
+      "rans",
+      "lation"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtinternaluiviewsupport",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgeclipsecoreresourcesIMarker",
+        "type": "identifier",
+        "shap_value": -0.034542499218366905
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgeclipsecoreresourcesIProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecoreresourcesIResourceStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecoreruntimeListenerList",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsejfaceresourceImageDescriptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsejfaceviewersIBaseLabelProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsejfaceviewersIDecoration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsejfaceviewersILabelDecorator",
+        "type": "identifier",
+        "shap_value": 0.06468974911233732
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsejfaceviewersILabelProviderListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsejfaceviewersILightweightLabelDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsejfaceviewersLabelProviderChangedEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipseswtgraphicsImage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipseswtgraphicsPoint",
+        "type": "identifier",
+        "shap_value": 0.016426298245351596
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipseswtgraphicsRectangle",
+        "type": "identifier",
+        "shap_value": -0.313062087701539
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipseuitexteditorMarkerUtilities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecdtcorelanguagesettingsprovidersILanguageSettingsProvider",
+        "type": "identifier",
+        "shap_value": 0.3891936801671306
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecdtcorelanguagesettingsprovidersILanguageSettingsProvidersKeeper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsecdtcorelanguagesettingsprovidersLanguageSettingsManager",
+        "type": "identifier",
+        "shap_value": 0.163350976946719
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsecdtcorelanguagesettingsprovidersScannerDiscoveryLegacySupport",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsecdtcoremodelCModelException",
+        "type": "identifier",
+        "shap_value": -0.03454249921836696
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsecdtcoremodelCoreModel",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipsecdtcoremodelICElement",
+        "type": "identifier",
+        "shap_value": 0.7103592031234269
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipsecdtcoremodelISourceRange",
+        "type": "identifier",
+        "shap_value": -0.04599345542361625
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipsecdtcoremodelISourceReference",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipsecdtcoremodelITranslation",
+        "type": "identifier",
+        "shap_value": -0.04599345542361625
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternaluiviewsupport",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIMarker",
+        "identifier",
+        -0.034542499218366905
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeListenerList",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceresourceImageDescriptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersIBaseLabelProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersIDecoration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersILabelDecorator",
+        "identifier",
+        0.06468974911233732
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersILabelProviderListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersILightweightLabelDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfaceviewersLabelProviderChangedEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseswtgraphicsImage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseswtgraphicsPoint",
+        "identifier",
+        0.016426298245351596
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseswtgraphicsRectangle",
+        "identifier",
+        -0.313062087701539
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseuitexteditorMarkerUtilities",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcorelanguagesettingsprovidersILanguageSettingsProvider",
+        "identifier",
+        0.3891936801671306
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcorelanguagesettingsprovidersILanguageSettingsProvidersKeeper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcorelanguagesettingsprovidersLanguageSettingsManager",
+        "identifier",
+        0.163350976946719
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcorelanguagesettingsprovidersScannerDiscoveryLegacySupport",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCModelException",
+        "identifier",
+        -0.03454249921836696
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCoreModel",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelICElement",
+        "identifier",
+        0.7103592031234269
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelISourceRange",
+        "identifier",
+        -0.04599345542361625
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelISourceReference",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelITranslation",
+        "identifier",
+        -0.04599345542361625
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.8698859106094602,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 28,
+    "syntax_count": 30,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Decorator",
+    "correct": false,
+    "confidence": 0.773189902305603
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": false
+  }
+}

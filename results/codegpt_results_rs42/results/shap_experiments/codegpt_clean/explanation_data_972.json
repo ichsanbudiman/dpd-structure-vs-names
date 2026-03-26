@@ -1,0 +1,1879 @@
+{
+  "sample_index": 972,
+  "sample_metadata": {
+    "original_text": "package com.mysql.jdbc;\n\nimport java.lang.reflect.Constructor;\nimport java.lang.reflect.InvocationHandler;\nimport java.lang.reflect.InvocationTargetException;\nimport java.lang.reflect.Method;\nimport java.lang.reflect.Proxy;\nimport java.sql.SQLException;\nimport java.util.ArrayList;\nimport java.util.Collections;\nimport java.util.HashMap;\nimport java.util.Iterator;\nimport java.util.LinkedList;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\nimport java.util.Set;\n\n\npublic class LoadBalancingConnectionProxy implements InvocationHandler,\n\t\tPingTarget {\n\n\tprivate static Method getLocalTimeMethod;\n\t\n\tprivate long totalPhysicalConnections = 0;\n\tprivate long activePhysicalConnections = 0;\n\tprivate String hostToRemove = null;\n\tprivate long lastUsed = 0;\n\tprivate long transactionCount = 0;\n\tprivate ConnectionGroup connectionGroup = null;\n\tprivate String closedReason = null;\n\n\tpublic static final String BLACKLIST_TIMEOUT_PROPERTY_KEY = \"loadBalanceBlacklistTimeout\";\n\n\tstatic {\n\t\ttry {\n\t\t\tgetLocalTimeMethod = System.class.getMethod(\"nanoTime\",\n\t\t\t\t\tnew Class[0]);\n\t\t} catch (SecurityException e) {\n\t\t\t\n\t\t} catch (NoSuchMethodException e) {\n\t\t\t\n\t\t}\n\t}\n\n\t\n\t\n\tprotected class ConnectionErrorFiringInvocationHandler implements\n\t\t\tInvocationHandler {\n\t\tObject invokeOn = null;\n\n\t\tpublic ConnectionErrorFiringInvocationHandler(Object toInvokeOn) {\n\t\t\tinvokeOn = toInvokeOn;\n\t\t}\n\n\t\tpublic Object invoke(Object proxy, Method method, Object[] args)\n\t\t\t\tthrows Throwable {\n\t\t\tObject result = null;\n\n\t\t\ttry {\n\t\t\t\tresult = method.invoke(invokeOn, args);\n\n\t\t\t\tif (result != null) {\n\t\t\t\t\tresult = proxyIfInterfaceIsJdbc(result, result.getClass());\n\t\t\t\t}\n\t\t\t} catch (InvocationTargetException e) {\n\t\t\t\tdealWithInvocationException(e);\n\t\t\t}\n\n\t\t\treturn result;\n\t\t}\n\t}\n\n\tprotected MySQLConnection currentConn;\n\n\tprotected List<String> hostList;\n\n\tprotected Map<String, ConnectionImpl> liveConnections;\n\n\tprivate Map<ConnectionImpl, String> connectionsToHostsMap;\n\n\tprivate long[] responseTimes;\n\n\tprivate Map<String, Integer> hostsToListIndexMap;\n\n\tprivate boolean inTransaction = false;\n\n\tprivate long transactionStartTime = 0;\n\n\tprivate Properties localProps;\n\n\tprivate boolean isClosed = false;\n\n\tprivate BalanceStrategy balancer;\n\n\tprivate int retriesAllDown;\n\n\tprivate static Map<String, Long> globalBlacklist = new HashMap<String, Long>();\n\n\tprivate int globalBlacklistTimeout = 0;\n\t\n\tprivate long connectionGroupProxyID = 0;\n\n\tprivate LoadBalanceExceptionChecker exceptionChecker;\n\n\tprivate Map<Class, Boolean> jdbcInterfacesForProxyCache = new HashMap<Class, Boolean>();\n\t\n\tprivate MySQLConnection thisAsConnection = null;\n\n\tprivate int autoCommitSwapThreshold = 0;\n\t\n\tprivate static Constructor JDBC_4_LB_CONNECTION_CTOR;\n\t\n\tstatic {\n\t\tif(Util.isJdbc4()){\n\t\t\ttry {\n\t\t\t\tJDBC_4_LB_CONNECTION_CTOR =  Class.forName(\n\t\t\t\t\t\t\"com.mysql.jdbc.JDBC4LoadBalancedMySQLConnection\").getConstructor(\n\t\t\t\t\t\tnew Class[] { LoadBalancingConnectionProxy.class});\n\t\t\t} catch (SecurityException e) {\n\t\t\t\tthrow new RuntimeException(e);\n\t\t\t} catch (NoSuchMethodException e) {\n\t\t\t\tthrow new RuntimeException(e);\n\t\t\t} catch (ClassNotFoundException e) {\n\t\t\t\tthrow new RuntimeException(e);\n\t\t\t}\n\t\t}\n\t}\n\t\n\t\n\t\n\n\n\n\n\t\n\tLoadBalancingConnectionProxy(List<String> hosts, Properties props)\n\t\t\tthrows SQLException {\n\t\tString group = props.getProperty(\"loadBalanceConnectionGroup\",\n\t\t\t\tnull);\n\t\tboolean enableJMX = false;\n\t\tString enableJMXAsString = props.getProperty(\"loadBalanceEnableJMX\",\n\t\t\t\t\"false\");\n\t\ttry{\n\t\t\tenableJMX = Boolean.parseBoolean(enableJMXAsString);\n\t\t} catch (Exception e){\n\t\t\tthrow SQLError.createSQLException(Messages.getString(\n\t\t\t\t\t\"LoadBalancingConnectionProxy.badValueForLoadBalanceEnableJMX\",\n\t\t\t\t\tnew Object[] { enableJMXAsString }),\n\t\t\t\t\tSQLError.SQL_STATE_ILLEGAL_ARGUMENT, null);\t\t\t\n\t\t}\n\t\t\n\t\tif(group != null){\n\t\t\tthis.connectionGroup = ConnectionGroupManager.getConnectionGroupInstance(group);\n\t\t\tif(enableJMX){\n\t\t\t\tConnectionGroupManager.registerJmx();\n\t\t\t}\n\t\t\tthis.connectionGroupProxyID = this.connectionGroup.registerConnectionProxy(this, hosts);\n\t\t\thosts = new ArrayList<String>(this.connectionGroup.getInitialHosts());\n\t\t}\n\t\t\n\t\tthis.hostList = hosts;\n\n\t\tint numHosts = this.hostList.size();\n\n\t\tthis.liveConnections = new HashMap<String, ConnectionImpl>(numHosts);\n\t\tthis.connectionsToHostsMap = new HashMap<ConnectionImpl, String>(numHosts);\n\t\tthis.responseTimes = new long[numHosts];\n\t\tthis.hostsToListIndexMap = new HashMap<String, Integer>(numHosts);\n\n\t\tthis.localProps = (Properties) props.clone();\n\t\tthis.localProps.remove(NonRegisteringDriver.HOST_PROPERTY_KEY);\n\t\tthis.localProps.remove(NonRegisteringDriver.PORT_PROPERTY_KEY);\n\n\t\tfor (int i = 0; i < numHosts; i++) {\n\t\t\tthis.hostsToListIndexMap.put(this.hostList.get(i), Integer.valueOf(i));\n\t\t\tthis.localProps.remove(NonRegisteringDriver.HOST_PROPERTY_KEY + \".\"\n\t\t\t\t\t+ (i + 1));\n\t\t\tthis.localProps.remove(NonRegisteringDriver.PORT_PROPERTY_KEY + \".\"\n\t\t\t\t\t+ (i + 1));\n\t\t}\n\n\t\tthis.localProps.remove(NonRegisteringDriver.NUM_HOSTS_PROPERTY_KEY);\n\t\tthis.localProps.setProperty(\"useLocalSessionState\", \"true\");\n\n\t\tString strategy = this.localProps.getProperty(\"loadBalanceStrategy\",\n\t\t\t\t\"random\");\n\t\t\n\t\tString lbExceptionChecker = this.localProps.getProperty(\"loadBalanceExceptionChecker\",\n\t\t\"com.mysql.jdbc.StandardLoadBalanceExceptionChecker\");\n\n\n\t\tString retriesAllDownAsString = this.localProps.getProperty(\n\t\t\t\t\"retriesAllDown\", \"120\");\n\n\t\ttry {\n\t\t\tthis.retriesAllDown = Integer.parseInt(retriesAllDownAsString);\n\t\t} catch (NumberFormatException nfe) {\n\t\t\tthrow SQLError.createSQLException(Messages.getString(\n\t\t\t\t\t\"LoadBalancingConnectionProxy.badValueForRetriesAllDown\",\n\t\t\t\t\tnew Object[] { retriesAllDownAsString }),\n\t\t\t\t\tSQLError.SQL_STATE_ILLEGAL_ARGUMENT, null);\n\t\t}\n\t\tString blacklistTimeoutAsString = this.localProps.getProperty(\n\t\t\t\tBLACKLIST_TIMEOUT_PROPERTY_KEY, \"0\");\n\n\t\ttry {\n\t\t\tthis.globalBlacklistTimeout = Integer\n\t\t\t\t\t.parseInt(blacklistTimeoutAsString);\n\t\t} catch (NumberFormatException nfe) {\n\t\t\tthrow SQLError\n\t\t\t\t\t.createSQLException(\n\t\t\t\t\t\t\tMessages\n\t\t\t\t\t\t\t\t\t.getString(\n\t\t\t\t\t\t\t\t\t\t\t\"LoadBalancingConnectionProxy.badValueForLoadBalanceBlacklistTimeout\",\n\t\t\t\t\t\t\t\t\t\t\tnew Object[] { retriesAllDownAsString }),\n\t\t\t\t\t\t\tSQLError.SQL_STATE_ILLEGAL_ARGUMENT, null);\n\t\t}\n\n\t\tif (\"random\".equals(strategy)) {\n\t\t\tthis.balancer = (BalanceStrategy) Util.loadExtensions(null, props,\n\t\t\t\t\t\"com.mysql.jdbc.RandomBalanceStrategy\",\n\t\t\t\t\t\"InvalidLoadBalanceStrategy\", null).get(0);\n\t\t} else if (\"bestResponseTime\".equals(strategy)) {\n\t\t\tthis.balancer = (BalanceStrategy) Util.loadExtensions(null, props,\n\t\t\t\t\t\"com.mysql.jdbc.BestResponseTimeBalanceStrategy\",\n\t\t\t\t\t\"InvalidLoadBalanceStrategy\", null).get(0);\n\t\t} else {\n\t\t\tthis.balancer = (BalanceStrategy) Util.loadExtensions(null, props,\n\t\t\t\t\tstrategy, \"InvalidLoadBalanceStrategy\", null).get(0);\n\t\t}\n\n\t\tString autoCommitSwapThresholdAsString = props.getProperty(\"loadBalanceAutoCommitStatementThreshold\",\n\t\t\"0\");\n\t\ttry {\n\t\t\tthis.autoCommitSwapThreshold  = Integer.parseInt(autoCommitSwapThresholdAsString);\n\t\t} catch (NumberFormatException nfe) {\n\t\t\tthrow SQLError.createSQLException(Messages.getString(\n\t\t\t\t\t\"LoadBalancingConnectionProxy.badValueForLoadBalanceAutoCommitStatementThreshold\",\n\t\t\t\t\tnew Object[] { autoCommitSwapThresholdAsString }),\n\t\t\t\t\tSQLError.SQL_STATE_ILLEGAL_ARGUMENT, null);\n\t\t}\n\t\t\n\t\tString autoCommitSwapRegex = props.getProperty(\"loadBalanceAutoCommitStatementRegex\",\"\");\n\t\tif(!(\"\".equals(autoCommitSwapRegex))){\n\t\t\ttry{\n\t\t\t\t\"\".matches(autoCommitSwapRegex);\n\t\t\t} catch (Exception e){\n\t\t\t\tthrow SQLError.createSQLException(Messages.getString(\n\t\t\t\t\t\t\"LoadBalancingConnectionProxy.badValueForLoadBalanceAutoCommitStatementRegex\",\n\t\t\t\t\t\tnew Object[] { autoCommitSwapRegex }),\n\t\t\t\t\t\tSQLError.SQL_STATE_ILLEGAL_ARGUMENT, null);\n\t\t\t}\n\t\t}\n\t\t\n\t\tif(this.autoCommitSwapThreshold > 0){\n\t\t\tString statementInterceptors = this.localProps.getProperty(\"statementInterceptors\");\n\t\t\tif(statementInterceptors == null){\n\t\t\t\tthis.localProps.setProperty(\"statementInterceptors\", \"com.mysql.jdbc.LoadBalancedAutoCommitInterceptor\");\n\t\t\t} else if(statementInterceptors.length() > 0){\n\t\t\t\tthis.localProps.setProperty(\"statementInterceptors\", statementInterceptors + \",com.mysql.jdbc.LoadBalancedAutoCommitInterceptor\");\n\t\t\t}\n\t\t\tprops.setProperty(\"statementInterceptors\", this.localProps.getProperty(\"statementInterceptors\"));\n\t\t\t\n\t\t}\n\t\tthis.balancer.init(null, props);\n\t\t\n\n\t\tthis.exceptionChecker = (LoadBalanceExceptionChecker) Util.loadExtensions(null, props,\n\t\t\t\tlbExceptionChecker, \"InvalidLoadBalanceExceptionChecker\", null).get(0);\n\t\tthis.exceptionChecker.init(null, props);\n\n\t\tif(Util.isJdbc4()  || JDBC_4_LB_CONNECTION_CTOR != null){\n\t\t\tthisAsConnection =  (MySQLConnection) Util.handleNewInstance(JDBC_4_LB_CONNECTION_CTOR,\n\t\t\t\t\tnew Object[] {this}, null);\n\t\t}else{\n\t\t\tthisAsConnection = new LoadBalancedMySQLConnection(this);\n\t\t}\n\t\tpickNewConnection();\n\t\t\n\t\t\n\t}\n\n\t\n\tpublic synchronized ConnectionImpl createConnectionForHost(\n\t\t\tString hostPortSpec) throws SQLException {\n\t\tProperties connProps = (Properties) this.localProps.clone();\n\n\t\tString[] hostPortPair = NonRegisteringDriver\n\t\t\t\t.parseHostPortPair(hostPortSpec);\n\t\tString hostName = hostPortPair[NonRegisteringDriver.HOST_NAME_INDEX];\n\t\tString portNumber = hostPortPair[NonRegisteringDriver.PORT_NUMBER_INDEX];\n\t\tString dbName = connProps\n\t\t\t\t.getProperty(NonRegisteringDriver.DBNAME_PROPERTY_KEY);\n\n\t\tif (hostName == null) {\n\t\t\tthrow new SQLException(\n\t\t\t\t\t\"Could not find a hostname to start a connection to\");\n\t\t}\n\t\tif (portNumber == null) {\n\t\t\tportNumber = \"3306\";\n\t\t}\n\n\t\tconnProps.setProperty(NonRegisteringDriver.HOST_PROPERTY_KEY, hostName);\n\t\tconnProps.setProperty(NonRegisteringDriver.PORT_PROPERTY_KEY,\n\t\t\t\tportNumber);\n\t\tconnProps.setProperty(NonRegisteringDriver.HOST_PROPERTY_KEY + \".1\",\n\t\t\t\thostName);\n\t\tconnProps.setProperty(NonRegisteringDriver.PORT_PROPERTY_KEY + \".1\",\n\t\t\t\tportNumber);\n\t\tconnProps.setProperty(NonRegisteringDriver.NUM_HOSTS_PROPERTY_KEY, \"1\");\n\t\tconnProps.setProperty(\"roundRobinLoadBalance\", \"false\"); \n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n\n\t\tConnectionImpl conn = (ConnectionImpl) ConnectionImpl.getInstance(\n\t\t\t\thostName, Integer.parseInt(portNumber), connProps, dbName,\n\t\t\t\t\"jdbc:mysql://\" + hostName + \":\" + portNumber + \"/\");\n\t\t\n\t\t\n\n\t\tthis.liveConnections.put(hostPortSpec, conn);\n\t\tthis.connectionsToHostsMap.put(conn, hostPortSpec);\n\t\t\n\n\t\tthis.activePhysicalConnections++;\n\t\tthis.totalPhysicalConnections++;\n\n\t\tconn.setProxy(this.thisAsConnection);\n\n\t\treturn conn;\n\t}\n\n\t\n\tvoid dealWithInvocationException(InvocationTargetException e)\n\t\t\tthrows SQLException, Throwable, InvocationTargetException {\n\t\tThrowable t = e.getTargetException();\n\n\t\tif (t != null) {\n\t\t\tif (t instanceof SQLException && shouldExceptionTriggerFailover((SQLException) t )) {\n\t\t\t\tinvalidateCurrentConnection();\n\t\t\t\tpickNewConnection();\n\t\t\t}\n\n\t\t\tthrow t;\n\t\t}\n\n\t\tthrow e;\n\t}\n\n\t\n\tsynchronized void invalidateCurrentConnection() throws SQLException {\n\t\ttry {\n\t\t\tif (!this.currentConn.isClosed()) {\n\t\t\t\tthis.currentConn.close();\n\t\t\t}\n\n\t\t} finally {\n\t\t\t\n\t\t\tif (this.isGlobalBlacklistEnabled()) {\n\t\t\t\tthis.addToGlobalBlacklist(this.connectionsToHostsMap\n\t\t\t\t\t\t.get(this.currentConn));\n\n\t\t\t}\n\t\t\t\n\t\t\tthis.liveConnections.remove(this.connectionsToHostsMap\n\t\t\t\t\t.get(this.currentConn));\n\t\t\tObject mappedHost = this.connectionsToHostsMap\n\t\t\t\t\t.remove(this.currentConn);\n\t\t\tif (mappedHost != null\n\t\t\t\t\t&& this.hostsToListIndexMap.containsKey(mappedHost)) {\n\t\t\t\tint hostIndex = (this.hostsToListIndexMap\n\t\t\t\t\t\t.get(mappedHost)).intValue();\n\t\t\t\t\n\t\t\t\tsynchronized (this.responseTimes) {\n\t\t\t\t\tthis.responseTimes[hostIndex] = 0;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\n\tprivate void closeAllConnections() {\n\t\tsynchronized (this) {\n\t\t\t\n\t\t\tIterator<ConnectionImpl> allConnections = this.liveConnections.values().iterator();\n\n\t\t\twhile (allConnections.hasNext()) {\n\t\t\t\ttry {\n\t\t\t\t\tthis.activePhysicalConnections--;\n\t\t\t\t\tallConnections.next().close();\n\t\t\t\t} catch (SQLException e) {\n\t\t\t\t}\n\t\t\t}\n\n\t\t\tif (!this.isClosed) {\n\t\t\t\tthis.balancer.destroy();\n\t\t\t\tif(this.connectionGroup != null){\n\t\t\t\t\tthis.connectionGroup.closeConnectionProxy(this);\n\t\t\t\t}\n\t\t\t}\n\n\t\t\tthis.liveConnections.clear();\n\t\t\tthis.connectionsToHostsMap.clear();\n\t\t}\n\n\t}\n\t\n\t\t\n\tpublic Object invoke(Object proxy, Method method, Object[] args) throws Throwable {\n\t\treturn this.invoke(proxy, method, args, true);\n\t}\n\n\t\n\tpublic synchronized Object invoke(Object proxy, Method method, Object[] args, boolean swapAtTransactionBoundary)\n\t\t\tthrows Throwable {\n\n\t\tString methodName = method.getName();\n\t\t\n\t\tif(\"getLoadBalanceSafeProxy\".equals(methodName)){\n\t\t\treturn this.currentConn;\n\t\t}\n\n\t\tif (\"equals\".equals(methodName) && args.length == 1) {\n\t\t\tif (args[0] instanceof Proxy) {\n\t\t\t\treturn Boolean.valueOf((((Proxy) args[0]).equals(this)));\n\t\t\t}\n\t\t\treturn Boolean.valueOf(this.equals(args[0]));\n\t\t}\n\n\t\tif (\"hashCode\".equals(methodName)) {\n\t\t\treturn Integer.valueOf(this.hashCode());\n\t\t}\n\n\t\tif (\"close\".equals(methodName)) {\n\t\t\tcloseAllConnections();\n\n\t\t\tthis.isClosed = true;\n\t\t\tthis.closedReason = \"Connection explicitly closed.\";\n\n\t\t\treturn null;\n\t\t}\n\n\t\tif (\"isClosed\".equals(methodName)) {\n\t\t\treturn Boolean.valueOf(this.isClosed);\n\t\t}\n\n\t\tif (this.isClosed) {\n\t\t\tString reason = \"No operations allowed after connection closed.\";\n\t\t\tif(this.closedReason != null){\n\t\t\t\treason += (\"  \" + this.closedReason);\n\t\t\t}\n\t\t\tthrow SQLError.createSQLException(\n\t\t\t\t\treason,\n\t\t\t\t\tSQLError.SQL_STATE_CONNECTION_NOT_OPEN, null );\n\t\t}\n\n\t\tif (!inTransaction) {\n\t\t\tthis.inTransaction = true;\n\t\t\tthis.transactionStartTime = getLocalTimeBestResolution();\n\t\t\tthis.transactionCount++;\n\t\t}\n\n\t\tObject result = null;\n\n\t\ttry {\n\t\t\tthis.lastUsed = System.currentTimeMillis();\n\t\t\tresult = method.invoke(thisAsConnection, args);\n\n\t\t\tif (result != null) {\n\t\t\t\tif (result instanceof com.mysql.jdbc.Statement) {\n\t\t\t\t\t((com.mysql.jdbc.Statement) result).setPingTarget(this);\n\t\t\t\t}\n\n\t\t\t\tresult = proxyIfInterfaceIsJdbc(result, result.getClass());\n\t\t\t}\n\t\t} catch (InvocationTargetException e) {\n\t\t\tdealWithInvocationException(e);\n\t\t} finally {\n\t\t\tif (swapAtTransactionBoundary && (\"commit\".equals(methodName) || \"rollback\".equals(methodName))) {\n\t\t\t\tthis.inTransaction = false;\n\n\t\t\t\t\n\t\t\t\tString host = this.connectionsToHostsMap.get(this.currentConn);\n\t\t\t\t\n\t\t\t\t\n\t\t\t\t\n\t\t\t\tif (host != null) {\n\t\t\t\t\tsynchronized (this.responseTimes) {\n\t\t\t\t\t\tint hostIndex = (this.hostsToListIndexMap\n\t\t\t\t\t\t\t\t.get(host)).intValue();\n\n\t\t\t\t\t\tif(hostIndex < this.responseTimes.length){\n\t\t\t\t\t\t\tthis.responseTimes[hostIndex] = getLocalTimeBestResolution()\n\t\t\t\t\t\t\t\t\t- this.transactionStartTime;\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tpickNewConnection();\n\t\t\t}\n\t\t}\n\n\t\treturn result;\n\t}\n\n\t\n\tprotected synchronized void pickNewConnection() throws SQLException {\n\t\tif (this.currentConn == null) { \n\t\t\tthis.currentConn = this.balancer.pickConnection(this, Collections\n\t\t\t\t\t.unmodifiableList(this.hostList), Collections\n\t\t\t\t\t.unmodifiableMap(this.liveConnections),\n\t\t\t\t\tthis.responseTimes.clone(), this.retriesAllDown);\n\t\t\treturn;\n\t\t}\n\t\t\n\t\tif(this.currentConn.isClosed()){\n\t\t\tinvalidateCurrentConnection();\n\t\t}\n\n\t\tint pingTimeout = this.currentConn.getLoadBalancePingTimeout();\n\t\tboolean pingBeforeReturn = this.currentConn.getLoadBalanceValidateConnectionOnSwapServer();\n\t\t\n\t\tfor(int hostsTried = 0, hostsToTry = this.hostList.size(); hostsTried <= hostsToTry; hostsTried++){\n\t\t\ttry{\n\t\t\t\tConnectionImpl newConn = this.balancer.pickConnection(\n\n\t\t\t\t\tthis, Collections.unmodifiableList(this.hostList), Collections\n\t\t\t\t\t\t\t.unmodifiableMap(this.liveConnections),\n\t\t\t\t\tthis.responseTimes.clone(), this.retriesAllDown);\n\t\t\n\t\t\t\tif (this.currentConn != null) {\n\t\t\t\t\tif(pingBeforeReturn){\n\t\t\t\t\t\tif(pingTimeout == 0){\n\t\t\t\t\t\t\tnewConn.ping();\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\tnewConn.pingInternal(true, pingTimeout);\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\t\n\t\t\t\t\tsyncSessionState(this.currentConn, newConn);\n\t\t\t\t}\n\t\t\t\t\n\t\t\t\tthis.currentConn = newConn;\n\t\t\t\treturn;\n\t\t\t} catch (SQLException e){\n\t\t\t\t\n\t\t\t\tif (shouldExceptionTriggerFailover(e)) {\n\t\t\t\t\t\n\t\t\t\t\t\n\t\t\t\t\tinvalidateCurrentConnection();\n\t\t\t\t}\n\t\t\t}\n\n\t\t}\n\t\t\n\t\tthis.isClosed = true;\n\t\tthis.closedReason = \"Connection closed after inability to pick valid new connection during fail-over.\";\n\n\t}\n\n\t\n\tObject proxyIfInterfaceIsJdbc(Object toProxy, Class clazz) {\n\t\t\n\t\tif(isInterfaceJdbc(clazz)){\n\t\t\t\n\t\tClass[] interfacesToProxy = getAllInterfacesToProxy(clazz);\n\t\t\n\t\treturn Proxy.newProxyInstance(toProxy.getClass()\n\t\t\t\t.getClassLoader(), interfacesToProxy,\n\t\t\t\tcreateConnectionProxy(toProxy));\n\t\t}\n\n\t\treturn toProxy;\n\t}\n\n\tprivate Map<Class, Class[]> allInterfacesToProxy = new HashMap<Class, Class[]>();\n\t\n\tprivate Class[] getAllInterfacesToProxy(Class clazz) {\n\t\tClass[] interfacesToProxy = (Class[]) this.allInterfacesToProxy.get(clazz);\n\t\t\n\t\tif (interfacesToProxy != null) {\n\t\t\treturn interfacesToProxy;\n\t\t}\n\t\t\n\t\tList<Class> interfaces = new LinkedList<Class>();\n\t\t\n\t\tClass superClass = clazz;\n\t\t\n\t\twhile (!(superClass.equals(Object.class))) {\n\t\t\tClass[] declared = superClass.getInterfaces();\n\t\t\t\n\t\t\tfor (int i = 0; i < declared.length; i++) {\n\t\t\t\tinterfaces.add(declared[i]);\n\t\t\t}\n\t\t\t\n\t\t\tsuperClass = superClass.getSuperclass();\n\t\t}\n\t\t\n\t\tinterfacesToProxy = new Class[interfaces.size()];\n\t\tinterfaces.toArray(interfacesToProxy);\n\t\t\n\t\tthis.allInterfacesToProxy.put(clazz, interfacesToProxy);\n\t\t\n\t\treturn interfacesToProxy;\n\t}\n\t\n\t\n\tprivate boolean isInterfaceJdbc(Class clazz){\n\t\tif(this.jdbcInterfacesForProxyCache.containsKey(clazz)){\n\t\t\treturn (this.jdbcInterfacesForProxyCache.get(clazz)).booleanValue();\n\t\t}\n\t\t\n\t\tClass[] interfaces = clazz.getInterfaces();\n\n\t\tfor (int i = 0; i < interfaces.length; i++) {\n\t\t\tString packageName = interfaces[i].getPackage().getName();\n\n\t\t\tif (\"java.sql\".equals(packageName)\n\t\t\t\t\t|| \"javax.sql\".equals(packageName)\n\t\t\t\t\t|| \"com.mysql.jdbc\".equals(packageName)) {\n\t\t\t\tthis.jdbcInterfacesForProxyCache.put(clazz, Boolean.valueOf(true));\n\t\t\t\t\n\t\t\t\treturn true;\n\t\t\t}\n\n\t\t\tif(isInterfaceJdbc(interfaces[i])){\n\t\t\t\tthis.jdbcInterfacesForProxyCache.put(clazz, Boolean.valueOf(true));\n\t\t\t\t\n\t\t\t\treturn true;\n\t\t\t}\n\t\t}\n\n\t\tthis.jdbcInterfacesForProxyCache.put(clazz, Boolean.valueOf(false));\n\t\treturn false;\n\t\t\n\t}\n\n\tprotected ConnectionErrorFiringInvocationHandler createConnectionProxy(\n\t\t\tObject toProxy) {\n\t\treturn new ConnectionErrorFiringInvocationHandler(toProxy);\n\t}\n\n\t\n\tprivate static long getLocalTimeBestResolution() {\n\t\tif (getLocalTimeMethod != null) {\n\t\t\ttry {\n\t\t\t\treturn ((Long) getLocalTimeMethod.invoke(null, (Object[])null))\n\t\t\t\t\t\t.longValue();\n\t\t\t} catch (IllegalArgumentException e) {\n\t\t\t\t\n\t\t\t} catch (IllegalAccessException e) {\n\t\t\t\t\n\t\t\t} catch (InvocationTargetException e) {\n\t\t\t\t\n\t\t\t}\n\t\t}\n\n\t\treturn System.currentTimeMillis();\n\t}\n\n\tpublic synchronized void doPing() throws SQLException {\n\t\tSQLException se = null;\n\t\tboolean foundHost = false;\n\t\tint pingTimeout = this.currentConn.getLoadBalancePingTimeout();\n\t\tsynchronized (this) {\n\t\t\tfor (Iterator<String> i = this.hostList.iterator(); i.hasNext();) {\n\t\t\t\tString host = i.next();\n\t\t\t\tConnectionImpl conn = this.liveConnections.get(host);\n\t\t\t\tif (conn == null) {\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n\t\t\t\ttry {\n\t\t\t\t\tif(pingTimeout == 0){\n\t\t\t\t\t\tconn.ping();\n\t\t\t\t\t} else {\n\t\t\t\t\t\tconn.pingInternal(true, pingTimeout);\n\t\t\t\t\t}\n\t\t\t\t\tfoundHost = true;\n\t\t\t\t} catch (SQLException e) {\n\t\t\t\t\tthis.activePhysicalConnections--;\n\t\t\t\t\t\n\t\t\t\t\t\n\t\t\t\t\tif (host.equals(this.connectionsToHostsMap\n\t\t\t\t\t\t\t.get(this.currentConn))) {\n\t\t\t\t\t\t\n\t\t\t\t\t\t\n\t\t\t\t\t\tcloseAllConnections();\n\t\t\t\t\t\tthis.isClosed = true;\n\t\t\t\t\t\tthis.closedReason = \"Connection closed because ping of current connection failed.\";\n\t\t\t\t\t\tthrow e;\n\t\t\t\t\t}\n\n\t\t\t\t\t\n\t\t\t\t\t\n\t\t\t\t\tif (e\n\t\t\t\t\t\t\t.getMessage()\n\t\t\t\t\t\t\t.equals(\n\t\t\t\t\t\t\t\t\tMessages\n\t\t\t\t\t\t\t\t\t\t\t.getString(\"Connection.exceededConnectionLifetime\"))) {\n\t\t\t\t\t\t\n\t\t\t\t\t\tif (se == null) {\n\t\t\t\t\t\t\tse = e;\n\t\t\t\t\t\t}\n\t\t\t\t\t} else {\n\t\t\t\t\t\t\n\t\t\t\t\t\tse = e;\n\t\t\t\t\t\tif (this.isGlobalBlacklistEnabled()) {\n\t\t\t\t\t\t\tthis.addToGlobalBlacklist(host);\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\t\n\t\t\t\t\tthis.liveConnections.remove(this.connectionsToHostsMap\n\t\t\t\t\t\t\t.get(conn));\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\t\n\t\tif (!foundHost) {\n\t\t\tcloseAllConnections();\n\t\t\tthis.isClosed = true;\n\t\t\tthis.closedReason = \"Connection closed due to inability to ping any active connections.\";\n\t\t\t\n\t\t\tif (se != null) {\n\t\t\t\tthrow se;\n\t\t\t}\n\t\t\t\n\t\t\t\n\t\t\t((ConnectionImpl) this.currentConn)\n\t\t\t\t\t.throwConnectionClosedException();\n\t\t}\n\t}\n\n\tpublic void addToGlobalBlacklist(String host, long timeout) {\n\t\tif (this.isGlobalBlacklistEnabled()) {\n\t\t\tsynchronized (globalBlacklist) {\n\t\t\t\tglobalBlacklist.put(host, Long.valueOf(timeout));\n\t\t\t}\n\t\t}\n\t}\n\t\n\tpublic void addToGlobalBlacklist(String host){\n\t\taddToGlobalBlacklist(host, System.currentTimeMillis()\n\t\t\t\t\t\t+ this.globalBlacklistTimeout);\n\t\t\n\t}\n\n\tpublic boolean isGlobalBlacklistEnabled() {\n\t\treturn (this.globalBlacklistTimeout > 0);\n\t}\n\n\tpublic synchronized Map<String, Long> getGlobalBlacklist() {\n\t\tif (!this.isGlobalBlacklistEnabled()) {\n\t\t\tString localHostToRemove = this.hostToRemove;\n\t\t\t\n\t\t\tif(hostToRemove != null){\n\t\t\t\tHashMap<String, Long> fakedBlacklist = new HashMap<String, Long>();\n\t\t\t\tfakedBlacklist.put(localHostToRemove, Long.valueOf(System.currentTimeMillis() + 5000));\n\t\t\t\treturn fakedBlacklist;\n\t\t\t}\n\t\t\t\n\t\t\treturn new HashMap<String, Long>(1);\n\t\t}\n\n\t\t\n\t\tMap<String, Long> blacklistClone = new HashMap<String, Long>(globalBlacklist.size());\n\t\t\n\t\t\n\t\tsynchronized (globalBlacklist) {\n\t\t\tblacklistClone.putAll(globalBlacklist);\n\t\t}\n\t\tSet<String> keys = blacklistClone.keySet();\n\n\t\t\n\t\tkeys.retainAll(this.hostList);\n\t\tif (keys.size() == this.hostList.size()) {\n\t\t\t\n\t\t\t\n\t\t\t\n\t\t\t\n\t\t\t\n\t\t\treturn new HashMap<String, Long>(1);\n\t\t}\n\n\t\t\n\t\tfor (Iterator<String> i = keys.iterator(); i.hasNext();) {\n\t\t\tString host = i.next();\n\t\t\t\n\t\t\t\n\t\t\tLong timeout = globalBlacklist.get(host);\n\t\t\tif (timeout != null\n\t\t\t\t\t&& timeout.longValue() < System.currentTimeMillis()) {\n\t\t\t\t\n\t\t\t\tsynchronized (globalBlacklist) {\n\t\t\t\t\tglobalBlacklist.remove(host);\n\t\t\t\t}\n\t\t\t\ti.remove();\n\t\t\t}\n\n\t\t}\n\t\t\n\t\treturn blacklistClone;\n\t}\n\n\tpublic boolean shouldExceptionTriggerFailover(SQLException ex){\n\t\treturn this.exceptionChecker.shouldExceptionTriggerFailover(ex);\n\t\t\n\t}\n\t\n\tpublic void removeHostWhenNotInUse(String host)\n\t\t\tthrows SQLException {\n\t\tint timeBetweenChecks = 1000;\n\t\tlong timeBeforeHardFail = 15000;\n\t\t\n\t\tsynchronized (this) {\n\t\t\taddToGlobalBlacklist(host, timeBeforeHardFail + 1000);\n\t\t\t\n\t\t\tlong cur = System.currentTimeMillis();\n\t\t\t\n\t\t\twhile (System.currentTimeMillis() - timeBeforeHardFail < cur) {\n\t\n\t\t\t\tthis.hostToRemove = host;\n\t\t\t\t\n\t\t\t\tif (!host.equals(this.currentConn.getHost())) {\n\t\t\t\t\tremoveHost(host);\n\t\t\t\t\treturn;\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\t\n\t\ttry {\n\t\t\tThread.sleep(timeBetweenChecks);\n\t\t} catch (InterruptedException e) {\n\t\t\t\n\t\t}\n\n\t\tremoveHost(host);\n\t}\n\t\n\tpublic synchronized void removeHost(String host) throws SQLException {\n\n\t\tif (this.connectionGroup != null) {\n\t\t\tif (this.connectionGroup.getInitialHosts().size() == 1\n\t\t\t\t\t&& this.connectionGroup.getInitialHosts().contains(host)) {\n\t\t\t\tthrow SQLError.createSQLException(\n\t\t\t\t\t\t\"Cannot remove only configured host.\", null);\n\t\t\t}\n\n\t\t\tthis.hostToRemove = host;\n\t\t\t\n\t\t\tif (host.equals(this.currentConn.getHost())) {\n\t\t\t\tcloseAllConnections();\n\t\t\t} else {\n\t\t\t\tthis.connectionsToHostsMap.remove(this.liveConnections\n\t\t\t\t\t\t.remove(host));\n\t\t\t\tInteger idx = this.hostsToListIndexMap.remove(host);\n\t\t\t\tlong[] newResponseTimes = new long[this.responseTimes.length - 1];\n\t\t\t\tint newIdx = 0;\n\t\t\t\tfor (Iterator<String> i = this.hostList.iterator(); i.hasNext(); newIdx++) {\n\t\t\t\t\tString copyHost = i.next();\n\t\t\t\t\tif (idx != null\n\t\t\t\t\t\t\t&& idx.intValue() < this.responseTimes.length) {\n\t\t\t\t\t\tnewResponseTimes[newIdx] = this.responseTimes[idx\n\t\t\t\t\t\t\t\t.intValue()];\n\t\t\t\t\t\tthis.hostsToListIndexMap.put(copyHost,\n\t\t\t\t\t\t\t\tInteger.valueOf(newIdx));\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tthis.responseTimes = newResponseTimes;\n\t\t\t}\n\t\t}\n\n\t}\n\n\tpublic synchronized boolean addHost(String host) {\n\n\t\tif (this.hostsToListIndexMap.containsKey(host)) {\n\t\t\treturn false;\n\t\t}\n\t\t\n\t\tlong[] newResponseTimes = new long[this.responseTimes.length + 1];\n\t\t\n\t\tfor (int i = 0; i < this.responseTimes.length; i++) {\n\t\t\tnewResponseTimes[i] = this.responseTimes[i];\n\t\t}\n\t\t\n\t\tthis.responseTimes = newResponseTimes;\n\t\tthis.hostList.add(host);\n\t\tthis.hostsToListIndexMap.put(host,\n\t\t\t\tInteger.valueOf(this.responseTimes.length - 1));\n\t\t\n\t\treturn true;\n\t}\n\t\n\tpublic synchronized long getLastUsed(){\n\t\treturn this.lastUsed;\n\t}\n\t\n\tpublic synchronized boolean inTransaction(){\n\t\treturn this.inTransaction;\n\t}\n\t\n\tpublic synchronized long getTransactionCount(){\n\t\treturn this.transactionCount;\n\t}\n\t\n\tpublic synchronized long getActivePhysicalConnectionCount(){\n\t\treturn this.activePhysicalConnections;\n\t}\n\t\n\tpublic synchronized long getTotalPhysicalConnectionCount(){\n\t\treturn this.totalPhysicalConnections;\n\t}\n\t\n\tpublic synchronized long getConnectionGroupProxyID(){\n\t\treturn this.connectionGroupProxyID;\n\t}\n\t\n\tpublic synchronized String getCurrentActiveHost() {\n\t\tMySQLConnection c = this.currentConn;\n\t\tif(c != null){\n\t\t\tObject o = this.connectionsToHostsMap.get(c);\n\t\t\tif(o != null){\n\t\t\t\treturn o.toString();\n\t\t\t}\n\t\t}\n\t\treturn null;\n\t}\n\t\n\tpublic synchronized long getCurrentTransactionDuration(){\n\n\t\tif (this.inTransaction && this.transactionStartTime > 0) {\n\t\t\treturn getLocalTimeBestResolution() - this.transactionStartTime;\n\t\t}\n\t\t\n\t\treturn 0;\n\t}\n\t\n\tprotected void syncSessionState(Connection initial, Connection target)\n\t\t\tthrows SQLException {\n\t\tif (initial == null || target == null) {\n\t\t\treturn;\n\t\t}\n\t\ttarget.setAutoCommit(initial.getAutoCommit());\n\t\ttarget.setCatalog(initial.getCatalog());\n\t\ttarget.setTransactionIsolation(initial.getTransactionIsolation());\n\t\ttarget.setReadOnly(initial.isReadOnly());\n\n\t}\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T03:32:32.889577"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.6263555288314819,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0004665409214794636,
+      "Adapter": 0.0005371195147745311,
+      "Builder": 0.0006476161652244627,
+      "Decorator": 0.0006303488044068217,
+      "Facade": 0.004175219219177961,
+      "FactoryMethod": 0.0002307070535607636,
+      "Memento": 0.000891159928869456,
+      "None": 0.3231828510761261,
+      "Observer": 0.000226896459935233,
+      "Prototype": 0.007756774313747883,
+      "Proxy": 0.6263555288314819,
+      "Singleton": 0.031529009342193604,
+      "Visitor": 0.00337029667571187
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcom",
+      "mysql",
+      "jdbc",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Constructor",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Invocation",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Invocation",
+      "Target",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Proxy",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "sql",
+      "SQL",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Linked",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Properties",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠLoad",
+      "B",
+      "alancing",
+      "Connection",
+      "Proxy",
+      "Ġimplements",
+      "ĠIn",
+      "vocation",
+      "Handler",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ping",
+      "Target",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "ĠMethod",
+      "Ġget",
+      "Local",
+      "Time",
+      "Method",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġlong",
+      "Ġtotal",
+      "Physical",
+      "Connections",
+      "Ġ0",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġlong",
+      "Ġactive",
+      "Physical",
+      "Connections",
+      "Ġ0",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠString",
+      "Ġhost",
+      "ToRemove",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġlong",
+      "Ġlast",
+      "Used",
+      "Ġ0",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġlong",
+      "Ġtransaction",
+      "Count",
+      "Ġ0",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠConnection",
+      "Group",
+      "Ġconnection",
+      "Group",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠString",
+      "Ġclosed",
+      "Reason",
+      "Ġnull",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠBLACK",
+      "LIST",
+      "TIMEOUT",
+      "PROPERTY",
+      "KEY",
+      "load",
+      "Balance",
+      "Black",
+      "list",
+      "Timeout",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "static",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "try",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "getLocal",
+      "Time",
+      "Method",
+      "ĠSystem",
+      "class",
+      "get",
+      "Method",
+      "nano",
+      "Time",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "new",
+      "ĠClass",
+      "0",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ġcatch",
+      "Security",
+      "Exception",
+      "Ġe",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ġcatch",
+      "NoSuch",
+      "Method",
+      "Exception",
+      "Ġe",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "protected",
+      "Ġclass",
+      "ĠConnectionError",
+      "F",
+      "iring",
+      "Invocation",
+      "Handler",
+      "Ġimplements",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Invocation",
+      "Handler",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Object",
+      "Ġinvoke",
+      "On",
+      "Ġnull",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "public",
+      "ĠConnectionError",
+      "F",
+      "iring",
+      "Invocation",
+      "Handler",
+      "Object",
+      "Ġto",
+      "Invoke",
+      "On",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "invoke",
+      "On",
+      "Ġto",
+      "Invoke",
+      "On",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "public",
+      "ĠObject",
+      "Ġinvoke",
+      "Object",
+      "Ġproxy",
+      "ĠMethod",
+      "Ġmethod",
+      "ĠObject",
+      "Ġargs",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "throws",
+      "ĠThrow",
+      "able",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Object",
+      "Ġresult",
+      "Ġnull",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "try",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "result",
+      "Ġmethod",
+      "invoke",
+      "invoke",
+      "On",
+      "Ġargs",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "result",
+      "Ġnull",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "result",
+      "Ġproxy",
+      "If",
+      "Interface",
+      "Is",
+      "J",
+      "dbc",
+      "result",
+      "Ġresult",
+      "getClass",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "commysqljdbc",
+        "type": "identifier",
+        "shap_value": 1.2264600752989008
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javalangreflectConstructor",
+        "type": "syntax",
+        "shap_value": 0.36900400097367136
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.20783756403187845
+      },
+      {
+        "index": 5,
+        "token": "javalangreflectInvocationHandler",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javalangreflectInvocationTargetException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javalangreflectProxy",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javasqlSQLException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.06350139863709807
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": -0.17847820258661573
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "javautilLinkedList",
+        "type": "syntax",
+        "shap_value": 0.2704998658153931
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": -0.2418820907107646
+      },
+      {
+        "index": 32,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "LoadBalancingConnectionProxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "InvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "PingTarget",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "Method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "getLocalTimeMethod",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "totalPhysicalConnections",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": -0.09850413515827866
+      },
+      {
+        "index": 48,
+        "token": "activePhysicalConnections",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "hostToRemove",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "lastUsed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "transactionCount",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "ConnectionGroup",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "connectionGroup",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "closedReason",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "BLACKLISTTIMEOUTPROPERTYKEYloadBalanceBlacklistTimeout",
+        "type": "identifier",
+        "shap_value": -0.09850413515827866
+      },
+      {
+        "index": 75,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "try",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "getLocalTimeMethod",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "SystemclassgetMethodnanoTime",
+        "type": "identifier",
+        "shap_value": 0.45566880171316837
+      },
+      {
+        "index": 79,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "Class0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "catchSecurityException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "e",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "catchNoSuchMethodException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "e",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "ConnectionErrorFiringInvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "InvocationHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "invokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "ConnectionErrorFiringInvocationHandlerObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "toInvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "invokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "toInvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "invokeObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "proxy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "Method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "method",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "args",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "Throwable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "result",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "try",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "result",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "methodinvokeinvokeOn",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "args",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "ifresult",
+        "type": "identifier",
+        "shap_value": 0.10568428390912837
+      },
+      {
+        "index": 116,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "result",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "proxyIfInterfaceIsJdbcresult",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "resultgetClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "commysqljdbc",
+        "identifier",
+        1.2264600752989008
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectConstructor",
+        "syntax",
+        0.36900400097367136
+      ],
+      [
+        "import",
+        "syntax",
+        -0.20783756403187845
+      ],
+      [
+        "javalangreflectInvocationHandler",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectInvocationTargetException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectProxy",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javasqlSQLException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.06350139863709807
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        -0.17847820258661573
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilLinkedList",
+        "syntax",
+        0.2704998658153931
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        -0.2418820907107646
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "LoadBalancingConnectionProxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "InvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "PingTarget",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "Method",
+        "identifier",
+        0.0
+      ],
+      [
+        "getLocalTimeMethod",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "totalPhysicalConnections",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        -0.09850413515827866
+      ],
+      [
+        "activePhysicalConnections",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "hostToRemove",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastUsed",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "transactionCount",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ConnectionGroup",
+        "identifier",
+        0.0
+      ],
+      [
+        "connectionGroup",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "closedReason",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BLACKLISTTIMEOUTPROPERTYKEYloadBalanceBlacklistTimeout",
+        "identifier",
+        -0.09850413515827866
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "try",
+        "syntax",
+        0.0
+      ],
+      [
+        "getLocalTimeMethod",
+        "identifier",
+        0.0
+      ],
+      [
+        "SystemclassgetMethodnanoTime",
+        "identifier",
+        0.45566880171316837
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "Class0",
+        "identifier",
+        0.0
+      ],
+      [
+        "catchSecurityException",
+        "identifier",
+        0.0
+      ],
+      [
+        "e",
+        "identifier",
+        0.0
+      ],
+      [
+        "catchNoSuchMethodException",
+        "identifier",
+        0.0
+      ],
+      [
+        "e",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ConnectionErrorFiringInvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "InvocationHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "invokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "ConnectionErrorFiringInvocationHandlerObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "toInvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "invokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "toInvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "invokeObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxy",
+        "identifier",
+        0.0
+      ],
+      [
+        "Method",
+        "identifier",
+        0.0
+      ],
+      [
+        "method",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "args",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "Throwable",
+        "identifier",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "result",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "try",
+        "syntax",
+        0.0
+      ],
+      [
+        "result",
+        "identifier",
+        0.0
+      ],
+      [
+        "methodinvokeinvokeOn",
+        "identifier",
+        0.0
+      ],
+      [
+        "args",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifresult",
+        "identifier",
+        0.10568428390912837
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "result",
+        "identifier",
+        0.0
+      ],
+      [
+        "proxyIfInterfaceIsJdbcresult",
+        "identifier",
+        0.0
+      ],
+      [
+        "resultgetClass",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.6893090257629189,
+    "syntax_shap_sum": -0.023696727061374906,
+    "identifier_count": 57,
+    "syntax_count": 63,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      34,
+      36,
+      37,
+      40,
+      41,
+      44,
+      45,
+      48,
+      49,
+      52,
+      53,
+      56,
+      57,
+      60,
+      61,
+      63,
+      64,
+      65,
+      68,
+      69,
+      74,
+      77,
+      78,
+      80,
+      81,
+      82,
+      83,
+      84,
+      87,
+      89,
+      90,
+      91,
+      92,
+      94,
+      95,
+      96,
+      97,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      107,
+      108,
+      109,
+      110,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      35,
+      38,
+      39,
+      42,
+      43,
+      46,
+      47,
+      50,
+      51,
+      54,
+      55,
+      58,
+      59,
+      62,
+      66,
+      67,
+      70,
+      71,
+      72,
+      73,
+      75,
+      76,
+      79,
+      85,
+      86,
+      88,
+      93,
+      98,
+      106,
+      111
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.6263555288314819
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

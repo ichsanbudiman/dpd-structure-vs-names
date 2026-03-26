@@ -1,0 +1,1543 @@
+{
+  "sample_index": 288,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.core.resources;\n\n\nimport java.net.URI;\nimport java.util.Map;\nimport java.util.Map.Entry;\n\nimport org.eclipse.cdt.core.CCorePlugin;\nimport org.eclipse.cdt.core.CCorePreferenceConstants;\nimport org.eclipse.cdt.core.IMarkerGenerator;\nimport org.eclipse.cdt.core.ProblemMarkerInfo;\nimport org.eclipse.cdt.core.model.CoreModel;\nimport org.eclipse.cdt.core.model.ICModelMarker;\nimport org.eclipse.cdt.core.settings.model.ICConfigurationDescription;\nimport org.eclipse.cdt.core.settings.model.ICProjectDescription;\nimport org.eclipse.core.filesystem.URIUtil;\nimport org.eclipse.core.resources.IMarker;\nimport org.eclipse.core.resources.IProject;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.IncrementalProjectBuilder;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.Preferences;\nimport org.eclipse.core.runtime.jobs.ISchedulingRule;\nimport org.eclipse.osgi.util.NLS;\n\npublic abstract class ACBuilder extends IncrementalProjectBuilder implements IMarkerGenerator {\n\n\tprivate static final Preferences prefs = CCorePlugin.getDefault().getPluginPreferences();\n\n\tprivate static final String CONTENTS_CONFIGURATION_IDS = \"org.eclipse.cdt.make.core.configurationIds\"; \n\t \n\tprotected static final boolean DEBUG_EVENTS = false;\n\t\n\tpublic ACBuilder() {\n\t\tsuper();\n\t}\n\n\t@Override\n\tpublic void addMarker(IResource file, int lineNumber, String errorDesc, int severity, String errorVar) {\n\t\tProblemMarkerInfo problemMarkerInfo = new ProblemMarkerInfo(file, lineNumber, errorDesc, severity, errorVar, null);\n\t\taddMarker(problemMarkerInfo);\n\t}\n\n\t\t\n\t@Override\n\tpublic void addMarker(ProblemMarkerInfo problemMarkerInfo) {\n\t\ttry {\n\t\t\tIResource markerResource = problemMarkerInfo.file ;\n\t\t\tif (markerResource==null)  {\n\t\t\t\tmarkerResource = getProject();\n\t\t\t}\n\t\t\tIMarker[] cur = markerResource.findMarkers(ICModelMarker.C_MODEL_PROBLEM_MARKER, true, IResource.DEPTH_ONE);\n\t\t\t\n\t\t\tString externalLocation = null;\n\t\t\tif (problemMarkerInfo.externalPath != null && ! problemMarkerInfo.externalPath.isEmpty()) {\n\t\t\t\texternalLocation = problemMarkerInfo.externalPath.toOSString();\n\t\t\t}\n\t\t\tif ((cur != null) && (cur.length > 0)) {\n\t\t\t\tfor (IMarker element : cur) {\n\t\t\t\t\tint line = ((Integer) element.getAttribute(IMarker.LINE_NUMBER)).intValue();\n\t\t\t\t\tint sev = ((Integer) element.getAttribute(IMarker.SEVERITY)).intValue();\n\t\t\t\t\tString mesg = (String) element.getAttribute(IMarker.MESSAGE);\n\t\t\t\t\tString extloc = (String) element.getAttribute(ICModelMarker.C_MODEL_MARKER_EXTERNAL_LOCATION);\n\t\t\t\t\tif (line == problemMarkerInfo.lineNumber && sev == mapMarkerSeverity(problemMarkerInfo.severity) && mesg.equals(problemMarkerInfo.description)) {\n\t\t\t\t\t\tif (extloc==externalLocation || (extloc!=null && extloc.equals(externalLocation))) {\n\t\t\t\t\t\t\treturn;\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\n\t\t\tString type = problemMarkerInfo.getType();\n\t\t\tif (type == null)\n\t\t\t\ttype = ICModelMarker.C_MODEL_PROBLEM_MARKER;\n\n\t\t\tIMarker marker = markerResource.createMarker(type);\n\t\t\tmarker.setAttribute(IMarker.MESSAGE, problemMarkerInfo.description);\n\t\t\tmarker.setAttribute(IMarker.SEVERITY, mapMarkerSeverity(problemMarkerInfo.severity));\n\t\t\tmarker.setAttribute(IMarker.LINE_NUMBER, problemMarkerInfo.lineNumber);\n\t\t\tmarker.setAttribute(IMarker.CHAR_START, -1);\n\t\t\tmarker.setAttribute(IMarker.CHAR_END, -1);\n\t\t\tif (problemMarkerInfo.variableName != null) {\n\t\t\t\tmarker.setAttribute(ICModelMarker.C_MODEL_MARKER_VARIABLE, problemMarkerInfo.variableName);\n\t\t\t}\n\t\t\tif (externalLocation != null) {\n\t\t\t\tURI uri = URIUtil.toURI(externalLocation);\n\t\t\t\tif (uri.getScheme()!=null) {\n\t\t\t\t\tmarker.setAttribute(ICModelMarker.C_MODEL_MARKER_EXTERNAL_LOCATION, externalLocation);\n\t\t\t\t\tString locationText = NLS.bind(CCorePlugin.getResourceString(\"ACBuilder.ProblemsView.Location\"), \n\t\t\t\t\t\t\tproblemMarkerInfo.lineNumber, externalLocation);\n\t\t\t\t\tmarker.setAttribute(IMarker.LOCATION, locationText);\n\t\t\t\t}\n\t\t\t} else if (problemMarkerInfo.lineNumber==0){\n\t\t\t\tmarker.setAttribute(IMarker.LOCATION, \" \"); \n\t\t\t}\n\n\t\t\t\n\t\t\tMap<String, String> attributes = problemMarkerInfo.getAttributes();\n\t\t\tif (attributes != null){\n\t\t\t\tfor (Entry<String, String> entry : attributes.entrySet()) {\n\t\t\t\t\tmarker.setAttribute(entry.getKey(), entry.getValue());\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tcatch (CoreException e) {\n\t\t\tCCorePlugin.log(e.getStatus());\n\t\t}\n\n\t}\n\n\tint mapMarkerSeverity(int severity) {\n\t\tswitch (severity) {\n\t\t\tcase SEVERITY_ERROR_BUILD :\n\t\t\tcase SEVERITY_ERROR_RESOURCE :\n\t\t\t\treturn IMarker.SEVERITY_ERROR;\n\t\t\tcase SEVERITY_INFO :\n\t\t\t\treturn IMarker.SEVERITY_INFO;\n\t\t\tcase SEVERITY_WARNING :\n\t\t\t\treturn IMarker.SEVERITY_WARNING;\n\t\t}\n\t\treturn IMarker.SEVERITY_ERROR;\n\t}\n\n\tpublic static boolean needAllConfigBuild() {\n\t\treturn prefs.getBoolean(CCorePreferenceConstants.PREF_BUILD_ALL_CONFIGS);\n\t}\n\n\tpublic static void setAllConfigBuild(boolean enable) {\n\t\tprefs.setValue(CCorePreferenceConstants.PREF_BUILD_ALL_CONFIGS, enable);\n\t}\n\n\t\n\tpublic static boolean buildConfigResourceChanges() {\n\t\t\n\t\treturn prefs.getBoolean(CCorePreferenceConstants.PREF_BUILD_CONFIGS_RESOURCE_CHANGES);\n\t}\n\n\t\n\tpublic static void setBuildConfigResourceChanges(boolean enable) {\n\t\tprefs.setValue(CCorePreferenceConstants.PREF_BUILD_CONFIGS_RESOURCE_CHANGES, enable);\n\t}\n\n\t@SuppressWarnings(\"nls\")\n\tprivate static String kindToString(int kind) {\n\t\treturn (kind==IncrementalProjectBuilder.AUTO_BUILD ? \"AUTO_BUILD\"\n\t\t\t\t: kind==IncrementalProjectBuilder.CLEAN_BUILD ? \"CLEAN_BUILD\"\n\t\t\t\t: kind==IncrementalProjectBuilder.FULL_BUILD ? \"FULL_BUILD\"\n\t\t\t\t: kind==IncrementalProjectBuilder.INCREMENTAL_BUILD ? \"INCREMENTAL_BUILD\"\n\t\t\t\t: \"[unknown kind]\")+\"=\"+kind;\n\t}\n\n\t@SuppressWarnings(\"nls\")\n\tprivate String cfgIdToNames(String strIds) {\n\t\tIProject project = getProject();\n\t\tICProjectDescription prjDesc = CoreModel.getDefault().getProjectDescription(project, false);\n\t\tif (prjDesc==null)\n\t\t\treturn strIds;\n\n\t\tif (strIds==null)\n\t\t\treturn \"Active=\" + prjDesc.getActiveConfiguration().getName();\n\n\t\tString[] ids = strIds.split(\"\\\\|\");\n\t\tString names=\"\";\n\t\tfor (String id : ids) {\n\t\t\tICConfigurationDescription cfgDesc = prjDesc.getConfigurationById(id);\n\t\t\tString name;\n\t\t\tif (cfgDesc!=null)\n\t\t\t\tname = cfgDesc.getName();\n\t\t\telse\n\t\t\t\tname = id;\n\n\t\t\tif (names.length()>0)\n\t\t\t\tnames=names+\",\";\n\t\t\tnames = names + name;\n\t\t}\n\t\tif (names.equals(\"\"))\n\t\t\treturn strIds;\n\t\treturn names;\n\t}\n\n\t\n\t@SuppressWarnings(\"nls\")\n\tprotected void printEvent(int kind, Map<String, String> args) {\n\t\tif (DEBUG_EVENTS) {\n\t\t\tString ids = args!=null ? args.get(CONTENTS_CONFIGURATION_IDS) : null;\n\t\t\tSystem.out.println(\"t\"+Thread.currentThread().getId()+\": \"\n\t\t\t\t\t+ kindToString(kind)\n\t\t\t\t\t+ \", \" +  getProject()\n\t\t\t\t\t+ \"[\" + cfgIdToNames(ids) +\"]\"\n\t\t\t\t\t+ \", \" + this.getClass().getSimpleName()\n\t\t\t\t);\n\t\t}\n\t}\n\n\t@Override\n\t\n\tprotected void clean(IProgressMonitor monitor) throws CoreException {\n\t\tsuper.clean(monitor);\n\t\tif (DEBUG_EVENTS)\n\t\t\tprintEvent(IncrementalProjectBuilder.CLEAN_BUILD, null);\n\t}\n\n   \n\t@Override\n\t@SuppressWarnings(\"rawtypes\")\n\tpublic ISchedulingRule getRule(int trigger, Map args) {\n\t\treturn null;\n\t}\n\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-31T08:26:03.607282"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9227247834205627,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0020023530814796686,
+      "Adapter": 0.0034982154611498117,
+      "Builder": 0.9227247834205627,
+      "Decorator": 0.0023234724067151546,
+      "Facade": 0.03785063698887825,
+      "FactoryMethod": 0.0018043670570477843,
+      "Memento": 0.0008342334185726941,
+      "None": 0.012035861611366272,
+      "Observer": 0.0016282275319099426,
+      "Prototype": 0.0060228826478123665,
+      "Proxy": 0.003548893379047513,
+      "Singleton": 0.0017827359260991216,
+      "Visitor": 0.003943363204598427
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "resources",
+      "ĊĊ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Entry",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "CC",
+      "ore",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "CC",
+      "ore",
+      "Pre",
+      "ference",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "IM",
+      "ark",
+      "er",
+      "Gener",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "Problem",
+      "Mark",
+      "er",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Core",
+      "Model",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "IC",
+      "Model",
+      "Mark",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "settings",
+      "model",
+      "IC",
+      "Configuration",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "core",
+      "settings",
+      "model",
+      "IC",
+      "Project",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "files",
+      "ystem",
+      "URI",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IM",
+      "ark",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Incre",
+      "mental",
+      "Project",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Pref",
+      "erences",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "jobs",
+      "IS",
+      "ched",
+      "uling",
+      "Rule",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "os",
+      "gi",
+      "util",
+      "N",
+      "LS",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġabstract",
+      "Ġclass",
+      "ĠAC",
+      "Builder",
+      "Ġextends",
+      "ĠIncre",
+      "mental",
+      "Project",
+      "Builder",
+      "Ġimplements",
+      "ĠIM",
+      "ark",
+      "er",
+      "Gener",
+      "ator",
+      "ĊĊ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠPreferences",
+      "Ġpref",
+      "s",
+      "ĠCC",
+      "ore",
+      "Plugin",
+      "get",
+      "Default",
+      "get",
+      "Plugin",
+      "Pref",
+      "erences",
+      "ĊĊ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠCONT",
+      "ENTS",
+      "CON",
+      "FIG",
+      "UR",
+      "ATION",
+      "IDS",
+      "org",
+      "e",
+      "clipse",
+      "cd",
+      "t",
+      "make",
+      "core",
+      "config",
+      "uration",
+      "Id",
+      "s",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "protected",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġboolean",
+      "ĠDEBUG",
+      "EV",
+      "ENTS",
+      "Ġfalse",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "public",
+      "ĠAC",
+      "Builder",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "super",
+      "Ċ",
+      "ĉ",
+      "ĊĊ",
+      "ĉ",
+      "Override",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġadd",
+      "Mark",
+      "er",
+      "IR",
+      "es",
+      "ource",
+      "Ġfile",
+      "Ġint",
+      "Ġline",
+      "Number",
+      "ĠString",
+      "Ġerror",
+      "Desc",
+      "Ġint",
+      "Ġseverity",
+      "ĠString",
+      "Ġerror",
+      "Var",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Problem",
+      "Mark",
+      "er",
+      "Info",
+      "Ġproblem",
+      "Mark",
+      "er",
+      "Info",
+      "Ġnew",
+      "ĠProblem",
+      "Mark",
+      "er",
+      "Info",
+      "file",
+      "Ġline",
+      "Number",
+      "Ġerror",
+      "Desc",
+      "Ġseverity",
+      "Ġerror",
+      "Var",
+      "Ġnull"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtcoreresources",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilMapEntry",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsecdtcoreCCorePlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecdtcoreCCorePreferenceConstants",
+        "type": "identifier",
+        "shap_value": 1.0046448786701316
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecdtcoreIMarkerGenerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecdtcoreProblemMarkerInfo",
+        "type": "identifier",
+        "shap_value": 1.0443686483313546
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecdtcoremodelCoreModel",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecdtcoremodelICModelMarker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecdtcoresettingsmodelICConfigurationDescription",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecdtcoresettingsmodelICProjectDescription",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecorefilesystemURIUtil",
+        "type": "identifier",
+        "shap_value": 0.40952217547920267
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreresourcesIMarker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecoreresourcesIProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecoreruntimePreferences",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecoreruntimejobsISchedulingRule",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipseosgiutilNLS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "abstract",
+        "type": "syntax",
+        "shap_value": -0.18146619611713452
+      },
+      {
+        "index": 46,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "ACBuilder",
+        "type": "identifier",
+        "shap_value": -1.0010414292028957
+      },
+      {
+        "index": 48,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "IncrementalProjectBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "IMarkerGenerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "Preferences",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "prefs",
+        "type": "identifier",
+        "shap_value": -0.35025486368183767
+      },
+      {
+        "index": 57,
+        "token": "CCorePlugingetDefaultgetPluginPreferences",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "CONTENTSCONFIGURATIONIDSorgeclipsecdtmakecoreconfigurationIds",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "DEBUGEVENTS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": -0.10538702417274565
+      },
+      {
+        "index": 70,
+        "token": "ACBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "super",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "addMarkerIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "lineNumber",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "errorDesc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "severity",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.04332721912845845
+      },
+      {
+        "index": 84,
+        "token": "errorVar",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "ProblemMarkerInfo",
+        "type": "identifier",
+        "shap_value": 1.1241415758998445
+      },
+      {
+        "index": 86,
+        "token": "problemMarkerInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "ProblemMarkerInfofile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "lineNumber",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "errorDesc",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "severity",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "errorVar",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreresources",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMapEntry",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreCCorePlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreCCorePreferenceConstants",
+        "identifier",
+        1.0046448786701316
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreIMarkerGenerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreProblemMarkerInfo",
+        "identifier",
+        1.0443686483313546
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCoreModel",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelICModelMarker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoresettingsmodelICConfigurationDescription",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoresettingsmodelICProjectDescription",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemURIUtil",
+        "identifier",
+        0.40952217547920267
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIMarker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimePreferences",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimejobsISchedulingRule",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseosgiutilNLS",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "abstract",
+        "syntax",
+        -0.18146619611713452
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ACBuilder",
+        "identifier",
+        -1.0010414292028957
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "IncrementalProjectBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IMarkerGenerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Preferences",
+        "identifier",
+        0.0
+      ],
+      [
+        "prefs",
+        "identifier",
+        -0.35025486368183767
+      ],
+      [
+        "CCorePlugingetDefaultgetPluginPreferences",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "CONTENTSCONFIGURATIONIDSorgeclipsecdtmakecoreconfigurationIds",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "DEBUGEVENTS",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        -0.10538702417274565
+      ],
+      [
+        "ACBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "super",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "addMarkerIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "lineNumber",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "errorDesc",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "severity",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.04332721912845845
+      ],
+      [
+        "errorVar",
+        "identifier",
+        0.0
+      ],
+      [
+        "ProblemMarkerInfo",
+        "identifier",
+        1.1241415758998445
+      ],
+      [
+        "problemMarkerInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProblemMarkerInfofile",
+        "identifier",
+        0.0
+      ],
+      [
+        "lineNumber",
+        "identifier",
+        0.0
+      ],
+      [
+        "errorDesc",
+        "identifier",
+        0.0
+      ],
+      [
+        "severity",
+        "identifier",
+        0.0
+      ],
+      [
+        "errorVar",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.2313809854958,
+    "syntax_shap_sum": -0.2435260011614217,
+    "identifier_count": 45,
+    "syntax_count": 49,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      47,
+      49,
+      51,
+      55,
+      56,
+      57,
+      62,
+      67,
+      68,
+      70,
+      71,
+      72,
+      75,
+      76,
+      78,
+      80,
+      82,
+      84,
+      85,
+      86,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      45,
+      46,
+      48,
+      50,
+      52,
+      53,
+      54,
+      58,
+      59,
+      60,
+      61,
+      63,
+      64,
+      65,
+      66,
+      69,
+      73,
+      74,
+      77,
+      79,
+      81,
+      83,
+      87
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9227247834205627
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

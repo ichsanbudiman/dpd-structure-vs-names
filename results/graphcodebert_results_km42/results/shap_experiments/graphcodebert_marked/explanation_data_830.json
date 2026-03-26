@@ -1,0 +1,1505 @@
+{
+  "sample_index": 830,
+  "sample_metadata": {
+    "original_text": "package helma.framework.core;\n\nimport helma.objectmodel.db.DbMapping;\nimport helma.util.ResourceProperties;\nimport helma.util.WrappedMap;\nimport helma.framework.repository.Resource;\nimport helma.framework.repository.Repository;\nimport helma.framework.repository.ResourceTracker;\nimport helma.framework.repository.FileResource;\nimport helma.scripting.ScriptingEngine;\n\nimport java.io.*;\nimport java.util.*;\n\n\n[CLASS] public final class Prototype {\n    \n[VAR]     Application app;\n\n    \n[VAR]     String name;\n[VAR]     String lowerCaseName;\n\n    \n[VAR]     Resource[] resources;\n\n    \n[VAR]     long lastChecksum = -1;\n\n    \n[VAR]     volatile long lastCodeUpdate = 0;\n\n[VAR]     TreeSet code;\n[VAR]     TreeSet skins;\n\n[VAR]     HashMap trackers;\n\n[VAR]     TreeSet repositories;\n\n    \n    \n[VAR]     SkinMap skinMap;\n\n[VAR]     DbMapping dbmap;\n\n[VAR]     private Prototype parent;\n\n[VAR]     ResourceProperties props;\n\n    \n[METH]     public Prototype(String name, Repository repository, Application app, Map typeProps) {\n        \n        this.app = app;\n        this.name = name;\n[INVOKE]         repositories = new TreeSet(app.getResourceComparator());\n        if (repository != null) {\n[INVOKE]             repositories.add(repository);\n        }\n[INVOKE]         lowerCaseName = name.toLowerCase();\n\n        \n        props = new ResourceProperties(app);\n        if (typeProps != null) {\n[INVOKE]             props.putAll(typeProps);\n        } else if (repository != null) {\n[INVOKE]             props.addResource(repository.getResource(\"type.properties\"));\n[INVOKE]             props.addResource(repository.getResource(name + \".properties\"));\n        }\n\n        dbmap = new DbMapping(app, name, props);\n        \n        \n        \n\n[INVOKE]         code = new TreeSet(app.getResourceComparator());\n[INVOKE]         skins = new TreeSet(app.getResourceComparator());\n\n        trackers = new HashMap();\n\n        skinMap = new SkinMap();\n    }\n\n    \n[METH]     public Application getApplication() {\n        return app;\n    }\n\n    \n[METH]     public void addRepository(Repository repository, boolean update) throws IOException {\n[INVOKE]         if (!repositories.contains(repository)) {\n[INVOKE]             repositories.add(repository);\n[INVOKE]             props.addResource(repository.getResource(\"type.properties\"));\n[INVOKE]             props.addResource(repository.getResource(name + \".properties\"));\n            if (update) {\n[INVOKE] [VAR]                 RequestEvaluator eval = app.getCurrentRequestEvaluator();\n[VAR]                 ScriptingEngine engine = eval == null ? null : eval.scriptingEngine;\n[INVOKE] [VAR]                 Iterator it = repository.getAllResources().iterator();\n[INVOKE]                 while (it.hasNext()) {\n[INVOKE]                     checkResource((Resource) it.next(), engine);\n                }\n            }\n        }\n    }\n\n    \n[METH]     public synchronized void checkForUpdates() {\n[VAR]         boolean updatedResources = false;\n\n        \n[INVOKE]         for (Iterator i = trackers.values().iterator(); i.hasNext();) {\n[INVOKE] [VAR]             ResourceTracker tracker = (ResourceTracker) i.next();\n\n            try {\n[INVOKE]                 if (tracker.hasChanged()) {\n                    updatedResources = true;\n                    \n[INVOKE]                     tracker.markClean();\n                    \n[INVOKE]                     if (!tracker.getResource().exists()) {\n[INVOKE]                         i.remove();\n[INVOKE] [VAR]                         String name = tracker.getResource().getName();\n[INVOKE]                         if (name.endsWith(TypeManager.skinExtension)) {\n[INVOKE]                             skins.remove(tracker.getResource());\n                        } else {\n[INVOKE]                             code.remove(tracker.getResource());\n                        }\n                    }\n                }\n            } catch (IOException iox) {\n[INVOKE]                 iox.printStackTrace();\n            }\n        }\n\n        \n[INVOKE] [VAR]         Resource[] resources = getResources();\n\n        for (int i = 0; i < resources.length; i++) {\n[INVOKE]             updatedResources |= checkResource(resources[i], null);\n        }\n\n        if (updatedResources) {\n            \n[INVOKE]             lastCodeUpdate = System.currentTimeMillis();\n[INVOKE]             app.typemgr.setLastCodeUpdate(lastCodeUpdate);\n        }\n    }\n\n[METH]     private boolean checkResource(Resource res, ScriptingEngine engine) {\n[INVOKE] [VAR]         String name = res.getName();\n[VAR]         boolean updated = false;\n[INVOKE]         if (!trackers.containsKey(name)) {\n[INVOKE]             if (name.endsWith(TypeManager.templateExtension) ||\n[INVOKE]                     name.endsWith(TypeManager.scriptExtension) ||\n[INVOKE]                     name.endsWith(TypeManager.actionExtension) ||\n[INVOKE]                     name.endsWith(TypeManager.skinExtension)) {\n                updated = true;\n[INVOKE]                 if (name.endsWith(TypeManager.skinExtension)) {\n[INVOKE]                     skins.add(res);\n                } else {\n                    if (engine != null) {\n[INVOKE]                         engine.injectCodeResource(lowerCaseName, res);\n                    }\n[INVOKE]                     code.add(res);\n                }\n[INVOKE]                 trackers.put(res.getName(), new ResourceTracker(res));\n            }\n        }\n        return updated;\n    }\n\n    \n[METH]     public Resource[] getResources() {\n[INVOKE] [VAR]         long checksum = getRepositoryChecksum();\n        \n        if (checksum != lastChecksum) {\n[VAR]             ArrayList list = new ArrayList();\n[INVOKE] [VAR]             Iterator iterator = repositories.iterator();\n\n[INVOKE]             while (iterator.hasNext()) {\n                try {\n[INVOKE]                     list.addAll(((Repository) iterator.next()).getAllResources());\n                } catch (IOException iox) {\n[INVOKE]                     iox.printStackTrace();\n                }\n            }\n\n[INVOKE]             resources = (Resource[]) list.toArray(new Resource[list.size()]);\n            lastChecksum = checksum;\n        }\n        return resources;\n    }\n\n    \n[METH]     public Repository[] getRepositories() {\n[INVOKE]         return (Repository[]) repositories.toArray(new Repository[repositories.size()]);\n    }\n\n    \n[METH]     long getRepositoryChecksum() {\n[VAR]         long checksum = 0;\n[INVOKE] [VAR]         Iterator iterator = repositories.iterator();\n\n[INVOKE]         while (iterator.hasNext()) {\n            try {\n[INVOKE]                 checksum += ((Repository) iterator.next()).getChecksum();\n            } catch (IOException iox) {\n[INVOKE]                 iox.printStackTrace();\n            }\n        }\n\n        return checksum;\n    }\n\n    \n[METH]     public void setParentPrototype(Prototype parent) {\n        \n[INVOKE]         if (\"hopobject\".equals(lowerCaseName) || \"global\".equals(lowerCaseName)) {\n            return;\n        }\n\n        this.parent = parent;\n    }\n\n    \n[METH]     public Prototype getParentPrototype() {\n        return parent;\n    }\n\n    \n[METH]     public final boolean isInstanceOf(String pname) {\n[INVOKE]         if (name.equalsIgnoreCase(pname)) {\n            return true;\n        }\n\n        if (parent != null) {\n[INVOKE]             return parent.isInstanceOf(pname);\n        }\n\n        return false;\n    }\n\n    \n[METH]     public final void registerParents(Map handlers, Object obj) {\n\n[VAR]         Prototype p = parent;\n\n[INVOKE]         while ((p != null) && !\"hopobject\".equals(p.getLowerCaseName())) {\n[INVOKE] [VAR]             Object old = handlers.put(p.name, obj);\n            \n            if (old != null) {\n[INVOKE]                 handlers.put(p.name, old);\n            }\n            \n[INVOKE]             old = handlers.put(p.lowerCaseName, obj);\n            if (old != null) {\n[INVOKE]                 handlers.put(p.lowerCaseName, old);\n            }\n\n            p = p.parent;\n        }\n    }\n\n    \n[METH]     public DbMapping getDbMapping() {\n        return dbmap;\n    }\n\n    \n[METH]     public Skin getSkin(Prototype proto, String skinname, String subskin, Object[] skinpath)\n            throws IOException {\n[INVOKE] [VAR]         Resource res = skinMap.getResource(skinname);\n        while (res != null) {\n[INVOKE] [VAR]             Skin skin = Skin.getSkin(res, app);\n[INVOKE]             if (subskin == null && skin.hasMainskin()) {\n                return skin;\n[INVOKE]             } else if (subskin != null && skin.hasSubskin(subskin)) {\n[INVOKE]                 return skin.getSubskin(subskin);\n            }\n[INVOKE] [VAR]             String baseskin = skin.getExtends();\n[INVOKE]             if (baseskin != null && !baseskin.equalsIgnoreCase(skinname)) {\n                \n                \n[INVOKE]                 return app.skinmgr.getSkin(proto, baseskin, subskin, skinpath);\n            }\n[INVOKE]             res = res.getOverloadedResource();\n        }\n        return null;\n    }\n\n    \n[METH]     public String getName() {\n        return name;\n    }\n\n    \n[METH]     public String getLowerCaseName() {\n        return lowerCaseName;\n    }\n\n    \n[METH]     public long lastCodeUpdate() {\n        return lastCodeUpdate;\n    }\n\n    \n[METH]     public void markUpdated() {\n[INVOKE]         lastCodeUpdate = System.currentTimeMillis();\n    }\n\n    \n[METH]     public void setTypeProperties(Map map) {\n[INVOKE]         props.clear();\n[INVOKE]         props.putAll(map);\n[INVOKE]         dbmap.update();\n    }\n\n    \n[METH]     public ResourceProperties getTypeProperties() {\n        return props;\n    }\n\n    \n[METH]     public synchronized Iterator getCodeResources() {\n        \n        \n[INVOKE]         return new ArrayList(code).iterator();\n    }\n\n    \n[METH]     public Iterator getSkinResources() {\n[INVOKE]         return skins.iterator();\n    }\n\n    \n[METH]     public String toString() {\n[INVOKE]         return \"[Prototype \" + app.getName() + \"/\" + name + \"]\";\n    }\n\n    \n[METH]     public Map getScriptableSkinMap() {\n        return new ScriptableSkinMap(new SkinMap());\n    }\n\n    \n[METH]     public Map getScriptableSkinMap(Object[] skinpath) {\n        return new ScriptableSkinMap(new SkinMap(skinpath));\n    }\n\n    \n[CLASS]     class ScriptableSkinMap extends WrappedMap {\n\n[METH]         public ScriptableSkinMap(Map wrapped) {\n            super(wrapped);\n        }\n\n[METH]         public Object get(Object key) {\n[VAR]             Resource res = (Resource) super.get(key);\n\n[INVOKE]             if (res == null || !res.exists()) {\n                return null;\n            }\n\n            try {\n[INVOKE]                 return res.getContent();\n            } catch (IOException iox) {\n                return null;\n            }\n        }\n    }\n\n    \n[CLASS]     class SkinMap extends HashMap {\n[VAR]         volatile long lastSkinmapLoad = -1;\n[VAR]         Object[] skinpath;\n\n[METH]         SkinMap() {\n            skinpath = null;\n        }\n\n[METH]         SkinMap(Object[] path) {\n            skinpath = path;\n        }\n\n[METH]         public boolean containsKey(Object key) {\n[INVOKE]             checkForUpdates();\n            return super.containsKey(key);\n        }\n\n[METH]         public boolean containsValue(Object value) {\n[INVOKE]             checkForUpdates();\n            return super.containsValue(value);\n        }\n\n[METH]         public Set entrySet() {\n[INVOKE]             checkForUpdates();\n            return super.entrySet();\n        }\n\n[METH]         public boolean equals(Object obj) {\n[INVOKE]             checkForUpdates();\n            return super.equals(obj);\n        }\n\n[METH]         public Skin getSkin(Object key) throws IOException {\n[INVOKE] [VAR]             Resource res = (Resource) get(key);\n\n            if (res != null) {\n[INVOKE]                 return Skin.getSkin(res, app);\n            } else {\n                return null;\n            }\n        }\n\n[METH]         public Resource getResource(Object key) {\n[INVOKE]             return (Resource) get(key);\n        }\n\n[METH]         public Object get(Object key) {\n[INVOKE]             checkForUpdates();\n            return super.get(key);\n        }\n\n[METH]         public int hashCode() {\n[INVOKE]             checkForUpdates();\n            return super.hashCode();\n        }\n\n[METH]         public boolean isEmpty() {\n[INVOKE]             checkForUpdates();\n            return super.isEmpty();\n        }\n\n[METH]         public Set keySet() {\n[INVOKE]             checkForUpdates();\n            return super.keySet();\n        }\n\n[METH]         public Object put(Object key, Object value) {\n            \n            return super.put(key, value);\n        }\n\n[METH]         public void putAll(Map t) {\n            \n            super.putAll(t);\n        }\n\n[METH]         public Object remove(Object key) {\n[INVOKE]             checkForUpdates();\n            return super.remove(key);\n        }\n\n[METH]         public int size() {\n[INVOKE]             checkForUpdates();\n            return super.size();\n        }\n\n[METH]         public Collection values() {\n[INVOKE]             checkForUpdates();\n            return super.values();\n        }\n\n[METH]         private void checkForUpdates() {\n            if (lastCodeUpdate > lastSkinmapLoad) {\n                if (lastCodeUpdate == 0) {\n                    \n[INVOKE]                     Prototype.this.checkForUpdates();\n                }\n[INVOKE]                 loadSkins();\n            }\n        }\n\n[METH]         private synchronized void loadSkins() {\n            if (lastCodeUpdate == lastSkinmapLoad) {\n                return;\n            }\n\n            super.clear();\n\n            \n[INVOKE]             for (Iterator i = skins.iterator(); i.hasNext();) {\n[INVOKE] [VAR]                 Resource res = (Resource) i.next();\n[INVOKE] [VAR]                 Resource prev = (Resource) super.put(res.getBaseName(), res);\n[INVOKE]                 res.setOverloadedResource(prev);\n            }\n\n            \n            if (skinpath != null) {\n                for (int i = skinpath.length - 1; i >= 0; i--) {\n                    if ((skinpath[i] != null) && skinpath[i] instanceof String) {\n[INVOKE]                         loadSkinFiles((String) skinpath[i]);\n                    }\n                }\n            }\n\n            lastSkinmapLoad = lastCodeUpdate;\n        }\n\n[METH]         private void loadSkinFiles(String skinDir) {\n[INVOKE] [VAR]             File dir = new File(skinDir, Prototype.this.getName());\n            \n[INVOKE]             if (!dir.isDirectory()) {\n[INVOKE]                 dir = new File(skinDir, Prototype.this.getLowerCaseName());\n[INVOKE]                 if (!dir.isDirectory()) {\n                    return;\n                }\n            }\n\n[INVOKE] [VAR]             String[] skinNames = dir.list(app.skinmgr);\n\n            if ((skinNames == null) || (skinNames.length == 0)) {\n                return;\n            }\n\n            for (int i = 0; i < skinNames.length; i++) {\n[INVOKE] [VAR]                 String name = skinNames[i].substring(0, skinNames[i].length() - 5);\n[VAR]                 File file = new File(dir, skinNames[i]);\n\n[VAR]                 Resource res = new FileResource(file);\n[VAR]                 Resource prev = (Resource) super.put(name, res);\n[INVOKE]                 res.setOverloadedResource(prev);\n            }\n\n        }\n\n[METH]         public String toString() {\n            return \"[SkinMap \" + name + \"]\";\n        }\n    }\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-30T03:31:26.585108"
+  },
+  "prediction": {
+    "predicted_pattern": "Prototype",
+    "confidence": 0.994927167892456,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.00040449146763421595,
+      "Adapter": 0.00036301129148341715,
+      "Builder": 0.00039414066122844815,
+      "Decorator": 0.0003000616852659732,
+      "Facade": 0.00027867889730259776,
+      "FactoryMethod": 0.00041812501149252057,
+      "Memento": 0.00041842617793008685,
+      "None": 0.000441902520833537,
+      "Observer": 0.0004955392214469612,
+      "Prototype": 0.994927167892456,
+      "Proxy": 0.0006179763586260378,
+      "Singleton": 0.000486970879137516,
+      "Visitor": 0.0004534790641628206
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġhel",
+      "ma",
+      "framework",
+      "core",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "object",
+      "model",
+      "db",
+      "Db",
+      "M",
+      "apping",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "util",
+      "Resource",
+      "Pro",
+      "perties",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "util",
+      "Wra",
+      "pped",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "framework",
+      "re",
+      "pos",
+      "itory",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "framework",
+      "re",
+      "pos",
+      "itory",
+      "Rep",
+      "ository",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "framework",
+      "re",
+      "pos",
+      "itory",
+      "Resource",
+      "Tracker",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "framework",
+      "re",
+      "pos",
+      "itory",
+      "File",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġhel",
+      "ma",
+      "script",
+      "ing",
+      "Script",
+      "ing",
+      "Engine",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ĊĊ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġfinal",
+      "Ġclass",
+      "ĠPrototype",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "ĠApplication",
+      "Ġapp",
+      "ĊĊ",
+      "Ċ",
+      "[VAR]",
+      "ĠString",
+      "Ġname",
+      "Ċ",
+      "[VAR]",
+      "ĠString",
+      "Ġlower",
+      "Case",
+      "Name",
+      "ĊĊ",
+      "Ċ",
+      "[VAR]",
+      "ĠResource",
+      "Ġresources",
+      "ĊĊ",
+      "Ċ",
+      "[VAR]",
+      "Ġlong",
+      "Ġlast",
+      "Che",
+      "cks",
+      "um",
+      "1",
+      "ĊĊ",
+      "Ċ",
+      "[VAR]",
+      "Ġvolatile",
+      "Ġlong",
+      "Ġlast",
+      "Code",
+      "Update",
+      "Ġ0",
+      "ĊĊ",
+      "[VAR]",
+      "ĠTree",
+      "Set",
+      "Ġcode",
+      "Ċ",
+      "[VAR]",
+      "ĠTree",
+      "Set",
+      "Ġskins",
+      "ĊĊ",
+      "[VAR]",
+      "ĠHash",
+      "Map",
+      "Ġtrack",
+      "ers",
+      "ĊĊ",
+      "[VAR]",
+      "ĠTree",
+      "Set",
+      "Ġrepositories",
+      "ĊĊ",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "ĠSkin",
+      "Map",
+      "Ġskin",
+      "Map",
+      "ĊĊ",
+      "[VAR]",
+      "ĠD",
+      "b",
+      "M",
+      "apping",
+      "Ġdb",
+      "map",
+      "ĊĊ",
+      "[VAR]",
+      "Ġprivate",
+      "ĠPrototype",
+      "Ġparent",
+      "ĊĊ",
+      "[VAR]",
+      "ĠResource",
+      "Pro",
+      "perties",
+      "Ġprops",
+      "ĊĊ",
+      "Ċ",
+      "[METH]",
+      "Ġpublic",
+      "ĠPrototype",
+      "String",
+      "Ġname",
+      "ĠRep",
+      "ository",
+      "Ġrepository",
+      "ĠApplication",
+      "Ġapp",
+      "ĠMap",
+      "Ġtype",
+      "Pro",
+      "ps",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "app",
+      "Ġapp",
+      "Ċ",
+      "Ġthis",
+      "name",
+      "Ġname",
+      "Ċ",
+      "[INVOKE]",
+      "Ġrepositories",
+      "Ġnew",
+      "ĠTree",
+      "Set",
+      "app",
+      "get",
+      "Resource",
+      "Compar",
+      "ator",
+      "Ċ",
+      "Ġif",
+      "re",
+      "pos",
+      "itory",
+      "Ġnull",
+      "Ċ",
+      "[INVOKE]",
+      "Ġrepositories",
+      "add",
+      "re",
+      "pos",
+      "itory",
+      "Ċ",
+      "Ċ",
+      "[INVOKE]",
+      "Ġlower",
+      "Case",
+      "Name",
+      "Ġname",
+      "to",
+      "Lower",
+      "Case",
+      "ĊĊ",
+      "Ċ",
+      "Ġprops",
+      "Ġnew",
+      "ĠResource",
+      "Pro",
+      "perties",
+      "app",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "helmaframeworkcore",
+        "type": "identifier",
+        "shap_value": -0.038309763453225426
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "helmaobjectmodeldbDbMapping",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "helmautilResourceProperties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "helmautilWrappedMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "helmaframeworkrepositoryResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "helmaframeworkrepositoryRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "helmaframeworkrepositoryResourceTracker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "helmaframeworkrepositoryFileResource",
+        "type": "identifier",
+        "shap_value": -0.582151019746799
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "helmascriptingScriptingEngine",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javaio",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javautil",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "Prototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "Application",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "app",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "lowerCaseName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "Resource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "resources",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "lastChecksum1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "volatile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "lastCodeUpdate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "TreeSet",
+        "type": "identifier",
+        "shap_value": 1.9713830737268676
+      },
+      {
+        "index": 49,
+        "token": "code",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "TreeSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "skins",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "HashMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "trackers",
+        "type": "identifier",
+        "shap_value": 1.1793484734187503
+      },
+      {
+        "index": 56,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "TreeSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "repositories",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "SkinMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "skinMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "DbMapping",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "dbmap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "Prototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "parent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "ResourceProperties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "props",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "PrototypeString",
+        "type": "identifier",
+        "shap_value": 0.4355568540800836
+      },
+      {
+        "index": 75,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "Repository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "repository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "Application",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "app",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "Map",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "typeProps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "thisapp",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "app",
+        "type": "identifier",
+        "shap_value": 2.5311696943546407
+      },
+      {
+        "index": 84,
+        "token": "thisname",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "repositories",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "TreeSetappgetResourceComparator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "ifrepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "repositoriesaddrepository",
+        "type": "identifier",
+        "shap_value": -0.19587310799733093
+      },
+      {
+        "index": 94,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "lowerCaseName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "nametoLowerCase",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "props",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "ResourcePropertiesapp",
+        "type": "identifier",
+        "shap_value": -0.6386742413666326
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkcore",
+        "identifier",
+        -0.038309763453225426
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaobjectmodeldbDbMapping",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmautilResourceProperties",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmautilWrappedMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryResourceTracker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryFileResource",
+        "identifier",
+        -0.582151019746799
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmascriptingScriptingEngine",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaio",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautil",
+        "syntax",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Prototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "Application",
+        "identifier",
+        0.0
+      ],
+      [
+        "app",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "lowerCaseName",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "Resource",
+        "identifier",
+        0.0
+      ],
+      [
+        "resources",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastChecksum1",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "volatile",
+        "identifier",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastCodeUpdate",
+        "identifier",
+        0.0
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "TreeSet",
+        "identifier",
+        1.9713830737268676
+      ],
+      [
+        "code",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "TreeSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "skins",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "trackers",
+        "identifier",
+        1.1793484734187503
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "TreeSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "repositories",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "SkinMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "skinMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "DbMapping",
+        "identifier",
+        0.0
+      ],
+      [
+        "dbmap",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "Prototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "parent",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "ResourceProperties",
+        "identifier",
+        0.0
+      ],
+      [
+        "props",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "PrototypeString",
+        "identifier",
+        0.4355568540800836
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "Repository",
+        "identifier",
+        0.0
+      ],
+      [
+        "repository",
+        "identifier",
+        0.0
+      ],
+      [
+        "Application",
+        "identifier",
+        0.0
+      ],
+      [
+        "app",
+        "identifier",
+        0.0
+      ],
+      [
+        "Map",
+        "identifier",
+        0.0
+      ],
+      [
+        "typeProps",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisapp",
+        "identifier",
+        0.0
+      ],
+      [
+        "app",
+        "identifier",
+        2.5311696943546407
+      ],
+      [
+        "thisname",
+        "identifier",
+        0.0
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "repositories",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "TreeSetappgetResourceComparator",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifrepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "repositoriesaddrepository",
+        "identifier",
+        -0.19587310799733093
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "lowerCaseName",
+        "identifier",
+        0.0
+      ],
+      [
+        "nametoLowerCase",
+        "identifier",
+        0.0
+      ],
+      [
+        "props",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ResourcePropertiesapp",
+        "identifier",
+        -0.6386742413666326
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 4.662449963016354,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 57,
+    "syntax_count": 43,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      26,
+      28,
+      29,
+      32,
+      35,
+      37,
+      38,
+      41,
+      43,
+      45,
+      46,
+      48,
+      49,
+      51,
+      52,
+      54,
+      55,
+      57,
+      58,
+      60,
+      61,
+      63,
+      64,
+      67,
+      68,
+      70,
+      71,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      87,
+      89,
+      90,
+      91,
+      93,
+      95,
+      96,
+      97,
+      99
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      27,
+      30,
+      31,
+      33,
+      34,
+      36,
+      39,
+      40,
+      42,
+      44,
+      47,
+      50,
+      53,
+      56,
+      59,
+      62,
+      65,
+      66,
+      69,
+      72,
+      73,
+      86,
+      88,
+      92,
+      94,
+      98
+    ],
+    "predicted_pattern": "Prototype",
+    "true_pattern": "Prototype",
+    "correct": true,
+    "confidence": 0.994927167892456
+  },
+  "ground_truth": {
+    "true_pattern": "Prototype",
+    "correct": true
+  }
+}

@@ -1,0 +1,1218 @@
+{
+  "sample_index": 307,
+  "sample_metadata": {
+    "original_text": "package org.teiid.designer.core.builder;\n\nimport java.util.ArrayList;\nimport java.util.Arrays;\nimport java.util.Collection;\nimport java.util.Collections;\nimport java.util.Iterator;\nimport java.util.List;\n\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IMarker;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IExtension;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.IStatus;\nimport org.eclipse.core.runtime.NullProgressMonitor;\nimport org.eclipse.core.runtime.Plugin;\nimport org.eclipse.emf.common.util.URI;\nimport org.eclipse.emf.ecore.resource.Resource;\nimport org.teiid.core.id.ObjectID;\nimport org.teiid.core.plugin.PluginUtilities;\nimport org.teiid.core.util.CoreArgCheck;\nimport org.teiid.core.util.Stopwatch;\nimport org.teiid.designer.core.ModelerCore;\nimport org.teiid.designer.core.ModelerCoreException;\nimport org.teiid.designer.core.container.Container;\nimport org.teiid.designer.core.container.DuplicateResourceException;\nimport org.teiid.designer.core.index.ModelIndexer;\nimport org.teiid.designer.core.index.ModelSearchIndexer;\nimport org.teiid.designer.core.index.ResourceIndexer;\nimport org.teiid.designer.core.refactor.OrganizeImportCommand;\nimport org.teiid.designer.core.refactor.OrganizeImportHandler;\nimport org.teiid.designer.core.resource.EmfResource;\nimport org.teiid.designer.core.validation.ValidationContext;\nimport org.teiid.designer.core.workspace.ModelResource;\nimport org.teiid.designer.core.workspace.ModelUtil;\nimport org.teiid.designer.core.workspace.ModelWorkspace;\nimport org.teiid.designer.core.workspace.ModelWorkspaceException;\n\n\n\n@SuppressWarnings(\"javadoc\")\npublic class VdbModelBuilder {\n    \n\tpublic static final int MONITOR_TASK_NAME_MAX_LENGTH = 200;\n    public static final String TASK_NAME_TRUNCTATION_SUFFIX = ModelerCore.Util.getString(\"ModelBuildUtil.taskNameTruncationSuffix\"); \n\n    public static final String MONITOR_RESOURCE_VALIDATION_MSG = ModelerCore.Util.getString(\"ModelBuildUtil.Validating_Resource__1\"); \n    public static final String MONITOR_OBJECT_VALIDATION_MSG = ModelerCore.Util.getString(\"ModelBuildUtil.Validating__2\"); \n\n    private static Collection VALIDATORS;\n\n    private static Collection INDEXERS;\n    \n    private Collection<IResource> indexedResources;\n    private Collection<IResource> builtResources;\n    private boolean synchronizing = false;\n\n    static {\n        \n        initValidators();\n        \n        initIndexers();\n    }\n    \n\n    public VdbModelBuilder() {\n    \tsuper();\n    \tthis.indexedResources = new ArrayList<IResource>();\n    \tthis.builtResources = new ArrayList<IResource>();\n    }\n    \n    public void start() {\n    \tthis.synchronizing = true;\n    \tthis.indexedResources.clear();\n    \tthis.builtResources.clear();\n    }\n    \n    public void stop() {\n    \tthis.synchronizing = false;\n    \tthis.indexedResources.clear();\n    \tthis.builtResources.clear();\n    }\n\n    \n    public void buildResources( final IProgressMonitor monitor,\n                                       final Collection iResources,\n                                       final Container container,\n                                       final boolean validateInContext ) {\n\n        \n        \n        \n        \n        \n        final List modifiedResources = getModifiedResources();\n\n\n        \n        indexResources(monitor, iResources);\n\n        \n        \n        \n        \n        setModifiedResources(modifiedResources);\n\n        \n        validateResources(monitor, iResources, container, validateInContext);\n\n\n        \n        setModifiedResources(modifiedResources);\n    }\n\n    \n    \n    \n\n    \n    public void clearResourceMarkers( final Collection iResources ) {\n        try {\n            \n            final Iterator itr = iResources.iterator();\n\n            while (itr.hasNext()) {\n                final IResource iResource = (IResource)itr.next();\n                if (iResource.exists()) {\n                    iResource.deleteMarkers(IMarker.PROBLEM, false, IResource.DEPTH_INFINITE);\n                } \n            }\n        } catch (final CoreException e) {\n            ModelerCore.Util.log(e);\n        }\n    }\n\n    \n    public void clearResourceMarkers( final IResource iResource ) {\n        try {\n            \n            \n            \n            if (iResource.exists()) {\n                iResource.deleteMarkers(IMarker.PROBLEM, false, IResource.DEPTH_INFINITE);\n            } \n        } catch (final CoreException e) {\n            ModelerCore.Util.log(e);\n        }\n    }\n\n    public void createModelIndexes( final IProgressMonitor monitor,\n                                           final Collection resources ) {\n        final ModelIndexer modelIndexer = new ModelIndexer();\n        indexResources(monitor, resources, modelIndexer);\n    }\n\n    \n    public ValidationContext createValidationContext() {\n        ValidationContext context = null;\n        final Plugin corePlugin = ModelerCore.getPlugin();\n        if (corePlugin != null && !ModelerCore.ignoreValidationPreferencesOnBuild()) {\n            context = new ValidationContext(ModelerCore.PLUGIN_ID);\n        } else {\n            \n            context = new ValidationContext();\n        }\n        return context;\n    }\n\n    public List getModifiedResources() {\n        try {\n            return getModifiedResources(ModelerCore.getModelContainer().getResources());\n        } catch (final CoreException e) {\n            \n        }\n        return Collections.EMPTY_LIST;\n    }\n\n    public List getModifiedResources( final List eResources ) {\n        final List result = new ArrayList();\n        if (eResources != null) {\n            for (final Iterator iter = eResources.iterator(); iter.hasNext();) {\n                final Resource resource = (Resource)iter.next();\n                if (resource.isModified()) {\n                    result.add(resource);\n                }\n            }\n        }\n        return result;\n    }\n\n    \n    private Resource[] getWorkspaceResourcesInScope( final ModelWorkspace workspace ) throws CoreException {\n        final Resource[] wsEmfResources = workspace.getEmfResources();\n        final Collection resourcesInScope = new ArrayList(Arrays.asList(wsEmfResources));\n\n        \n        updateResource(resourcesInScope);\n\n        return (Resource[])resourcesInScope.toArray(new Resource[resourcesInScope.size()]);\n    }\n\n    public void indexResource( IProgressMonitor monitor,\n                                      final IResource iResource,\n                                      final ResourceIndexer indexer ) {\n    \tif( this.synchronizing && this.indexedResources.contains(iResource) ) {\n    \t\treturn;\n    \t}\n    \t\n    \t\n    \t\n        monitor = monitor != null ? monitor : new NullProgressMonitor();\n        if (monitor.isCanceled()) {\n            return;\n        }\n        final String sTask = ModelerCore.Util.getString(\"ModelBuildUtil.Creating_{0}_for_{1}_1\", indexer.getIndexType(), iResource.getFullPath()); \n        \n        monitor.setTaskName(sTask);\n        try {\n        \tthis.indexedResources.add(iResource);\n            final Stopwatch totalWatch = new Stopwatch();\n            totalWatch.start();\n            indexer.indexResource(iResource, false, true);\n            totalWatch.stop();\n        } catch (final Throwable e) {\n            ModelerCore.Util.log(IStatus.ERROR,\n                                 e,\n                                 ModelerCore.Util.getString(\"ModelBuilder.Error_indexing_model_resource_3\", iResource.getFullPath())); \n        }\n    }\n\n    public void indexResources( IProgressMonitor monitor,\n                                       final Collection resources ) {\n        \n        monitor = monitor != null ? monitor : new NullProgressMonitor();\n        \n        for (final Iterator indexerIter = INDEXERS.iterator(); indexerIter.hasNext();) {\n            final ResourceIndexer indexer = (ResourceIndexer)indexerIter.next();\n            indexResources(monitor, resources, indexer);\n        }\n    }\n\n    public void indexResources( final IProgressMonitor monitor,\n                                       final Collection resources,\n                                       final ResourceIndexer indexer ) {\n        for (final Iterator rsourceIter = resources.iterator(); rsourceIter.hasNext();) {\n            final IResource resource = (IResource)rsourceIter.next();\n            indexResource(monitor, resource, indexer);\n            if (monitor != null) {\n                monitor.worked(1);\n            }\n        }\n    }\n\n    private static void initIndexers() {\n        \n        final String id = ModelerCore.EXTENSION_POINT.RESOURCE_INDEXER.UNIQUE_ID;\n        final IExtension[] extensions = PluginUtilities.getExtensions(id);\n        \n        INDEXERS = new ArrayList(extensions.length);\n        for (int i = 0; i < extensions.length; ++i) {\n            final IExtension extension = extensions[i];\n            final String element = ModelerCore.EXTENSION_POINT.RESOURCE_INDEXER.ELEMENTS.CLASS;\n            final String attribute = ModelerCore.EXTENSION_POINT.RESOURCE_INDEXER.ATTRIBUTES.NAME;\n            try {\n                final Object instance = PluginUtilities.createExecutableExtension(extension, element, attribute);\n                if (instance instanceof ResourceIndexer ) {\n                \tif( !(instance instanceof ModelSearchIndexer) ) {\n                \t\tINDEXERS.add(instance);\n                \t}\n                } else {\n                    final String message = ModelerCore.Util.getString(\"ModelBuildUtil.Extension_class_not_instance_of_IIndexer_1\"); \n                    ModelerCore.Util.log(message);\n                }\n            } catch (final CoreException e) {\n                ModelerCore.Util.log(e);\n            }\n        }\n    }\n\n    \n    \n    \n\n    private static void initValidators() {\n        \n        final String id = ModelerCore.EXTENSION_POINT.RESOURCE_VALIDATOR.UNIQUE_ID;\n        final IExtension[] extensions = PluginUtilities.getExtensions(id);\n\n        \n        VALIDATORS = new ArrayList(extensions.length);\n        for (int i = 0; i < extensions.length; ++i) {\n            final IExtension extension = extensions[i];\n            final String element = ModelerCore.EXTENSION_POINT.RESOURCE_VALIDATOR.ELEMENTS.CLASS;\n            final String attribute = ModelerCore.EXTENSION_POINT.RESOURCE_VALIDATOR.ATTRIBUTES.NAME;\n            try {\n                final Object instance = PluginUtilities.createExecutableExtension(extension, element, attribute);\n                if (instance instanceof ResourceValidator) {\n                    VALIDATORS.add(instance);\n                } else {\n                    final String message = ModelerCore.Util.getString(\"ModelBuildUtil.Extension_class_not_instance_of_ResourceValidator_1\"); \n                    ModelerCore.Util.log(message);\n                }\n            } catch (final CoreException e) {\n                ModelerCore.Util.log(e);\n            }\n        }\n    }\n\n    private void internalValidateResource( final IProgressMonitor monitor,\n                                                  final IResource iResource,\n                                                  final ResourceValidator validator,\n                                                  final ValidationContext context,\n                                                  final boolean clearMarkers ) {\n    \tif( this.synchronizing && this.builtResources.contains(iResource) ) {\n    \t\treturn;\n    \t}\n    \t\n    \t\n        \n        final IProgressMonitor progresssMonitor = (monitor != null ? monitor : new NullProgressMonitor());\n\n        if (progresssMonitor.isCanceled() || !validator.isValidatorForObject(iResource)) {\n            return;\n        }\n\n        \n        progresssMonitor.setTaskName(MONITOR_RESOURCE_VALIDATION_MSG + iResource.getFullPath());\n\n        \n        Object duplicateOfModel = null;\n        try {\n            duplicateOfModel = iResource.getSessionProperty(ModelerCore.DUPLICATE_MODEL_OF_IPATH_KEY);\n        } catch (final CoreException err) {\n            \n        }\n\n        if (clearMarkers) {\n            clearResourceMarkers(iResource);\n        }\n\n        \n        \n        \n        if (duplicateOfModel == null) {\n        \tthis.builtResources.add(iResource);\n            try {\n                \n                final ModelWorkspace workspace = ModelerCore.getModelWorkspace();\n                final ModelResource mResource = workspace.findModelResource(iResource);\n\n                \n                \n                Resource resource = null;\n                if (!ModelUtil.isVdbArchiveFile(iResource)) {\n                    try {\n                        if (mResource != null && mResource.getEmfResource() != null) {\n                            resource = mResource.getEmfResource();\n                        } else {\n                            \n                            if (iResource.getRawLocation() != null) {\n                                final URI uri = URI.createFileURI(iResource.getRawLocation().toString());\n                                resource = ModelerCore.getModelContainer().getResource(uri, true);\n                                if (resource != null) {\n                                    resource.setModified(false);\n                                }\n                            }\n                        }\n                    } catch (final Exception e) {\n                        \n                        \n                    }\n                }\n                final Object objToValidate = (resource != null ? (Object)resource : (Object)iResource);\n\n                final Stopwatch totalWatch = new Stopwatch();\n                totalWatch.start();\n                validator.validate(progresssMonitor, objToValidate, context);\n                totalWatch.stop();\n\n                validator.addMarkers(context, iResource);\n                context.clearResults();\n            } catch (final ModelerCoreException e) {\n                final Throwable underlyingException = e.getException();\n                if (underlyingException instanceof DuplicateResourceException) {\n                    \n                    try {\n                        duplicateOfModel = iResource.getSessionProperty(ModelerCore.DUPLICATE_MODEL_OF_IPATH_KEY);\n                    } catch (final CoreException err) {\n                        ModelerCore.Util.log(err);\n                    }\n                } else {\n                    ModelerCore.Util.log(e);\n                }\n            }\n        }\n\n        \n\n        if (duplicateOfModel != null) {\n            try {\n                final Object[] params = new Object[] {duplicateOfModel};\n                final String msg = ModelerCore.Util.getString(\"ModelBuildUtil.ModelDuplicateOf_0\", params); \n                \n                final IMarker marker = iResource.createMarker(IMarker.PROBLEM);\n                marker.setAttribute(IMarker.SEVERITY, IMarker.SEVERITY_ERROR);\n                marker.setAttribute(IMarker.LOCATION, duplicateOfModel);\n                marker.setAttribute(ModelerCore.MARKER_URI_PROPERTY, null);\n                marker.setAttribute(ModelerCore.TARGET_MARKER_URI_PROPERTY, null);\n                marker.setAttribute(IMarker.MESSAGE, msg);\n            } catch (final CoreException e) {\n                ModelerCore.Util.log(e);\n            }\n        }\n    }\n\n    \n    public boolean rebuildImports( final Resource resource,\n                                          final boolean includeDiagramReferences ) {\n        if (resource != null) {\n            final ModelResource mr = ModelerCore.getModelEditor().findModelResource(resource);\n\n            if (mr != null && !mr.isReadOnly()) {\n                final OrganizeImportHandler handler = new OrganizeImportHandler() {\n                    @Override\n\t\t\t\t\tpublic Object choose( final List options ) {\n                        return null;\n                    }\n                };\n                final OrganizeImportCommand importCommand = new OrganizeImportCommand();\n                importCommand.setResource(resource);\n                importCommand.setHandler(handler);\n                importCommand.setIncludeDiagramReferences(includeDiagramReferences);\n                final IProgressMonitor monitor = null; \n                final IStatus status = importCommand.canExecute();\n                if (status.isOK()) {\n                    final IStatus runStatus = importCommand.execute(monitor);\n\n                    if (!runStatus.isOK()) {\n                        ModelerCore.Util.log(runStatus);\n                        return false;\n                    }\n                    return true;\n                }\n                ModelerCore.Util.log(status);\n            }\n        }\n        return false;\n    }\n\n    public void setModifiedResources( final List modifiedResources ) {\n        try {\n            final Container container = ModelerCore.getModelContainer();\n\n            for (final Object element : container.getResources()) {\n                final Resource resource = (Resource)element;\n                if (modifiedResources != null && modifiedResources.contains(resource)) {\n                    resource.setModified(true);\n                } else {\n                    resource.setModified(false);\n                }\n            }\n        } catch (final CoreException theException) {\n            ModelerCore.Util.log(IStatus.ERROR, theException, theException.getMessage());\n        }\n    }\n\n    \n    private void updateResource( final Collection resourcesInScope ) {\n        final Resource[] systemVdbResources = ModelerCore.getSystemVdbResources();\n        for (final Resource systemVdbResource : systemVdbResources) {\n            if (systemVdbResource instanceof EmfResource) {\n                final ObjectID objectID = ((EmfResource)systemVdbResource).getUuid();\n                try {\n                    final Resource resrc = ModelerCore.getModelContainer().getResourceFinder().findByUUID(objectID, false);\n                    if (resrc != null && !resourcesInScope.contains(resrc)) {\n                        resourcesInScope.add(systemVdbResource);\n                    }\n                } catch (final CoreException err) {\n                    ModelerCore.Util.log(err);\n                }\n            } else {\n                resourcesInScope.add(systemVdbResource);\n            }\n        }\n    }\n\n    public void validateResource( final IProgressMonitor monitor,\n                                         final IResource iResource,\n                                         final ResourceValidator validator,\n                                         final ValidationContext context ) {\n        internalValidateResource(monitor, iResource, validator, context, true);\n    }\n\n    \n    private void validateResource( final IProgressMonitor monitor,\n                                          final Resource eResource,\n                                          final ResourceValidator validator,\n                                          final ValidationContext context ) {\n        CoreArgCheck.isNotNull(eResource);\n        CoreArgCheck.isNotNull(validator);\n        CoreArgCheck.isNotNull(context);\n\n        \n        final IProgressMonitor progresssMonitor = (monitor != null ? monitor : new NullProgressMonitor());\n        if (monitor.isCanceled() || !validator.isValidatorForObject(eResource)) {\n            return;\n        }\n\n        monitor.setTaskName(MONITOR_RESOURCE_VALIDATION_MSG + eResource.getURI().lastSegment());\n        final boolean isModified = eResource.isModified();\n        try {\n            final Stopwatch totalWatch = new Stopwatch();\n            totalWatch.start();\n            validator.validate(progresssMonitor, eResource, context);\n            totalWatch.stop();\n        } catch (final ModelerCoreException e) {\n            ModelerCore.Util.log(e);\n        } finally {\n            \n            eResource.setModified(isModified);\n        }\n    }\n\n    \n    public void validateResource( final IProgressMonitor monitor,\n                                         final Resource eResource,\n                                         final ValidationContext context ) {\n        CoreArgCheck.isNotNull(eResource);\n        CoreArgCheck.isNotNull(context);\n\n        \n        for (final Iterator validateIter = VALIDATORS.iterator(); validateIter.hasNext();) {\n            final ResourceValidator validator = (ResourceValidator)validateIter.next();\n            validateResource(monitor, eResource, validator, context);\n        }\n    }\n\n    \n    public void validateResources( final IProgressMonitor monitor,\n                                          final Collection iResources,\n                                          final Container container,\n                                          final boolean validateInContext ) {\n        \n        final IProgressMonitor progresssMonitor = (monitor != null ? monitor : new NullProgressMonitor());\n\n        \n        final ValidationContext context = createValidationContext();\n\n        \n        final ModelWorkspace workspace = ModelerCore.getModelWorkspace();\n\n        try {\n            final Resource[] resourcesInScope = getWorkspaceResourcesInScope(workspace);\n            context.setResourcesInScope(resourcesInScope);\n\n        } catch (final CoreException theException) {\n            ModelerCore.Util.log(theException);\n        }\n\n        \n        \n        if (validateInContext && (iResources != null)) {\n            final List temp = new ArrayList();\n            final Iterator itr = iResources.iterator();\n\n            while (itr.hasNext()) {\n                final IResource iResource = (IResource)itr.next();\n\n                if (ModelUtil.isModelFile(iResource)) {\n                    try {\n                        final ModelResource modelResource = ModelerCore.getModelEditor().findModelResource((IFile)iResource);\n\n                        if (modelResource != null) {\n                            temp.add(modelResource.getEmfResource());\n                        }\n                    } catch (final ModelWorkspaceException theException) {\n                        ModelerCore.Util.log(theException);\n                    }\n                }\n            }\n\n            context.setResourcesToValidate((Resource[])temp.toArray(new Resource[temp.size()]));\n        }\n\n        context.setResourceContainer(container); \n\n        clearResourceMarkers(iResources);\n\n        \n        for (final Iterator validateIter = VALIDATORS.iterator(); validateIter.hasNext();) {\n            final ResourceValidator validator = (ResourceValidator)validateIter.next();\n            validator.validationStarted(iResources, context);\n            try {\n                for (final Iterator rsourceIter = iResources.iterator(); rsourceIter.hasNext();) {\n                    final IResource resource = (IResource)rsourceIter.next();\n                    internalValidateResource(progresssMonitor, resource, validator, context, false);\n                }\n            } finally {\n                validator.validationEnded(context);\n            }\n        }\n\n        \n        context.clearState();\n    }\n\n    \n    public void validateResources( final IProgressMonitor monitor,\n                                          final Resource[] eResources,\n                                          final ValidationContext context ) {\n        CoreArgCheck.isNotNull(eResources);\n        CoreArgCheck.isNotNull(context);\n\n        \n        final IProgressMonitor progresssMonitor = (monitor != null ? monitor : new NullProgressMonitor());\n\n        \n        context.setResourcesToValidate(eResources);\n\n        \n        for (int i = 0; i < eResources.length; ++i) {\n            validateResource(progresssMonitor, eResources[i], context);\n        }\n    }\n\n    \n    \n    \n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T06:42:57.135734"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.24146407842636108,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0076765576377511024,
+      "Adapter": 0.24146407842636108,
+      "Builder": 0.11673174798488617,
+      "Decorator": 0.0029443176463246346,
+      "Facade": 0.03277644142508507,
+      "FactoryMethod": 0.12740299105644226,
+      "Memento": 0.03032667748630047,
+      "None": 0.0022165891714394093,
+      "Observer": 0.036826688796281815,
+      "Prototype": 0.013122688047587872,
+      "Proxy": 0.176321879029274,
+      "Singleton": 0.08220785856246948,
+      "Visitor": 0.12998145818710327
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "builder",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Ar",
+      "rays",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Col",
+      "lections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IM",
+      "ark",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IE",
+      "xt",
+      "ension",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Null",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "util",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "resource",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "core",
+      "id",
+      "Object",
+      "ID",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "core",
+      "plugin",
+      "Plugin",
+      "Ut",
+      "ilities",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "core",
+      "util",
+      "Core",
+      "Arg",
+      "Check",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "core",
+      "util",
+      "Stop",
+      "watch",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "Model",
+      "er",
+      "Core",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "Model",
+      "er",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "container",
+      "Container",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "container",
+      "Du",
+      "pl",
+      "icate",
+      "Resource",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "index",
+      "Model",
+      "Index",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "index",
+      "Model",
+      "Search",
+      "Index",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "index",
+      "Resource",
+      "Index",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "ref",
+      "actor",
+      "Organ",
+      "ize",
+      "Import",
+      "Command",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "ref",
+      "actor",
+      "Organ",
+      "ize",
+      "Import",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "resource",
+      "Em",
+      "f",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "valid",
+      "ation",
+      "Val",
+      "idation",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgteiiddesignercorebuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.0061937830239092665
+      },
+      {
+        "index": 5,
+        "token": "javautilArrays",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0038990422953270004
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecoreresourcesIMarker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecoreruntimeIExtension",
+        "type": "identifier",
+        "shap_value": -0.004668982187641304
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreruntimeIStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecoreruntimeNullProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecoreruntimePlugin",
+        "type": "identifier",
+        "shap_value": 0.007857976193555901
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipseemfcommonutilURI",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipseemfecoreresourceResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgteiidcoreidObjectID",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgteiidcorepluginPluginUtilities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgteiidcoreutilCoreArgCheck",
+        "type": "identifier",
+        "shap_value": 0.003899042295327002
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgteiidcoreutilStopwatch",
+        "type": "identifier",
+        "shap_value": 0.0017244865019017007
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgteiiddesignercoreModelerCore",
+        "type": "identifier",
+        "shap_value": 0.0003650656432477477
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgteiiddesignercoreModelerCoreException",
+        "type": "identifier",
+        "shap_value": 0.021637798516489976
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgteiiddesignercorecontainerContainer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgteiiddesignercorecontainerDuplicateResourceException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgteiiddesignercoreindexModelIndexer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgteiiddesignercoreindexModelSearchIndexer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgteiiddesignercoreindexResourceIndexer",
+        "type": "identifier",
+        "shap_value": -0.0028364504265551947
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgteiiddesignercorerefactorOrganizeImportCommand",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0038990422953270013
+      },
+      {
+        "index": 61,
+        "token": "orgteiiddesignercorerefactorOrganizeImportHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgteiiddesignercoreresourceEmfResource",
+        "type": "identifier",
+        "shap_value": 0.0017244865019017002
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgteiiddesignercorevalidationValidationContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgteiid",
+        "type": "identifier",
+        "shap_value": -0.0028364504265551947
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercorebuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.0061937830239092665
+      ],
+      [
+        "javautilArrays",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0038990422953270004
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIMarker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIExtension",
+        "identifier",
+        -0.004668982187641304
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeNullProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimePlugin",
+        "identifier",
+        0.007857976193555901
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonutilURI",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreresourceResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiidcoreidObjectID",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiidcorepluginPluginUtilities",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiidcoreutilCoreArgCheck",
+        "identifier",
+        0.003899042295327002
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiidcoreutilStopwatch",
+        "identifier",
+        0.0017244865019017007
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreModelerCore",
+        "identifier",
+        0.0003650656432477477
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreModelerCoreException",
+        "identifier",
+        0.021637798516489976
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercorecontainerContainer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercorecontainerDuplicateResourceException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreindexModelIndexer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreindexModelSearchIndexer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreindexResourceIndexer",
+        "identifier",
+        -0.0028364504265551947
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercorerefactorOrganizeImportCommand",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0038990422953270013
+      ],
+      [
+        "orgteiiddesignercorerefactorOrganizeImportHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreresourceEmfResource",
+        "identifier",
+        0.0017244865019017002
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercorevalidationValidationContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiid",
+        "identifier",
+        -0.0028364504265551947
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.030766014906999328,
+    "syntax_shap_sum": -0.0022947407285822652,
+    "identifier_count": 28,
+    "syntax_count": 40,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.24146407842636108
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

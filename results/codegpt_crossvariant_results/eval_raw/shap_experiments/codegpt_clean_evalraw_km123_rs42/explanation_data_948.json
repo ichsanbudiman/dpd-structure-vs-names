@@ -1,0 +1,2624 @@
+{
+  "sample_index": 948,
+  "sample_metadata": {
+    "original_text": "/* Licensed to the Apache Software Foundation (ASF) under one or more\n * contributor license agreements.  See the NOTICE file distributed with\n * this work for additional information regarding copyright ownership.\n * The ASF licenses this file to You under the Apache License, Version 2.0\n * (the \"License\"); you may not use this file except in compliance with\n * the License.  You may obtain a copy of the License at\n * \n *     http://www.apache.org/licenses/LICENSE-2.0\n * \n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n */\npackage java.net;\n\nimport java.io.BufferedInputStream;\nimport java.io.File;\nimport java.io.FileInputStream;\nimport java.io.InputStream;\nimport java.io.IOException;\nimport java.security.AccessController;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Properties;\n\nimport org.apache.harmony.luni.internal.nls.Messages;\nimport org.apache.harmony.luni.util.PriviAction;\n\n/**\n * Default implementation for {@code ProxySelector}.\n */\n@SuppressWarnings(\"unchecked\")\nclass ProxySelectorImpl extends ProxySelector {\n\n    private static final int HTTP_PROXY_PORT = 80;\n\n    private static final int HTTPS_PROXY_PORT = 443;\n\n    private static final int FTP_PROXY_PORT = 80;\n\n    private static final int SOCKS_PROXY_PORT = 1080;\n\n    // Net properties read from net.properties file.\n    private static Properties netProps = null;\n\n    // read net.properties file\n    static {\n        AccessController.doPrivileged(new java.security.PrivilegedAction() {\n            public Object run() {\n                File f = new File(System.getProperty(\"java.home\") //$NON-NLS-1$\n                        + File.separator + \"lib\" + File.separator //$NON-NLS-1$\n                        + \"net.properties\"); //$NON-NLS-1$\n\n                if (f.exists()) {\n                    try {\n                        FileInputStream fis = new FileInputStream(f);\n                        InputStream is = new BufferedInputStream(fis);\n                        netProps = new Properties();\n                        netProps.load(is);\n                        is.close();\n                    } catch (IOException e) {\n                    }\n                }\n                return null;\n            }\n        });\n    }\n\n    public ProxySelectorImpl() {\n        super();\n    }\n\n    @Override\n    public void connectFailed(URI uri, SocketAddress sa, IOException ioe) {\n        if (null == uri || null == sa || null == ioe) {\n            // luni.4D=Argument must not be null\"\n            throw new IllegalArgumentException(Messages.getString(\"luni.4D\")); //$NON-NLS-1$\n        }\n    }\n\n    @Override\n    public List<Proxy> select(URI uri) {\n        // argument check\n        if (null == uri) {\n            // luni.4D=Argument must not be null\n            throw new IllegalArgumentException(Messages.getString(\"luni.4D\")); //$NON-NLS-1$\n        }\n        // check scheme\n        String scheme = uri.getScheme();\n        if (null == scheme) {\n            throw new IllegalArgumentException();\n        }\n\n        String host = uri.getHost();\n        Proxy proxy = Proxy.NO_PROXY;\n\n        if (\"http\".equals(scheme)) { //$NON-NLS-1$\n            proxy = selectHttpProxy(host);\n        } else if (\"https\".equals(scheme)) { //$NON-NLS-1$\n            proxy = selectHttpsProxy();\n        } else if (\"ftp\".equals(scheme)) { //$NON-NLS-1$\n            proxy = selectFtpProxy(host);\n        } else if (\"socket\".equals(scheme)) { //$NON-NLS-1$\n            proxy = selectSocksProxy();\n        }\n        List<Proxy> proxyList = new ArrayList<Proxy>(1);\n        proxyList.add(proxy);\n        return proxyList;\n    }\n\n    /*\n     * Gets proxy for http request. 1. gets from \"http.proxyHost\", then gets\n     * port from \"http.proxyPort\", or from \"proxyPort\" if \"http.proxyPort\" is\n     * unavailable. 2. gets from \"proxyHost\" if 1 is unavailable,then get port\n     * from \"proxyPort\", or from \"http.proxyPort\" if \"proxyPort\" is unavailable.\n     * 3. gets from \"socksProxyHost\" if 2 is unavailable.\n     */\n\n    private Proxy selectHttpProxy(String uriHost) {\n        String host;\n        String port = null;\n        Proxy.Type type = Proxy.Type.DIRECT;\n\n        String nonProxyHosts = getSystemProperty(\"http.nonProxyHosts\"); //$NON-NLS-1$\n        // if host is in non proxy host list, returns Proxy.NO_PROXY\n        if (isNonProxyHost(uriHost, nonProxyHosts)) {\n            return Proxy.NO_PROXY;\n        }\n\n        host = getSystemProperty(\"http.proxyHost\"); //$NON-NLS-1$\n        if (null != host) {\n            // case 1: http.proxyHost is set, use exact http proxy\n            type = Proxy.Type.HTTP;\n            port = getSystemPropertyOrAlternative(\"http.proxyPort\", //$NON-NLS-1$\n                    \"proxyPort\", String.valueOf(HTTP_PROXY_PORT)); //$NON-NLS-1$\n        } else if ((host = getSystemProperty(\"proxyHost\", null)) != null) { //$NON-NLS-1$\n            // case 2: proxyHost is set, use exact http proxy\n            type = Proxy.Type.HTTP;\n            port = getSystemPropertyOrAlternative(\"proxyPort\", //$NON-NLS-1$\n                    \"http.proxyPort\", String.valueOf(HTTP_PROXY_PORT)); //$NON-NLS-1$\n\n        } else if ((host = getSystemProperty(\"socksProxyHost\")) != null) { //$NON-NLS-1$\n            // case 3: use socks proxy instead\n            type = Proxy.Type.SOCKS;\n            port = getSystemProperty(\n                    \"socksProxyPort\", String.valueOf(SOCKS_PROXY_PORT)); //$NON-NLS-1$\n        }\n        int defaultPort = (type == Proxy.Type.SOCKS) ? SOCKS_PROXY_PORT\n                : HTTP_PROXY_PORT;\n        return createProxy(type, host, port, defaultPort);\n    }\n\n    /*\n     * Gets proxy for https request.\n     */\n    private Proxy selectHttpsProxy() {\n        String host;\n        String port = null;\n        Proxy.Type type = Proxy.Type.DIRECT;\n\n        host = getSystemProperty(\"https.proxyHost\"); //$NON-NLS-1$\n        if (null != host) {\n            // case 1: use exact https proxy\n            type = Proxy.Type.HTTP;\n            port = getSystemProperty(\n                    \"https.proxyPort\", String.valueOf(HTTPS_PROXY_PORT)); //$NON-NLS-1$\n        } else {\n            host = getSystemProperty(\"socksProxyHost\"); //$NON-NLS-1$\n            if (null != host) {\n                // case 2: use socks proxy instead\n                type = Proxy.Type.SOCKS;\n                port = getSystemProperty(\n                        \"socksProxyPort\", String.valueOf(SOCKS_PROXY_PORT)); //$NON-NLS-1$\n            }\n        }\n        int defaultPort = (type == Proxy.Type.SOCKS) ? SOCKS_PROXY_PORT\n                : HTTPS_PROXY_PORT;\n        return createProxy(type, host, port, defaultPort);\n    }\n\n    /*\n     * Gets proxy for ftp request.\n     */\n    private Proxy selectFtpProxy(String uriHost) {\n        String host;\n        String port = null;\n        Proxy.Type type = Proxy.Type.DIRECT;\n        String nonProxyHosts = getSystemProperty(\"ftp.nonProxyHosts\"); //$NON-NLS-1$\n        // if host is in non proxy host list, returns Proxy.NO_PROXY\n        if (isNonProxyHost(uriHost, nonProxyHosts)) {\n            return Proxy.NO_PROXY;\n        }\n\n        host = getSystemProperty(\"ftp.proxyHost\"); //$NON-NLS-1$\n        if (null != host) {\n            // case 1: use exact ftp proxy\n            type = Proxy.Type.HTTP;\n            port = getSystemProperty(\n                    \"ftp.proxyPort\", String.valueOf(FTP_PROXY_PORT)); //$NON-NLS-1$\n        } else {\n            host = getSystemProperty(\"socksProxyHost\"); //$NON-NLS-1$\n            if (null != host) {\n                // case 2: use socks proxy instead\n                type = Proxy.Type.SOCKS;\n                port = getSystemProperty(\n                        \"socksProxyPort\", String.valueOf(SOCKS_PROXY_PORT)); //$NON-NLS-1$\n            }\n        }\n        int defaultPort = (type == Proxy.Type.SOCKS) ? SOCKS_PROXY_PORT\n                : FTP_PROXY_PORT;\n        return createProxy(type, host, port, defaultPort);\n    }\n\n    /*\n     * Gets proxy for socks request.\n     */\n    private Proxy selectSocksProxy() {\n        String host;\n        String port = null;\n        Proxy.Type type = Proxy.Type.DIRECT;\n\n        host = getSystemProperty(\"socksProxyHost\"); //$NON-NLS-1$\n        if (null != host) {\n            type = Proxy.Type.SOCKS;\n            port = getSystemProperty(\n                    \"socksProxyPort\", String.valueOf(SOCKS_PROXY_PORT)); //$NON-NLS-1$\n        }\n        return createProxy(type, host, port, SOCKS_PROXY_PORT);\n    }\n\n    /*\n     * checks whether the host needs proxy. return true if it doesn't need a\n     * proxy.\n     */\n    private boolean isNonProxyHost(String host, String nonProxyHosts) {\n        // nonProxyHosts is not set\n        if (null == host || null == nonProxyHosts) {\n            return false;\n        }\n        // Construct regex expression of nonProxyHosts\n        int length = nonProxyHosts.length();\n        char ch;\n        StringBuilder buf = new StringBuilder(length);\n        for (int i = 0; i < nonProxyHosts.length(); i++) {\n            ch = nonProxyHosts.charAt(i);\n            switch (ch) {\n                case '.':\n                    buf.append(\"\\\\.\"); //$NON-NLS-1$\n                    break;\n                case '*':\n                    buf.append(\".*\"); //$NON-NLS-1$\n                    break;\n                default:\n                    buf.append(ch);\n            }\n        }\n        String nonProxyHostsReg = buf.toString();\n        // check whether the host is the nonProxyHosts.\n        return host.matches(nonProxyHostsReg);\n    }\n\n    /*\n     * Create Proxy by \"type\",\"host\" and \"port\".\n     */\n    private Proxy createProxy(Proxy.Type type, String host, String port,\n            int defaultPort) {\n        Proxy proxy;\n        if (type == Proxy.Type.DIRECT) {\n            proxy = Proxy.NO_PROXY;\n        } else {\n            int iPort;\n            try {\n                iPort = Integer.valueOf(port).intValue();\n            } catch (NumberFormatException e) {\n                iPort = defaultPort;\n            }\n            proxy = new Proxy(type, InetSocketAddress.createUnresolved(host,\n                    iPort));\n        }\n        return proxy;\n    }\n\n    /*\n     * gets system property, privileged operation. If the value of the property\n     * is null or empty String, it returns defaultValue.\n     */\n    private String getSystemProperty(final String property) {\n        return getSystemProperty(property, null);\n    }\n\n    /*\n     * gets system property, privileged operation. If the value of the property\n     * is null or empty String, it returns defaultValue.\n     */\n    private String getSystemProperty(final String property,\n            final String defaultValue) {\n        String value = AccessController.doPrivileged(new PriviAction<String>(\n                property));\n        if (null == value || \"\".equals(value)) { //$NON-NLS-1$\n            value = (netProps != null)\n                    ? netProps.getProperty(property, defaultValue)\n                    : defaultValue;\n        }\n        return value;\n    }\n\n    /*\n     * gets system property, privileged operation. If the value of \"key\"\n     * property is null, then retrieve value from \"alternative\" property.\n     * Finally, if the value is null or empty String, it returns defaultValue.\n     */\n    private String getSystemPropertyOrAlternative(final String key,\n            final String alternativeKey, final String defaultValue) {\n        String value = getSystemProperty(key);\n        if (value == null) {\n            value = getSystemProperty(alternativeKey);\n            if (null == value) {\n                value = defaultValue;\n            }\n        }\n        return value;\n    }\n}\n",
+    "training_variant": "clean",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-08T18:50:10.466151"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.9946183562278748,
+    "all_class_probabilities": {
+      "AbstractFactory": 1.4933471902622841e-05,
+      "Adapter": 0.0004830220132134855,
+      "Builder": 6.478902650997043e-05,
+      "Decorator": 0.00010040187771664932,
+      "Facade": 0.00013564099208451807,
+      "FactoryMethod": 4.849805191042833e-05,
+      "Memento": 0.00015817441453691572,
+      "None": 0.0001161717955255881,
+      "Observer": 0.0001730027433950454,
+      "Prototype": 0.0014896731590852141,
+      "Proxy": 0.9946183562278748,
+      "Singleton": 0.001686155330389738,
+      "Visitor": 0.0009112792904488742
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "ĠL",
+      "ic",
+      "ensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFound",
+      "ation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ġor",
+      "Ġmore",
+      "Ċ",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagree",
+      "ments",
+      "ĠSee",
+      "Ġthe",
+      "ĠNO",
+      "TICE",
+      "Ġfile",
+      "Ġdistributed",
+      "Ġwith",
+      "Ċ",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "Ċ",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ġto",
+      "ĠYou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "Ċ",
+      "the",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ċ",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "licenses",
+      "LICENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġag",
+      "reed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBA",
+      "SIS",
+      "Ċ",
+      "ĠWITH",
+      "OUT",
+      "ĠW",
+      "AR",
+      "RAN",
+      "TIES",
+      "ĠOR",
+      "ĠCON",
+      "DITION",
+      "S",
+      "ĠOF",
+      "ĠANY",
+      "ĠKIND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgover",
+      "ning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġjava",
+      "net",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Buffered",
+      "InputStream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "InputStream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "InputStream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "security",
+      "Access",
+      "Controller",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Properties",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "har",
+      "mon",
+      "y",
+      "l",
+      "uni",
+      "internal",
+      "n",
+      "ls",
+      "Messages",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "har",
+      "mon",
+      "y",
+      "l",
+      "uni",
+      "util",
+      "Pri",
+      "vi",
+      "Action",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠDefault",
+      "Ġimplementation",
+      "Ġfor",
+      "code",
+      "ĠProxy",
+      "Selector",
+      "Ċ",
+      "Ċ",
+      "Suppress",
+      "Warnings",
+      "unchecked",
+      "Ċ",
+      "class",
+      "ĠProxy",
+      "Selector",
+      "Impl",
+      "Ġextends",
+      "ĠProxy",
+      "Selector",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġint",
+      "ĠHTTP",
+      "PROXY",
+      "PORT",
+      "Ġ80",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġint",
+      "ĠHTTPS",
+      "PROXY",
+      "PORT",
+      "Ġ443",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġint",
+      "ĠFTP",
+      "PROXY",
+      "PORT",
+      "Ġ80",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġint",
+      "ĠSOCKS",
+      "PROXY",
+      "PORT",
+      "Ġ10",
+      "80",
+      "Ċ",
+      "Ċ",
+      "ĠNet",
+      "Ġproperties",
+      "Ġread",
+      "Ġfrom",
+      "Ġnet",
+      "properties",
+      "Ġfile",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "ĠProperties",
+      "Ġnet",
+      "Props",
+      "Ġnull",
+      "Ċ",
+      "Ċ",
+      "Ġread",
+      "Ġnet",
+      "properties",
+      "Ġfile",
+      "Ċ",
+      "Ġstatic",
+      "Ċ",
+      "ĠAccess",
+      "Controller",
+      "do",
+      "Privile",
+      "ged",
+      "new",
+      "Ġjava",
+      "security",
+      "Privile",
+      "ged",
+      "Action",
+      "Ċ",
+      "Ġpublic",
+      "ĠObject",
+      "Ġrun",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 1.1395226936501217
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.19199623480196365
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "theLicense",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": -0.7243498028189342
+      },
+      {
+        "index": 95,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "javanet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "javaioBufferedInputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "javaioFileInputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "javaioInputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.05632299714813355
+      },
+      {
+        "index": 121,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "javasecurityAccessController",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": -0.5718684042358178
+      },
+      {
+        "index": 127,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "javautilProperties",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "orgapacheharmonyluniinternalnlsMessages",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "orgapacheharmonyluniutilPriviAction",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "Default",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "forcode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "ProxySelector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "SuppressWarningsunchecked",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "ProxySelectorImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "ProxySelector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "HTTPPROXYPORT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "80",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "HTTPSPROXYPORT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "443",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "FTPPROXYPORT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "80",
+        "type": "identifier",
+        "shap_value": 0.7890768703106315
+      },
+      {
+        "index": 160,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "SOCKSPROXYPORT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "1080",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 166,
+        "token": "Net",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "read",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 169,
+        "token": "from",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "netproperties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 173,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "Properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "netProps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 176,
+        "token": "null",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 177,
+        "token": "read",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 178,
+        "token": "netproperties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 179,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 180,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 181,
+        "token": "AccessControllerdoPrivilegednew",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 182,
+        "token": "javasecurityPrivilegedAction",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 183,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 184,
+        "token": "Object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 185,
+        "token": "run",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        1.1395226936501217
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.19199623480196365
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20",
+        "identifier",
+        0.0
+      ],
+      [
+        "theLicense",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        -0.7243498028189342
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioBufferedInputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFileInputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioInputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.05632299714813355
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javasecurityAccessController",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        -0.5718684042358178
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilProperties",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheharmonyluniinternalnlsMessages",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheharmonyluniutilPriviAction",
+        "identifier",
+        0.0
+      ],
+      [
+        "Default",
+        "identifier",
+        0.0
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "forcode",
+        "identifier",
+        0.0
+      ],
+      [
+        "ProxySelector",
+        "identifier",
+        0.0
+      ],
+      [
+        "SuppressWarningsunchecked",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProxySelectorImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProxySelector",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "HTTPPROXYPORT",
+        "identifier",
+        0.0
+      ],
+      [
+        "80",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "HTTPSPROXYPORT",
+        "identifier",
+        0.0
+      ],
+      [
+        "443",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "FTPPROXYPORT",
+        "identifier",
+        0.0
+      ],
+      [
+        "80",
+        "identifier",
+        0.7890768703106315
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "SOCKSPROXYPORT",
+        "identifier",
+        0.0
+      ],
+      [
+        "1080",
+        "identifier",
+        0.0
+      ],
+      [
+        "Net",
+        "identifier",
+        0.0
+      ],
+      [
+        "properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "read",
+        "identifier",
+        0.0
+      ],
+      [
+        "from",
+        "identifier",
+        0.0
+      ],
+      [
+        "netproperties",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "Properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "netProps",
+        "identifier",
+        0.0
+      ],
+      [
+        "null",
+        "identifier",
+        0.0
+      ],
+      [
+        "read",
+        "identifier",
+        0.0
+      ],
+      [
+        "netproperties",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "AccessControllerdoPrivilegednew",
+        "identifier",
+        0.0
+      ],
+      [
+        "javasecurityPrivilegedAction",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "Object",
+        "identifier",
+        0.0
+      ],
+      [
+        "run",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.3962459959437825,
+    "syntax_shap_sum": -0.5155454070876841,
+    "identifier_count": 139,
+    "syntax_count": 47,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      130,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      139,
+      141,
+      146,
+      147,
+      152,
+      153,
+      158,
+      159,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      181,
+      184,
+      185
+    ],
+    "syntax_indices": [
+      21,
+      98,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      131,
+      138,
+      140,
+      142,
+      143,
+      144,
+      145,
+      148,
+      149,
+      150,
+      151,
+      154,
+      155,
+      156,
+      157,
+      160,
+      161,
+      162,
+      163,
+      172,
+      173,
+      180,
+      182,
+      183
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.9946183562278748
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

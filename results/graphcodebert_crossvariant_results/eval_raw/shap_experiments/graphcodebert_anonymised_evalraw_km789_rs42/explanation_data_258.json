@@ -1,0 +1,2549 @@
+{
+  "sample_index": 258,
+  "sample_metadata": {
+    "original_text": "/*\n * Copyright 2005-2010 the original author or authors.\n *\n * Licensed under the Apache License, Version 2.0 (the \"License\");\n * you may not use this file except in compliance with the License.\n * You may obtain a copy of the License at\n *\n *      http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n */\npackage org.dozer.classmap;\n\nimport org.apache.commons.lang3.StringUtils;\nimport org.dozer.Mapping;\nimport org.dozer.MappingException;\nimport org.dozer.fieldmap.DozerField;\nimport org.dozer.fieldmap.FieldMap;\nimport org.dozer.fieldmap.GenericFieldMap;\nimport org.dozer.fieldmap.MapFieldMap;\nimport org.dozer.util.DozerConstants;\nimport org.dozer.util.MappingUtils;\nimport org.dozer.util.ReflectionUtils;\n\nimport java.beans.PropertyDescriptor;\nimport java.lang.reflect.Field;\nimport java.lang.reflect.Member;\nimport java.lang.reflect.Method;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map.Entry;\nimport java.util.Set;\n\n/**\n * Internal class for adding implicit field mappings to a ClassMap. Also, builds implicit ClassMap for class mappings\n * that don't have an explicit custom xml mapping. Only intended for internal use.\n *\n * @author tierney.matt\n * @author garsombke.franz\n */\npublic final class ClassMapBuilder {\n\n  private static final String CLASS = \"class\";\n  private static final String CALLBACK = \"callback\";\n  private static final String CALLBACKS = \"callbacks\";\n\n  static final List<ClassMappingGenerator> buildTimeGenerators = new ArrayList<ClassMappingGenerator>();\n  static final List<ClassMappingGenerator> runTimeGenerators = new ArrayList<ClassMappingGenerator>();\n\n  static {\n    buildTimeGenerators.add(new AnnotationPropertiesGenerator());\n    buildTimeGenerators.add(new AnnotationFieldsGenerator());\n    buildTimeGenerators.add(new MapMappingGenerator());\n    buildTimeGenerators.add(new BeanMappingGenerator());\n    buildTimeGenerators.add(new CollectionMappingGenerator());\n\n    runTimeGenerators.add(new AnnotationPropertiesGenerator());\n    runTimeGenerators.add(new AnnotationFieldsGenerator());\n    runTimeGenerators.add(new MapMappingGenerator());\n    runTimeGenerators.add(new BeanMappingGenerator());\n  }\n\n  private ClassMapBuilder() {\n  }\n\n  // TODO Cover with test cases\n  // TODO Remove duplication\n  // TODO Use Dozer Builder if possible ?\n  // TODO Add Exclude Annotation process by separate generator\n  // TODO Add Pluggable Buidlers\n  // TODO Add field matcher based builder\n  // TODO Add annotation based builder\n\n  /**\n   * Builds new default mapping on-the-fly for previously unknown mapped class pairs.\n   *\n   * @param globalConfiguration\n   * @param srcClass\n   * @param destClass\n   * @return\n   */\n  public static ClassMap createDefaultClassMap(Configuration globalConfiguration, Class<?> srcClass, Class<?> destClass) {\n    ClassMap classMap = new ClassMap(globalConfiguration);\n    classMap.setSrcClass(new DozerClass(srcClass.getName(), srcClass, globalConfiguration.getBeanFactory(), null, null, null, null,\n        DozerConstants.DEFAULT_MAP_NULL_POLICY, DozerConstants.DEFAULT_MAP_EMPTY_STRING_POLICY, false));\n    classMap.setDestClass(new DozerClass(destClass.getName(), destClass, globalConfiguration.getBeanFactory(), null, null, null,\n        null, DozerConstants.DEFAULT_MAP_NULL_POLICY, DozerConstants.DEFAULT_MAP_EMPTY_STRING_POLICY, false));\n\n    generateMapping(classMap, globalConfiguration, buildTimeGenerators);\n    return classMap;\n  }\n\n  /**\n   * Prepares default mappings based on provided mapping definition\n   *\n   * @param classMappings\n   * @param globalConfiguration\n   */\n  public static void addDefaultFieldMappings(ClassMappings classMappings, Configuration globalConfiguration) {\n    Set<Entry<String, ClassMap>> entries = classMappings.getAll().entrySet();\n    for (Entry<String, ClassMap> entry : entries) {\n      ClassMap classMap = entry.getValue();\n      generateMapping(classMap, globalConfiguration, runTimeGenerators);\n    }\n  }\n\n  private static void generateMapping(ClassMap classMap, Configuration configuration, List<ClassMappingGenerator> mappingGenerators) {\n    if (!classMap.isWildcard()) {\n      return;\n    }\n\n    for (ClassMappingGenerator generator : mappingGenerators) {\n      if (generator.accepts(classMap)) {\n        if (generator.apply(classMap, configuration)) {\n          return;\n        }\n      }\n    }\n  }\n\n  static boolean shouldIgnoreField(String fieldName, Class<?> srcType, Class<?> destType) {\n    if (CLASS.equals(fieldName)) {\n      return true;\n    }\n    if ((CALLBACK.equals(fieldName) || CALLBACKS.equals(fieldName))\n        && (MappingUtils.isProxy(srcType) || MappingUtils.isProxy(destType))) {\n      return true;\n    }\n    return false;\n  }\n\n  public static interface ClassMappingGenerator {\n\n    boolean accepts(ClassMap classMap);\n\n    boolean apply(ClassMap classMap, Configuration configuration);\n\n  }\n\n  public static class MapMappingGenerator implements ClassMappingGenerator {\n\n    public boolean accepts(ClassMap classMap) {\n      Class<?> srcClass = classMap.getSrcClassToMap();\n      Class<?> destClass = classMap.getDestClassToMap();\n\n      return MappingUtils.isSupportedMap(srcClass) || classMap.getSrcClassMapGetMethod() != null\n          || MappingUtils.isSupportedMap(destClass) || classMap.getDestClassMapGetMethod() != null;\n    }\n\n    public boolean apply(ClassMap classMap, Configuration configuration) {\n      Class<?> srcClass = classMap.getSrcClassToMap();\n      Class<?> destClass = classMap.getDestClassToMap();\n      PropertyDescriptor[] properties;\n      boolean destinationIsMap = false;\n\n      if (MappingUtils.isSupportedMap(srcClass) || classMap.getSrcClassMapGetMethod() != null) {\n        properties = ReflectionUtils.getPropertyDescriptors(destClass);\n      } else {\n        properties = ReflectionUtils.getPropertyDescriptors(srcClass);\n        destinationIsMap = true;\n      }\n\n      for (PropertyDescriptor property : properties) {\n        String fieldName = property.getName();\n\n        if (shouldIgnoreField(fieldName, srcClass, destClass)) {\n          continue;\n        }\n\n        // already mapped\n        if (destinationIsMap && classMap.getFieldMapUsingSrc(fieldName) != null) {\n          continue;\n        }\n\n        // already mapped\n        if (!destinationIsMap && classMap.getFieldMapUsingDest(fieldName, true) != null) {\n          continue;\n        }\n\n        FieldMap fieldMap = new MapFieldMap(classMap);\n        DozerField srcField = new DozerField(MappingUtils.isSupportedMap(srcClass) ? DozerConstants.SELF_KEYWORD : fieldName, null);\n        srcField.setKey(fieldName);\n\n        if (StringUtils.isNotEmpty(classMap.getSrcClassMapGetMethod())\n            || StringUtils.isNotEmpty(classMap.getSrcClassMapSetMethod())) {\n          srcField.setMapGetMethod(classMap.getSrcClassMapGetMethod());\n          srcField.setMapSetMethod(classMap.getSrcClassMapSetMethod());\n          srcField.setName(DozerConstants.SELF_KEYWORD);\n        }\n\n        DozerField destField = new DozerField(MappingUtils.isSupportedMap(destClass) ? DozerConstants.SELF_KEYWORD : fieldName,\n            null);\n        srcField.setKey(fieldName);\n\n        if (StringUtils.isNotEmpty(classMap.getDestClassMapGetMethod())\n            || StringUtils.isNotEmpty(classMap.getDestClassMapSetMethod())) {\n          destField.setMapGetMethod(classMap.getDestClassMapGetMethod());\n          destField.setMapSetMethod(classMap.getDestClassMapSetMethod());\n          destField.setName(DozerConstants.SELF_KEYWORD);\n        }\n\n        fieldMap.setSrcField(srcField);\n        fieldMap.setDestField(destField);\n\n        classMap.addFieldMapping(fieldMap);\n      }\n      return true;\n    }\n  }\n\n  public static class BeanMappingGenerator implements ClassMappingGenerator {\n\n    public boolean accepts(ClassMap classMap) {\n      return true;\n    }\n\n    public boolean apply(ClassMap classMap, Configuration configuration) {\n      Class<?> srcClass = classMap.getSrcClassToMap();\n      Class<?> destClass = classMap.getDestClassToMap();\n\n      PropertyDescriptor[] destProperties = ReflectionUtils.getPropertyDescriptors(destClass);\n      for (PropertyDescriptor destPropertyDescriptor : destProperties) {\n        String fieldName = destPropertyDescriptor.getName();\n\n        if (shouldIgnoreField(fieldName, srcClass, destClass)) {\n          continue;\n        }\n\n        // If field has already been accounted for, then skip\n        if (classMap.getFieldMapUsingDest(fieldName) != null || classMap.getFieldMapUsingSrc(fieldName) != null) {\n          continue;\n        }\n\n        // If destination field does not have a write method, then skip\n        if (destPropertyDescriptor.getWriteMethod() == null && ReflectionUtils.getNonVoidSetter(destClass, fieldName) == null) {\n          continue;\n        }\n\n        PropertyDescriptor srcProperty = ReflectionUtils.findPropertyDescriptor(srcClass, fieldName, null);\n\n        // If the sourceProperty is null we know that there is not a corresponding property to map to.\n        // If source property does not have a read method, then skip\n        if (srcProperty == null || srcProperty.getReadMethod() == null) {\n          continue;\n        }\n\n        addGenericMapping(classMap, configuration, fieldName, fieldName);\n      }\n      return false;\n    }\n  }\n\n  public static class CollectionMappingGenerator implements ClassMappingGenerator {\n\n    public boolean accepts(ClassMap classMap) {\n      Class<?> srcClass = classMap.getSrcClassToMap();\n      Class<?> destClass = classMap.getDestClassToMap();\n      return MappingUtils.isSupportedCollection(srcClass) && MappingUtils.isSupportedCollection(destClass);\n    }\n\n    public boolean apply(ClassMap classMap, Configuration configuration) {\n      FieldMap fieldMap = new GenericFieldMap(classMap);\n      DozerField selfReference = new DozerField(DozerConstants.SELF_KEYWORD, null);\n      fieldMap.setSrcField(selfReference);\n      fieldMap.setDestField(selfReference);\n      classMap.addFieldMapping(fieldMap);\n      return true;\n    }\n  }\n\n  public static class AnnotationPropertiesGenerator implements ClassMappingGenerator {\n\n    public boolean accepts(ClassMap classMap) {\n      return true;\n    }\n\n    public boolean apply(ClassMap classMap, Configuration configuration) {\n      Class<?> srcType = classMap.getSrcClassToMap();\n      PropertyDescriptor[] srcProperties = ReflectionUtils.getPropertyDescriptors(srcType);\n      for (PropertyDescriptor property : srcProperties) {\n        Method readMethod = property.getReadMethod();\n        if (readMethod != null) {\n          Mapping mapping = readMethod.getAnnotation(Mapping.class);\n          String propertyName = property.getName();\n          if (mapping != null) {\n            validate(mapping, readMethod);\n            String pairName = mapping.value();\n            addGenericMapping(classMap, configuration, propertyName, pairName);\n          }\n        }\n      }\n\n      Class<?> destType = classMap.getDestClassToMap();\n      PropertyDescriptor[] destProperties = ReflectionUtils.getPropertyDescriptors(destType);\n      for (PropertyDescriptor property : destProperties) {\n        Method readMethod = property.getReadMethod();\n        if (readMethod != null) {\n          Mapping mapping = readMethod.getAnnotation(Mapping.class);\n          String propertyName = property.getName();\n          if (mapping != null) {\n            validate(mapping, readMethod);\n            String pairName = mapping.value();\n            addGenericMapping(classMap, configuration, pairName, propertyName);\n          }\n        }\n      }\n\n      return false;\n    }\n  }\n\n  public static class AnnotationFieldsGenerator implements ClassMappingGenerator {\n\n    public boolean accepts(ClassMap classMap) {\n      return true;\n    }\n\n    public boolean apply(ClassMap classMap, Configuration configuration) {\n      Class<?> srcType = classMap.getSrcClassToMap();\n      Field[] srcFields = srcType.getDeclaredFields();\n      for (Field field : srcFields) {\n        Mapping mapping = field.getAnnotation(Mapping.class);\n        String fieldName = field.getName();\n        if (mapping != null) {\n          validate(mapping, field);\n          String pairName = mapping.value();\n          addFieldMapping(classMap, configuration, fieldName, pairName);\n        }\n      }\n\n      Class<?> destType = classMap.getDestClassToMap();\n      Field[] destFields = destType.getDeclaredFields();\n      for (Field field : destFields) {\n        Mapping mapping = field.getAnnotation(Mapping.class);\n        String fieldName = field.getName();\n        if (mapping != null) {\n          validate(mapping, field);\n          String pairName = mapping.value();\n          addFieldMapping(classMap, configuration, pairName, fieldName);\n        }\n      }\n\n      return false;\n    }\n  }\n\n  private static void addFieldMapping(ClassMap classMap, Configuration configuration, String srcName, String destName) {\n    FieldMap fieldMap = new GenericFieldMap(classMap);\n\n    DozerField sourceField = new DozerField(srcName, null);\n    DozerField destField = new DozerField(destName, null);\n\n    sourceField.setAccessible(true);\n    destField.setAccessible(true);\n\n    fieldMap.setSrcField(sourceField);\n    fieldMap.setDestField(destField);\n\n    // add CopyByReferences per defect #1728159\n    MappingUtils.applyGlobalCopyByReference(configuration, fieldMap, classMap);\n    classMap.addFieldMapping(fieldMap);\n  }\n\n  private static void addGenericMapping(ClassMap classMap, Configuration configuration, String srcName, String destName) {\n    FieldMap fieldMap = new GenericFieldMap(classMap);\n\n    fieldMap.setSrcField(new DozerField(srcName, null));\n    fieldMap.setDestField(new DozerField(destName, null));\n\n    // add CopyByReferences per defect #1728159\n    MappingUtils.applyGlobalCopyByReference(configuration, fieldMap, classMap);\n    classMap.addFieldMapping(fieldMap);\n  }\n\n  private static void validate(Mapping annotation, Member member) {\n    if (annotation.value().trim().equals(\"\")) {\n      throw new MappingException(\"Mapping annotation value missing at \" + member.getDeclaringClass().getName() + \".\"\n          + member.getName());\n    }\n  }\n\n}",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T04:37:35.592817"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.5879817605018616,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.044433292001485825,
+      "Adapter": 0.0009690819424577057,
+      "Builder": 0.16923004388809204,
+      "Decorator": 0.0012309624580666423,
+      "Facade": 0.5879817605018616,
+      "FactoryMethod": 0.11838750541210175,
+      "Memento": 0.002469992497935891,
+      "None": 0.0036732268054038286,
+      "Observer": 0.0036486058961600065,
+      "Prototype": 0.003528117435052991,
+      "Proxy": 0.027427105233073235,
+      "Singleton": 0.0207525622099638,
+      "Visitor": 0.01626780442893505
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "Ġ2005",
+      "2010",
+      "Ġthe",
+      "Ġoriginal",
+      "Ġauthor",
+      "Ġor",
+      "Ġauthors",
+      "Ċ",
+      "Ċ",
+      "ĠLicensed",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "License",
+      "Ċ",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "Ċ",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "do",
+      "zer",
+      "class",
+      "map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "comm",
+      "ons",
+      "lang",
+      "3",
+      "String",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "M",
+      "apping",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "M",
+      "apping",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "field",
+      "map",
+      "Do",
+      "zer",
+      "Field",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "field",
+      "map",
+      "Field",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "field",
+      "map",
+      "Generic",
+      "Field",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "field",
+      "map",
+      "Map",
+      "Field",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "util",
+      "Do",
+      "zer",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "util",
+      "M",
+      "apping",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "do",
+      "zer",
+      "util",
+      "Ref",
+      "lection",
+      "Ut",
+      "ils",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "beans",
+      "Property",
+      "Desc",
+      "ript",
+      "or",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Field",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Member",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "reflect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Entry",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠInternal",
+      "Ġclass",
+      "Ġfor",
+      "Ġadding",
+      "Ġimplicit",
+      "Ġfield",
+      "Ġm",
+      "appings",
+      "Ġto",
+      "Ġa",
+      "ĠClass",
+      "Map",
+      "ĠAlso",
+      "Ġbuilds",
+      "Ġimplicit",
+      "ĠClass",
+      "Map",
+      "Ġfor",
+      "Ġclass",
+      "Ġm",
+      "appings",
+      "Ċ",
+      "Ġthat",
+      "Ġdon",
+      "'t",
+      "Ġhave",
+      "Ġan",
+      "Ġexplicit",
+      "Ġcustom",
+      "Ġxml",
+      "Ġmapping",
+      "ĠOnly",
+      "Ġintended",
+      "Ġfor",
+      "Ġinternal",
+      "Ġuse",
+      "Ċ",
+      "Ċ",
+      "author",
+      "Ġtier",
+      "ney",
+      "m",
+      "att",
+      "Ċ",
+      "author",
+      "Ġg",
+      "ars",
+      "omb",
+      "ke",
+      "f",
+      "ran",
+      "z",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġfinal",
+      "Ġclass",
+      "ĠClass",
+      "Map",
+      "Builder",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠCLASS",
+      "class",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠCALL",
+      "BACK",
+      "callback",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠCALL",
+      "BACK",
+      "S",
+      "call",
+      "backs",
+      "ĊĊ",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠList",
+      "Class",
+      "M",
+      "apping",
+      "Gener",
+      "ator",
+      "Ġbuild",
+      "Time",
+      "Gener",
+      "ators"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "20052010",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "original",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.5424847856710441
+      },
+      {
+        "index": 5,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "authors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0034113588347626277
+      },
+      {
+        "index": 13,
+        "token": "20theLicense",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": -0.07240094204776819
+      },
+      {
+        "index": 27,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": -0.04727419926346951
+      },
+      {
+        "index": 49,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.16903513934387324
+      },
+      {
+        "index": 59,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.2512948009337373
+      },
+      {
+        "index": 61,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.03459181118202591
+      },
+      {
+        "index": 74,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "orgdozerclassmap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "orgapachecommonslang3StringUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "orgdozerMapping",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "orgdozerMappingException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.04650937308720271
+      },
+      {
+        "index": 91,
+        "token": "orgdozerfieldmapDozerField",
+        "type": "identifier",
+        "shap_value": 0.16903513934387315
+      },
+      {
+        "index": 92,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "orgdozerfieldmapFieldMap",
+        "type": "identifier",
+        "shap_value": -0.039261139039022994
+      },
+      {
+        "index": 94,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "orgdozerfieldmapGenericFieldMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "orgdozerfieldmapMapFieldMap",
+        "type": "identifier",
+        "shap_value": -0.2713199148892339
+      },
+      {
+        "index": 98,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "orgdozerutilDozerConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "orgdozerutilMappingUtils",
+        "type": "identifier",
+        "shap_value": -0.2013111682360256
+      },
+      {
+        "index": 102,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "orgdozerutilReflectionUtils",
+        "type": "identifier",
+        "shap_value": -0.03103130953078558
+      },
+      {
+        "index": 104,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "javabeansPropertyDescriptor",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "javalangreflectField",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "javalangreflectMember",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "javautilMapEntry",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "Internal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "adding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "implicit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "field",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "mappings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "ClassMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "Also",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "builds",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "implicit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "ClassMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "mappings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "don't",
+        "type": "identifier",
+        "shap_value": 0.07488064612996342
+      },
+      {
+        "index": 139,
+        "token": "have",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "explicit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "custom",
+        "type": "identifier",
+        "shap_value": -0.008415368847034007
+      },
+      {
+        "index": 143,
+        "token": "xml",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "mapping",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "Only",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "intended",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "internal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "tierneymatt",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "garsombkefranz",
+        "type": "identifier",
+        "shap_value": -0.16017126507108997
+      },
+      {
+        "index": 154,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "ClassMapBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": -0.039261139039022994
+      },
+      {
+        "index": 161,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "CLASSclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 166,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "CALLBACKcallback",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 169,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "CALLBACKScallbacks",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 173,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "ListClassMappingGenerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 176,
+        "token": "buildTimeGenerators",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "20052010",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "original",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.5424847856710441
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "authors",
+        "identifier",
+        0.0
+      ],
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0034113588347626277
+      ],
+      [
+        "20theLicense",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        -0.07240094204776819
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        -0.04727419926346951
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.16903513934387324
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.2512948009337373
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.03459181118202591
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerclassmap",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonslang3StringUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerMapping",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerMappingException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.04650937308720271
+      ],
+      [
+        "orgdozerfieldmapDozerField",
+        "identifier",
+        0.16903513934387315
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerfieldmapFieldMap",
+        "identifier",
+        -0.039261139039022994
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerfieldmapGenericFieldMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerfieldmapMapFieldMap",
+        "identifier",
+        -0.2713199148892339
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerutilDozerConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerutilMappingUtils",
+        "identifier",
+        -0.2013111682360256
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgdozerutilReflectionUtils",
+        "identifier",
+        -0.03103130953078558
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javabeansPropertyDescriptor",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectField",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMember",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMapEntry",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "Internal",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "adding",
+        "identifier",
+        0.0
+      ],
+      [
+        "implicit",
+        "identifier",
+        0.0
+      ],
+      [
+        "field",
+        "identifier",
+        0.0
+      ],
+      [
+        "mappings",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "ClassMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "Also",
+        "identifier",
+        0.0
+      ],
+      [
+        "builds",
+        "identifier",
+        0.0
+      ],
+      [
+        "implicit",
+        "identifier",
+        0.0
+      ],
+      [
+        "ClassMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "mappings",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "don't",
+        "identifier",
+        0.07488064612996342
+      ],
+      [
+        "have",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.0
+      ],
+      [
+        "explicit",
+        "identifier",
+        0.0
+      ],
+      [
+        "custom",
+        "identifier",
+        -0.008415368847034007
+      ],
+      [
+        "xml",
+        "identifier",
+        0.0
+      ],
+      [
+        "mapping",
+        "identifier",
+        0.0
+      ],
+      [
+        "Only",
+        "identifier",
+        0.0
+      ],
+      [
+        "intended",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "internal",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.0
+      ],
+      [
+        "tierneymatt",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.0
+      ],
+      [
+        "garsombkefranz",
+        "identifier",
+        -0.16017126507108997
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClassMapBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        -0.039261139039022994
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "CLASSclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "CALLBACKcallback",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "CALLBACKScallbacks",
+        "identifier",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListClassMappingGenerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildTimeGenerators",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.41354837451485,
+    "syntax_shap_sum": -0.0857705121262257,
+    "identifier_count": 127,
+    "syntax_count": 50,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91,
+      93,
+      95,
+      97,
+      99,
+      101,
+      103,
+      120,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      157,
+      162,
+      167,
+      172,
+      175,
+      176
+    ],
+    "syntax_indices": [
+      71,
+      82,
+      84,
+      86,
+      88,
+      90,
+      92,
+      94,
+      96,
+      98,
+      100,
+      102,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      121,
+      122,
+      134,
+      135,
+      147,
+      154,
+      155,
+      156,
+      158,
+      159,
+      160,
+      161,
+      163,
+      164,
+      165,
+      166,
+      168,
+      169,
+      170,
+      171,
+      173,
+      174
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.5879817605018616
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

@@ -1,0 +1,1158 @@
+{
+  "sample_index": 246,
+  "sample_metadata": {
+    "original_text": "package org.apache.cxf.tools.wsdlto.frontend.jaxws.wsdl11;\n\n\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.logging.Logger;\n\nimport javax.jws.soap.SOAPBinding;\nimport javax.wsdl.Binding;\nimport javax.wsdl.BindingOperation;\nimport javax.wsdl.Definition;\nimport javax.wsdl.Fault;\nimport javax.wsdl.Operation;\nimport javax.wsdl.PortType;\nimport javax.wsdl.Service;\nimport javax.wsdl.extensions.ExtensionRegistry;\nimport javax.wsdl.xml.WSDLReader;\n\nimport org.w3c.dom.Element;\nimport org.xml.sax.InputSource;\n\nimport org.apache.cxf.Bus;\nimport org.apache.cxf.binding.soap.SOAPBindingUtil;\nimport org.apache.cxf.catalog.OASISCatalogManager;\nimport org.apache.cxf.common.i18n.Message;\nimport org.apache.cxf.common.logging.LogUtils;\nimport org.apache.cxf.common.util.URIParserUtil;\nimport org.apache.cxf.tools.common.ToolConstants;\nimport org.apache.cxf.tools.common.ToolException;\nimport org.apache.cxf.tools.validator.internal.WSDL11Validator;\nimport org.apache.cxf.tools.wsdlto.core.AbstractWSDLBuilder;\nimport org.apache.cxf.tools.wsdlto.frontend.jaxws.customization.CustomizationParser;\nimport org.apache.cxf.tools.wsdlto.frontend.jaxws.customization.JAXWSBinding;\nimport org.apache.cxf.tools.wsdlto.frontend.jaxws.customization.JAXWSBindingDeserializer;\nimport org.apache.cxf.tools.wsdlto.frontend.jaxws.customization.JAXWSBindingSerializer;\nimport org.apache.cxf.wsdl.WSDLManager;\nimport org.apache.cxf.wsdl11.WSDLDefinitionBuilder;\n\npublic class JAXWSDefinitionBuilder extends AbstractWSDLBuilder {\n\n    protected static final Logger LOG = LogUtils.getL7dLogger(JAXWSDefinitionBuilder.class);\n    protected CustomizationParser cusParser;\n\n    private Definition wsdlDefinition;\n\n    private List<InputSource> jaxbBindings;\n    private Element handlerChain;\n\n    public JAXWSDefinitionBuilder() {\n    }\n\n    public Definition build() {\n        String wsdlURL = (String)context.get(ToolConstants.CFG_WSDLURL);\n        return build(wsdlURL);\n    }\n\n    public Definition build(String wsdlURL) {\n        WSDLManager mgr = bus.getExtension(WSDLManager.class);\n        registerJaxwsExtension(mgr.getExtensionRegistry());\n        \n        WSDLDefinitionBuilder builder = new WSDLDefinitionBuilder(this.bus);\n        wsdlDefinition = builder.build(wsdlURL);\n        context.put(Bus.class, bus);\n        context.put(ToolConstants.IMPORTED_DEFINITION, builder.getImportedDefinitions());\n        checkSupported(wsdlDefinition);\n        return wsdlDefinition;\n    }\n\n    private void registerJaxwsExtension(ExtensionRegistry registry) {\n        registerJAXWSBinding(registry, Definition.class);\n        registerJAXWSBinding(registry, Service.class);\n        registerJAXWSBinding(registry, Fault.class);\n        registerJAXWSBinding(registry, PortType.class);\n        registerJAXWSBinding(registry, Operation.class);\n        registerJAXWSBinding(registry, Binding.class);\n        registerJAXWSBinding(registry, BindingOperation.class);\n    }\n\n    private void registerJAXWSBinding(ExtensionRegistry registry, Class<?> clz) {\n        registry.registerSerializer(clz, ToolConstants.JAXWS_BINDINGS, new JAXWSBindingSerializer());\n        registry.registerDeserializer(clz, ToolConstants.JAXWS_BINDINGS, new JAXWSBindingDeserializer());\n        registry.mapExtensionTypes(clz, ToolConstants.JAXWS_BINDINGS, JAXWSBinding.class);\n    }\n\n    public void customize() {\n        if (!context.containsKey(ToolConstants.CFG_BINDING)) {\n            return;\n        }\n        WSDLManager mgr = bus.getExtension(WSDLManager.class);\n        mgr.removeDefinition(wsdlDefinition);\n        cusParser = new CustomizationParser();\n        cusParser.parse(context);\n\n        jaxbBindings = cusParser.getJaxbBindings();\n        handlerChain = cusParser.getHandlerChains();\n\n\n        context.setJaxbBindingFiles(jaxbBindings);\n        context.put(ToolConstants.HANDLER_CHAIN, handlerChain);\n        \n        \n        \n        try {\n            this.wsdlDefinition = buildCustomizedDefinition();\n        } catch (Exception e) {\n            Message msg = new Message(\"FAIL_TO_CREATE_WSDL_DEFINITION\",\n                                      LOG,\n                                     (String)context.get(ToolConstants.CFG_WSDLURL));\n            throw new RuntimeException(msg.toString(), e);\n        }\n\n    }\n\n    private void checkSupported(Definition def) throws ToolException {\n        if (isRPCEncoded(def)) {\n            org.apache.cxf.common.i18n.Message msg =\n                new org.apache.cxf.common.i18n.Message(\"UNSUPPORTED_RPC_ENCODED\"\n                                                       , LOG);\n            throw new ToolException(msg);\n        }\n    }\n\n    private boolean isRPCEncoded(Definition def) {\n        Iterator<?> ite1 = def.getBindings().values().iterator();\n        while (ite1.hasNext()) {\n            Binding binding = (Binding)ite1.next();\n            String bindingStyle = SOAPBindingUtil.getBindingStyle(binding);\n\n            Iterator<?> ite2 = binding.getBindingOperations().iterator();\n            while (ite2.hasNext()) {\n                BindingOperation bop = (BindingOperation)ite2.next();\n                String bopStyle = SOAPBindingUtil.getSOAPOperationStyle(bop);\n\n                String outputUse = \"\";\n                if (SOAPBindingUtil.getBindingOutputSOAPBody(bop) != null) {\n                    outputUse = SOAPBindingUtil.getBindingOutputSOAPBody(bop).getUse();\n                }\n                String inputUse = \"\";\n                if (SOAPBindingUtil.getBindingInputSOAPBody(bop) != null) {\n                    inputUse = SOAPBindingUtil.getBindingInputSOAPBody(bop).getUse();\n                }\n                if ((SOAPBinding.Style.RPC.name().equalsIgnoreCase(bindingStyle) || SOAPBinding.Style.RPC\n                    .name().equalsIgnoreCase(bopStyle))\n                    && (SOAPBinding.Use.ENCODED.name().equalsIgnoreCase(inputUse) || SOAPBinding.Use.ENCODED\n                        .name().equalsIgnoreCase(outputUse))) {\n                    return true;\n                }\n            }\n        }\n        return false;\n    }\n\n    private Definition buildCustomizedDefinition() throws Exception {      \n        Map<String, Element> eleMap = cusParser.getCustomizedWSDLElements();        \n        String wsdlUrl = URIParserUtil.getAbsoluteURI((String)context.get(ToolConstants.CFG_WSDLURL));\n        CustomizedWSDLLocator wsdlLocator = new CustomizedWSDLLocator(wsdlUrl, eleMap);\n        wsdlLocator.setCatalogResolver(OASISCatalogManager.getCatalogManager(bus));\n        \n        WSDLManager mgr = bus.getExtension(WSDLManager.class);\n        WSDLReader reader = mgr.getWSDLFactory().newWSDLReader();\n        reader.setFeature(\"javax.wsdl.verbose\", false);\n        reader.setExtensionRegistry(mgr.getExtensionRegistry());       \n\n        Element el = eleMap.get(wsdlLocator.getBaseURI());\n        if (el == null) {\n            el = (Element)cusParser.getWSDLNode();\n        }\n\n        return reader.readWSDL(wsdlLocator, el);\n    }\n\n    public Definition getWSDLModel() {\n        if (this.wsdlDefinition == null) {\n            this.build();\n            this.customize();\n        }\n\n        return this.wsdlDefinition;\n    }\n\n\n\n    public boolean validate(final Definition def) throws ToolException {\n        return new WSDL11Validator(def, context, bus).isValid();\n    }\n    \n}",
+    "variant": "clean",
+    "timestamp": "2025-12-23T20:45:56.157424"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9932622313499451,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0004331431118771434,
+      "Adapter": 0.0007178765372373164,
+      "Builder": 0.9932622313499451,
+      "Decorator": 0.00037076862645335495,
+      "Facade": 0.0016729687340557575,
+      "FactoryMethod": 0.0005340519128367305,
+      "Memento": 0.00022691978665534407,
+      "None": 0.000331980234477669,
+      "Observer": 0.00039706696406938136,
+      "Prototype": 0.00037032566615380347,
+      "Proxy": 0.0005122917355038226,
+      "Singleton": 0.0003344047290738672,
+      "Visitor": 0.0008360123028978705
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "ws",
+      "dl",
+      "to",
+      "front",
+      "end",
+      "j",
+      "ax",
+      "ws",
+      "ws",
+      "dl",
+      "11",
+      "ĊĊ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "log",
+      "ging",
+      "Log",
+      "ger",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "j",
+      "ws",
+      "so",
+      "ap",
+      "SO",
+      "AP",
+      "B",
+      "inding",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Port",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "ext",
+      "ensions",
+      "Ext",
+      "ension",
+      "Reg",
+      "istry",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "xml",
+      "W",
+      "SD",
+      "L",
+      "Reader",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "w",
+      "3",
+      "c",
+      "dom",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "xml",
+      "s",
+      "ax",
+      "Input",
+      "Source",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "Bus",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "so",
+      "ap",
+      "SO",
+      "AP",
+      "B",
+      "inding",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "cat",
+      "alog",
+      "O",
+      "AS",
+      "ISC",
+      "atal",
+      "og",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "common",
+      "i",
+      "18",
+      "n",
+      "Message",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "common",
+      "log",
+      "ging",
+      "Log",
+      "Ut",
+      "ils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "common",
+      "util",
+      "UR",
+      "IP",
+      "arser",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "common",
+      "Tool",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "common",
+      "Tool",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "valid",
+      "ator",
+      "internal",
+      "W",
+      "SD",
+      "L",
+      "11",
+      "Valid",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "ws",
+      "dl",
+      "to",
+      "core",
+      "Abstract",
+      "W",
+      "SD",
+      "L",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "ws",
+      "dl",
+      "to",
+      "front",
+      "end",
+      "j",
+      "ax",
+      "ws",
+      "custom",
+      "ization",
+      "Custom",
+      "ization",
+      "Parser",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "ws",
+      "dl",
+      "to",
+      "front",
+      "end",
+      "j",
+      "ax",
+      "ws",
+      "custom",
+      "ization",
+      "J",
+      "AX",
+      "W",
+      "SB",
+      "inding",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "ws",
+      "dl",
+      "to",
+      "front",
+      "end",
+      "j",
+      "ax",
+      "ws",
+      "custom",
+      "ization",
+      "J",
+      "AX",
+      "W",
+      "SB",
+      "inding",
+      "Des",
+      "erial",
+      "izer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "ws",
+      "dl"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachecxftoolswsdltofrontendjaxwswsdl11",
+        "type": "identifier",
+        "shap_value": 2.9906024638991275
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.46718688852081264
+      },
+      {
+        "index": 5,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilloggingLogger",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javaxjwssoapSOAPBinding",
+        "type": "identifier",
+        "shap_value": 0.35220048248879776
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javaxwsdlBinding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javaxwsdlBindingOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javaxwsdlDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javaxwsdlFault",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javaxwsdlOperation",
+        "type": "identifier",
+        "shap_value": -0.28793375553442374
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "javaxwsdlPortType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javaxwsdlService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "javaxwsdlextensionsExtensionRegistry",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "javaxwsdlxmlWSDLReader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgw3cdomElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgxmlsaxInputSource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachecxfBus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachecxfbindingsoapSOAPBindingUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachecxfcatalogOASISCatalogManager",
+        "type": "identifier",
+        "shap_value": 0.1258103515692064
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachecxfcommoni18nMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachecxfcommonloggingLogUtils",
+        "type": "identifier",
+        "shap_value": -0.18788791598775223
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgapachecxfcommonutilURIParserUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgapachecxftoolscommonToolConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgapachecxftoolscommonToolException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgapachecxftoolsvalidatorinternalWSDL11Validator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgapachecxftoolswsdltocoreAbstractWSDLBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgapachecxftoolswsdltofrontendjaxwscustomizationCustomizationParser",
+        "type": "identifier",
+        "shap_value": -0.01096187620116956
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgapachecxftoolswsdltofrontendjaxwscustomizationJAXWSBinding",
+        "type": "identifier",
+        "shap_value": -0.3960068578228486
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgapachecxftoolswsdltofrontendjaxwscustomizationJAXWSBindingDeserializer",
+        "type": "identifier",
+        "shap_value": 0.1073614521263821
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgapachecxftoolswsdl",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolswsdltofrontendjaxwswsdl11",
+        "identifier",
+        2.9906024638991275
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.46718688852081264
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilloggingLogger",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxjwssoapSOAPBinding",
+        "identifier",
+        0.35220048248879776
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBinding",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlFault",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOperation",
+        "identifier",
+        -0.28793375553442374
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPortType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlextensionsExtensionRegistry",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlxmlWSDLReader",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgw3cdomElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgxmlsaxInputSource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfBus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingsoapSOAPBindingUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcatalogOASISCatalogManager",
+        "identifier",
+        0.1258103515692064
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcommoni18nMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcommonloggingLogUtils",
+        "identifier",
+        -0.18788791598775223
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfcommonutilURIParserUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolscommonToolConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolscommonToolException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolsvalidatorinternalWSDL11Validator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolswsdltocoreAbstractWSDLBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolswsdltofrontendjaxwscustomizationCustomizationParser",
+        "identifier",
+        -0.01096187620116956
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolswsdltofrontendjaxwscustomizationJAXWSBinding",
+        "identifier",
+        -0.3960068578228486
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolswsdltofrontendjaxwscustomizationJAXWSBindingDeserializer",
+        "identifier",
+        0.1073614521263821
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolswsdl",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.6931843445373196,
+    "syntax_shap_sum": 0.46718688852081264,
+    "identifier_count": 27,
+    "syntax_count": 35,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9932622313499451
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

@@ -1,0 +1,1909 @@
+{
+  "sample_index": 233,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.internal.core.model;\n\nimport java.util.HashMap;\nimport java.util.Map;\n\nimport org.eclipse.cdt.core.model.AssemblyLanguage;\nimport org.eclipse.cdt.core.model.CModelException;\nimport org.eclipse.cdt.core.model.IContributedModelBuilder;\nimport org.eclipse.cdt.core.model.ITranslationUnit;\nimport org.eclipse.cdt.core.parser.IToken;\nimport org.eclipse.cdt.core.parser.OffsetLimitReachedException;\nimport org.eclipse.cdt.internal.core.parser.scanner.ILexerLog;\nimport org.eclipse.cdt.internal.core.parser.scanner.Lexer;\nimport org.eclipse.cdt.internal.core.parser.scanner.Lexer.LexerOptions;\nimport org.eclipse.cdt.internal.core.parser.scanner.Token;\n\n\n[CLASS] public class AsmModelBuilder implements IContributedModelBuilder {\n\n[CLASS] \tprivate static final class AsmDirective {\n[VAR] \t\tprivate static final AsmDirective GLOBAL= new AsmDirective();\n[VAR] \t\tprivate static final AsmDirective DATA= new AsmDirective();\n\t}\n\n[CLASS] \tprivate static final class LexerLog implements ILexerLog {\n\t\t@Override\n[METH] \t\tpublic void handleComment(boolean isBlockComment, int offset, int endOffset) {\n\t\t}\n\t\t@Override\n[METH] \t\tpublic void handleProblem(int problemID, char[] info, int offset, int endOffset) {\n\t\t}\n\t}\n\n[CLASS] \tprivate static final class Counter {\n[VAR] \t\tint fCount;\n\t}\n\n[VAR] \tprivate static final Map<String, AsmDirective> fgDirectives;\n\n\tstatic {\n\t\tfgDirectives= new HashMap<String, AsmDirective>();\n[INVOKE] \t\tfgDirectives.put(\"globl\", AsmDirective.GLOBAL); \n[INVOKE] \t\tfgDirectives.put(\"global\", AsmDirective.GLOBAL); \n[INVOKE] \t\tfgDirectives.put(\"ascii\", AsmDirective.DATA); \n[INVOKE] \t\tfgDirectives.put(\"asciz\", AsmDirective.DATA); \n[INVOKE] \t\tfgDirectives.put(\"byte\", AsmDirective.DATA); \n[INVOKE] \t\tfgDirectives.put(\"long\", AsmDirective.DATA); \n[INVOKE] \t\tfgDirectives.put(\"word\", AsmDirective.DATA); \n\t}\n\n[VAR] \tprivate TranslationUnit fTranslationUnit;\n[VAR] \tprivate char fLineSeparatorChar;\n[VAR] \tprivate Map<String, Counter> fGlobals;\n[VAR] \tprivate Map<String, Counter> fLabels;\n\n[VAR] \tprivate int fLastLabelEndOffset;\n[VAR] \tprivate AsmLabel fLastGlobalLabel;\n[VAR] \tprivate SourceManipulation fLastLabel;\n[VAR] \tprivate Lexer fLexer;\n\n\t\n[METH] \tpublic AsmModelBuilder(ITranslationUnit tu) {\n\t\tfTranslationUnit= (TranslationUnit)tu;\n\t}\n\n\t\n[METH] \tpublic void setLineSeparatorCharacter(char lineSeparatorChar) {\n\t\tfLineSeparatorChar= lineSeparatorChar;\n\t}\n\n\t\n\t@Override\n[METH] \tpublic void parse(boolean quickParseMode) throws Exception {\n[INVOKE] [VAR] \t\tchar[] source = fTranslationUnit.getContents();\n\t\tif (source == null) {\n\t\t\treturn;\n\t\t}\n[INVOKE] \t\tbuildModel(source);\n\t\t\n[INVOKE] \t\tfTranslationUnit.setIsStructureKnown(true);\n\t\t\n\t\tfGlobals= null;\n\t\tfLabels= null;\n\t\tfLexer= null;\n\t}\n\n\t\n[METH] \tprivate void buildModel(final char[] source) throws CModelException {\n\t\tfGlobals= new HashMap<String, Counter>();\n\t\tfLabels= new HashMap<String, Counter>();\n\t\tfLastLabel= null;\n\t\tfLastGlobalLabel= null;\n\t\tfLastLabelEndOffset= 0;\n\n[VAR] \t\tfinal LexerOptions lexerOptions= new LexerOptions();\n\t\tfLexer= new Lexer(source, lexerOptions, new LexerLog(), null);\n\n\t\t\n[VAR] \t\tboolean firstTokenOnLine= true;\n\t\t\n[VAR] \t\tboolean expectInstruction=true;\n\t\t\n[VAR] \t\tboolean inInstruction= false;\n\n[INVOKE] [VAR] \t\tIToken token= nextToken();\n\t\twhile (token != null) {\n[INVOKE] \t\t\tswitch (token.getType()) {\n\t\t\tcase IToken.tPOUND:\n[INVOKE] \t\t\t\tif (fLexer.currentTokenIsFirstOnLine()) {\n[INVOKE] \t\t\t\t\tparsePPDirective(fTranslationUnit);\n\t\t\t\t}\n\t\t\t\tbreak;\n\t\t\tcase IToken.tDOT:\n\t\t\t\t\n\t\t\t\tfirstTokenOnLine= false;\n\t\t\t\tif (expectInstruction) {\n\t\t\t\t\texpectInstruction= false;\n[INVOKE] \t\t\t\t\ttoken= nextToken();\n[INVOKE] \t\t\t\t\tif (token != null && token.getType() == IToken.tIDENTIFIER) {\n[INVOKE] [VAR] \t\t\t\t\t\tString text= token.getImage();\n[INVOKE] \t\t\t\t\t\tif (isGlobalDirective(text)) {\n[INVOKE] \t\t\t\t\t\t\tfirstTokenOnLine= parseGlobalDirective();\n[INVOKE] \t\t\t\t\t\t} else if (isDataDirective(text)) {\n\t\t\t\t\t\t\tinInstruction= true;\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tbreak;\n\t\t\tcase IToken.tIDENTIFIER:\n\t\t\t\t\n\t\t\t\tif (firstTokenOnLine) {\n\t\t\t\t\t\n[INVOKE] [VAR] \t\t\t\t\tchar nextChar= source[token.getEndOffset()];\n\t\t\t\t\tif (nextChar == ':') {\n[INVOKE] \t\t\t\t\t\tcreateLabel(fTranslationUnit, token);\n\t\t\t\t\t\texpectInstruction= true;\n\t\t\t\t\t} else {\n\t\t\t\t\t\texpectInstruction= false;\n\t\t\t\t\t\tinInstruction= true;\n\t\t\t\t\t}\n\t\t\t\t\tfirstTokenOnLine= false;\n\t\t\t\t} else if (expectInstruction){\n\t\t\t\t\texpectInstruction= false;\n\t\t\t\t\tinInstruction= true;\n\t\t\t\t}\n\t\t\t\tbreak;\n\t\t\tcase Lexer.tNEWLINE:\n\t\t\t\tif (!firstTokenOnLine) {\n\t\t\t\t\tfirstTokenOnLine= true;\n\t\t\t\t\tif (inInstruction) {\n[INVOKE] \t\t\t\t\t\tfLastLabelEndOffset= fLexer.currentToken().getEndOffset();\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\tbreak;\n\t\t\tdefault:\n\t\t\t\texpectInstruction= false;\n\t\t\t\tfirstTokenOnLine= false;\n\t\t\t\tif (fLineSeparatorChar != 0) {\n[INVOKE] \t\t\t\t\tif (token.getLength() == 1 && token.getCharImage()[0] == fLineSeparatorChar) {\n\t\t\t\t\t\tfirstTokenOnLine= true;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (firstTokenOnLine) {\n\t\t\t\texpectInstruction= true;\n\t\t\t\tinInstruction= false;\n\t\t\t}\n[INVOKE] \t\t\ttoken= nextToken();\n\t\t}\n\t\tif (!firstTokenOnLine && inInstruction) {\n[INVOKE] \t\t\tfLastLabelEndOffset= fLexer.currentToken().getEndOffset();\n\t\t}\n\t\tif (fLastLabel != null) {\n[INVOKE] \t\t\tfixupLastLabel();\n\t\t}\n\t\tif (fLastGlobalLabel != null) {\n[INVOKE] \t\t\tfixupLastGlobalLabel();\n\t\t}\n\t}\n\n\t\n[METH] \tprotected IToken nextToken() {\n[VAR] \t\tToken token;\n\t\ttry {\n[INVOKE] \t\t\ttoken= fLexer.nextToken();\n[INVOKE] \t\t\tif (token.getType() == IToken.tEND_OF_INPUT) {\n\t\t\t\ttoken = null;\n\t\t\t}\n\t\t} catch (OffsetLimitReachedException exc) {\n\t\t\ttoken= null;\n\t\t}\n\t\treturn token;\n\t}\n\n[METH] \tprivate boolean parseGlobalDirective() {\n[VAR] \t\tboolean eol= false;\n\t\tdo {\n[INVOKE] [VAR] \t\t\tIToken t= nextToken();\n\t\t\tif (t == null) {\n\t\t\t\tbreak;\n\t\t\t}\n[INVOKE] \t\t\tswitch (t.getType()) {\n\t\t\tcase IToken.tIDENTIFIER:\n[INVOKE] \t\t\t\tregisterGlobalLabel(t.getImage());\n\t\t\t\tbreak;\n\t\t\tcase Lexer.tNEWLINE:\n\t\t\t\teol= true;\n\t\t\t\tbreak;\n\t\t\tdefault:\n\t\t\t\tif (fLineSeparatorChar != 0) {\n[INVOKE] \t\t\t\t\tif (t.getLength() == 1 && t.getCharImage()[0] == fLineSeparatorChar) {\n\t\t\t\t\t\teol= true;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t} while (!eol);\n\t\treturn eol;\n\t}\n\n[METH] \tprivate static final boolean isDataDirective(String directive) {\n[INVOKE] \t\treturn fgDirectives.get(directive) == AsmDirective.DATA;\n\t}\n\n[METH] \tprivate static final boolean isGlobalDirective(String directive) {\n[INVOKE] \t\treturn fgDirectives.get(directive) == AsmDirective.GLOBAL;\n\t}\n\n[METH] \tprotected void registerGlobalLabel(String labelName) {\n[INVOKE] [VAR] \t\tCounter counter= fGlobals.get(labelName);\n\t\tif (counter == null) {\n[INVOKE] \t\t\tfGlobals.put(labelName, counter= new Counter());\n\t\t}\n\t\tcounter.fCount++;\n\t}\n\n[METH] \tprivate int getGlobalLabelIndex(String labelName) {\n[INVOKE] [VAR] \t\tCounter counter= fGlobals.get(labelName);\n\t\tif (counter == null) {\n\t\t\treturn 0;\n\t\t}\n\t\treturn counter.fCount;\n\t}\n\n[METH] \tprotected int registerLabel(String labelName) {\n[INVOKE] [VAR] \t\tCounter counter= fLabels.get(labelName);\n\t\tif (counter == null) {\n[INVOKE] \t\t\tfLabels.put(labelName, counter= new Counter());\n\t\t}\n\t\treturn counter.fCount++;\n\t}\n\n[METH] \tprotected void createLabel(CElement parent, IToken token) throws CModelException {\n[INVOKE] [VAR] \t\tString labelName= token.getImage();\n[INVOKE] [VAR] \t\tint index= getGlobalLabelIndex(labelName);\n[VAR] \t\tboolean global= index > 0;\n\t\tif (!global) {\n[INVOKE] \t\t\tindex= registerLabel(labelName);\n\t\t}\n[VAR] \t\tAsmLabel label= new AsmLabel(parent, labelName, global, index);\n[INVOKE] [VAR] \t\tSourceManipulationInfo labelInfo= label.getSourceManipulationInfo();\n[INVOKE] \t\tlabelInfo.setIdPos(token.getOffset(), token.getLength());\n[INVOKE] \t\tlabelInfo.setPos(token.getOffset(), token.getLength());\n\t\tif (fLastLabel != null) {\n[INVOKE] \t\t\tfixupLastLabel();\n\t\t}\n\t\tif (global) {\n\t\t\t\n\t\t\tif (fLastGlobalLabel != null) {\n[INVOKE] \t\t\t\tfixupLastGlobalLabel();\n\t\t\t}\n\t\t\tfLastGlobalLabel= label;\n\t\t} else {\n\t\t\t\n\t\t\tif (fLastGlobalLabel != null) {\n\t\t\t\tparent= fLastGlobalLabel;\n\t\t\t}\n\t\t}\n\t\tfLastLabel= label;\n[INVOKE] \t\tparent.addChild(label);\n\t}\n\n\t\n[METH] \tprivate void fixupLastGlobalLabel() throws CModelException {\n\t\tif (fLastLabel != null && fLastLabel != fLastGlobalLabel) {\n[INVOKE] [VAR] \t\t\tSourceManipulationInfo globalLabelInfo= fLastGlobalLabel.getSourceManipulationInfo();\n[INVOKE] [VAR] \t\t\tSourceManipulationInfo labelInfo= fLastLabel.getSourceManipulationInfo();\n[INVOKE] \t\t\tglobalLabelInfo.setPos(globalLabelInfo.getStartPos(), labelInfo.getStartPos() + labelInfo.getLength() - globalLabelInfo.getStartPos());\n\t\t\t\n\t\t}\n\t}\n\n\t\n[METH] \tprivate void fixupLastLabel() throws CModelException {\n\t\tif (fLastLabelEndOffset > 0) {\n[INVOKE] [VAR] \t\t\tSourceManipulationInfo labelInfo= fLastLabel.getSourceManipulationInfo();\n[INVOKE] \t\t\tlabelInfo.setPos(labelInfo.getStartPos(), fLastLabelEndOffset - labelInfo.getStartPos());\n\t\t\t\n\t\t\tfLastLabelEndOffset= 0;\n\t\t}\n\t}\n\n[METH] \tprivate void parsePPDirective(CElement parent) throws CModelException {\n[INVOKE] [VAR] \t\tIToken token= nextToken();\n[INVOKE] \t\tif (token != null && token.getType() == IToken.tIDENTIFIER) {\n[INVOKE] [VAR] \t\t\tfinal String image= token.getImage();\n[INVOKE] \t\t\tif (image.equals(\"define\")) { \n\t\t\t\ttry {\n[INVOKE] \t\t\t\t\tparsePPDefine(parent);\n\t\t\t\t} catch (OffsetLimitReachedException exc) {\n\t\t\t\t}\n\t\t\t\treturn;\n[INVOKE] \t\t\t} else if (image.equals(\"include\")) { \n\t\t\t\ttry {\n[INVOKE] \t\t\t\t\tparsePPInclude(parent);\n\t\t\t\t} catch (OffsetLimitReachedException exc) {\n\t\t\t\t}\n\t\t\t\treturn;\n\t\t\t}\n\t\t}\n\t\ttry {\n[INVOKE] \t\t\tskipToNewLine();\n\t\t} catch (OffsetLimitReachedException exc) {\n\t\t}\n\t}\n\n[METH] \tprotected int skipToNewLine() throws OffsetLimitReachedException {\n[INVOKE] \t\treturn fLexer.consumeLine(fLexer.currentToken().getEndOffset());\n\t}\n\n[METH] \tprivate void parsePPDefine(CElement parent) throws CModelException, OffsetLimitReachedException {\n[INVOKE] [VAR] \t\tint startOffset= fLexer.currentToken().getOffset();\n[VAR] \t\tint nameStart= 0;\n[VAR] \t\tint nameEnd= 0;\n[VAR] \t\tString name= null;\n[INVOKE] [VAR] \t\tIToken t= nextToken();\n[INVOKE] \t\tif (t.getType() == IToken.tIDENTIFIER) {\n[INVOKE] \t\t\tnameStart= fLexer.currentToken().getOffset();\n[INVOKE] \t\t\tnameEnd= fLexer.currentToken().getEndOffset();\n[INVOKE] \t\t\tname= t.getImage();\n\t\t}\n\t\tif (name == null) {\n\t\t\treturn;\n\t\t}\n[INVOKE] [VAR] \t\tint endOffset= skipToNewLine();\n[VAR] \t\tMacro macro= new Macro(parent, name);\n[INVOKE] [VAR] \t\tSourceManipulationInfo macroInfo= macro.getSourceManipulationInfo();\n[INVOKE] \t\tmacroInfo.setIdPos(nameStart, nameEnd - nameStart);\n[INVOKE] \t\tmacroInfo.setPos(startOffset, endOffset - startOffset);\n[INVOKE] \t\tparent.addChild(macro);\n\t}\n\n[METH] \tprivate void parsePPInclude(CElement parent) throws CModelException, OffsetLimitReachedException {\n[INVOKE] [VAR] \t\tint startOffset= fLexer.currentToken().getOffset();\n[VAR] \t\tint nameStart= 0;\n[VAR] \t\tint nameEnd= 0;\n[VAR] \t\tString name= null;\n[VAR] \t\tboolean isStandard= false;\n[INVOKE] [VAR] \t\tIToken t= nextToken();\n[INVOKE] \t\tswitch (t.getType()) {\n\t\tcase IToken.tLT:\n[INVOKE] \t\t\tnameStart= fLexer.currentToken().getOffset();\n\t\t\tdo {\n[INVOKE] \t\t\t\tt= nextToken();\n[INVOKE] \t\t\t} while (t.getType() != IToken.tGT);\n[INVOKE] \t\t\tnameEnd= fLexer.currentToken().getEndOffset();\n[INVOKE] \t\t\tname= new String(fLexer.getInputChars(nameStart + 1, nameEnd - 1));\n\t\t\tisStandard= true;\n\t\t\tbreak;\n\t\tcase IToken.tSTRING:\n[INVOKE] \t\t\tnameStart= fLexer.currentToken().getOffset();\n[INVOKE] \t\t\tnameEnd= fLexer.currentToken().getEndOffset();\n[INVOKE] \t\t\tname= t.getImage().substring(1, t.getLength() - 1);\n\t\t\tbreak;\n\t\tcase IToken.tIDENTIFIER:\n[INVOKE] \t\t\tnameStart= fLexer.currentToken().getOffset();\n[INVOKE] \t\t\tnameEnd= fLexer.currentToken().getEndOffset();\n[INVOKE] \t\t\tname= t.getImage();\n\t\t\tbreak;\n\t\tdefault:\n\t\t}\n\t\tif (name == null) {\n\t\t\treturn;\n\t\t}\n[INVOKE] [VAR] \t\tint endOffset= skipToNewLine();\n[VAR] \t\tInclude include= new Include(parent, name, isStandard);\n[INVOKE] [VAR] \t\tSourceManipulationInfo includeInfo= include.getSourceManipulationInfo();\n[INVOKE] \t\tincludeInfo.setIdPos(nameStart, nameEnd - nameStart);\n[INVOKE] \t\tincludeInfo.setPos(startOffset, endOffset - startOffset);\n[INVOKE] \t\tparent.addChild(include);\n\t}\n\n}",
+    "training_variant": "marked",
+    "eval_variant": "marked",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-21T17:35:23.186378"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9992252588272095,
+    "all_class_probabilities": {
+      "AbstractFactory": 3.774520882871002e-05,
+      "Adapter": 4.130196975893341e-05,
+      "Builder": 0.9992252588272095,
+      "Decorator": 1.9119186617899686e-05,
+      "Facade": 0.0001072223749361001,
+      "FactoryMethod": 1.2094966223230585e-05,
+      "Memento": 4.815583452000283e-05,
+      "None": 4.434990478330292e-05,
+      "Observer": 2.8680829927907325e-05,
+      "Prototype": 0.00022574585455004126,
+      "Proxy": 7.79497204348445e-05,
+      "Singleton": 1.3711968676943798e-05,
+      "Visitor": 0.00011880233796546236
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "model",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "HashMap",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "Assembly",
+      "Language",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "C",
+      "Model",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Con",
+      "tributed",
+      "Model",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "model",
+      "I",
+      "Translation",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "parser",
+      "IT",
+      "oken",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "core",
+      "parser",
+      "Offset",
+      "Limit",
+      "Reached",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "parser",
+      "scanner",
+      "IL",
+      "exer",
+      "Log",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "parser",
+      "scanner",
+      "Lexer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "parser",
+      "scanner",
+      "Lexer",
+      "Lexer",
+      "Options",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "eclipse",
+      "cd",
+      "t",
+      "internal",
+      "core",
+      "parser",
+      "scanner",
+      "Token",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠAs",
+      "m",
+      "Model",
+      "Builder",
+      "Ġimplements",
+      "ĠI",
+      "Con",
+      "tributed",
+      "Model",
+      "Builder",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġclass",
+      "ĠAs",
+      "m",
+      "Directive",
+      "Ċ",
+      "[VAR]",
+      "Ġĉ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠAs",
+      "m",
+      "Directive",
+      "ĠGLOBAL",
+      "Ġnew",
+      "ĠAs",
+      "m",
+      "Directive",
+      "Ċ",
+      "[VAR]",
+      "Ġĉ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠAs",
+      "m",
+      "Directive",
+      "ĠDATA",
+      "Ġnew",
+      "ĠAs",
+      "m",
+      "Directive",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġclass",
+      "ĠLexer",
+      "Log",
+      "Ġimplements",
+      "ĠI",
+      "Lexer",
+      "Log",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Override",
+      "Ċ",
+      "[METH]",
+      "Ġĉ",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġhandle",
+      "Comment",
+      "boolean",
+      "ĠisBlock",
+      "Comment",
+      "Ġint",
+      "Ġoffset",
+      "Ġint",
+      "ĠendOffset",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Override",
+      "Ċ",
+      "[METH]",
+      "Ġĉ",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġhandle",
+      "Problem",
+      "int",
+      "Ġproblem",
+      "ID",
+      "Ġchar",
+      "Ġinfo",
+      "Ġint",
+      "Ġoffset",
+      "Ġint",
+      "ĠendOffset",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "[CLASS]",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "Ġclass",
+      "ĠCounter",
+      "Ċ",
+      "[VAR]",
+      "Ġĉ",
+      "ĉ",
+      "int",
+      "Ġf",
+      "Count",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "[VAR]",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠMap",
+      "String",
+      "ĠAs",
+      "m",
+      "Directive",
+      "Ġfg",
+      "Directives",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "static",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "fg",
+      "Directives",
+      "Ġnew",
+      "ĠHashMap",
+      "String",
+      "ĠAs",
+      "m",
+      "Directive",
+      "Ċ",
+      "[INVOKE]",
+      "Ġĉ",
+      "ĉ",
+      "fg",
+      "Directives",
+      "put",
+      "glob",
+      "l",
+      "ĠAs",
+      "m",
+      "Directive",
+      "GLOBAL",
+      "ĠĊ",
+      "[INVOKE]",
+      "Ġĉ",
+      "ĉ",
+      "fg",
+      "Directives",
+      "put",
+      "global",
+      "ĠAs",
+      "m",
+      "Directive",
+      "GLOBAL",
+      "ĠĊ",
+      "[INVOKE]",
+      "Ġĉ",
+      "ĉ",
+      "fg",
+      "Directives",
+      "put",
+      "ascii",
+      "ĠAs",
+      "m",
+      "Directive",
+      "DATA",
+      "ĠĊ",
+      "[INVOKE]",
+      "Ġĉ",
+      "ĉ",
+      "fg",
+      "Directives",
+      "put",
+      "asc",
+      "iz",
+      "ĠAs",
+      "m",
+      "Directive",
+      "DATA",
+      "ĠĊ",
+      "[INVOKE]",
+      "Ġĉ",
+      "ĉ",
+      "fg",
+      "Directives",
+      "put",
+      "byte",
+      "ĠAs",
+      "m",
+      "Directive",
+      "DATA"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtinternalcoremodel",
+        "type": "identifier",
+        "shap_value": -0.0745990845164306
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 1.2519171959243565
+      },
+      {
+        "index": 5,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgeclipsecdtcoremodelAssemblyLanguage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsecdtcoremodelCModelException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecdtcoremodelIContributedModelBuilder",
+        "type": "identifier",
+        "shap_value": -0.6792629003749145
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecdtcoremodelITranslationUnit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecdtcoreparserIToken",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecdtcoreparserOffsetLimitReachedException",
+        "type": "identifier",
+        "shap_value": -0.2613435642420417
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecdtinternalcoreparserscannerILexerLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecdtinternalcoreparserscannerLexer",
+        "type": "identifier",
+        "shap_value": 2.554802208145529
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecdtinternalcoreparserscannerLexerLexerOptions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecdtinternalcoreparserscannerToken",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "AsmModelBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "IContributedModelBuilder",
+        "type": "identifier",
+        "shap_value": -0.025233350079286784
+      },
+      {
+        "index": 32,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "GLOBAL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "DATA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "LexerLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "ILexerLog",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "handleCommentboolean",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "isBlockComment",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "offset",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "endOffset",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "handleProblemint",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "problemID",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "char",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "info",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "offset",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "endOffset",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "Counter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "fCount",
+        "type": "identifier",
+        "shap_value": -0.2613435642420417
+      },
+      {
+        "index": 93,
+        "token": "[VAR]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "MapString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "fgDirectives",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "fgDirectives",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "HashMapString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "AsmDirective",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "fgDirectivesputglobl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "AsmDirectiveGLOBAL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "fgDirectivesputglobal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "AsmDirectiveGLOBAL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "fgDirectivesputascii",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "AsmDirectiveDATA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "fgDirectivesputasciz",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "AsmDirectiveDATA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "Ċ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "[INVOKE]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "fgDirectivesputbyte",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "AsmDirectiveDATA",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoremodel",
+        "identifier",
+        -0.0745990845164306
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        1.2519171959243565
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelAssemblyLanguage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCModelException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelIContributedModelBuilder",
+        "identifier",
+        -0.6792629003749145
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelITranslationUnit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreparserIToken",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreparserOffsetLimitReachedException",
+        "identifier",
+        -0.2613435642420417
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoreparserscannerILexerLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoreparserscannerLexer",
+        "identifier",
+        2.554802208145529
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoreparserscannerLexerLexerOptions",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalcoreparserscannerToken",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "AsmModelBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IContributedModelBuilder",
+        "identifier",
+        -0.025233350079286784
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "GLOBAL",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "DATA",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "LexerLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "ILexerLog",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "handleCommentboolean",
+        "identifier",
+        0.0
+      ],
+      [
+        "isBlockComment",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "offset",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "endOffset",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "handleProblemint",
+        "identifier",
+        0.0
+      ],
+      [
+        "problemID",
+        "identifier",
+        0.0
+      ],
+      [
+        "char",
+        "syntax",
+        0.0
+      ],
+      [
+        "info",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "offset",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "endOffset",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Counter",
+        "identifier",
+        0.0
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "fCount",
+        "identifier",
+        -0.2613435642420417
+      ],
+      [
+        "[VAR]",
+        "syntax",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapString",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "fgDirectives",
+        "identifier",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "fgDirectives",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "HashMapString",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirective",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "fgDirectivesputglobl",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirectiveGLOBAL",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "fgDirectivesputglobal",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirectiveGLOBAL",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "fgDirectivesputascii",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirectiveDATA",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "fgDirectivesputasciz",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirectiveDATA",
+        "identifier",
+        0.0
+      ],
+      [
+        "Ċ",
+        "identifier",
+        0.0
+      ],
+      [
+        "[INVOKE]",
+        "syntax",
+        0.0
+      ],
+      [
+        "fgDirectivesputbyte",
+        "identifier",
+        0.0
+      ],
+      [
+        "AsmDirectiveDATA",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.2530197446908136,
+    "syntax_shap_sum": 1.2519171959243565,
+    "identifier_count": 55,
+    "syntax_count": 69,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      29,
+      31,
+      37,
+      42,
+      43,
+      45,
+      50,
+      51,
+      53,
+      59,
+      61,
+      62,
+      66,
+      67,
+      69,
+      71,
+      72,
+      76,
+      77,
+      79,
+      81,
+      83,
+      89,
+      92,
+      97,
+      98,
+      99,
+      101,
+      103,
+      104,
+      106,
+      107,
+      108,
+      110,
+      111,
+      112,
+      114,
+      115,
+      116,
+      118,
+      119,
+      120,
+      122,
+      123
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      27,
+      28,
+      30,
+      32,
+      33,
+      34,
+      35,
+      36,
+      38,
+      39,
+      40,
+      41,
+      44,
+      46,
+      47,
+      48,
+      49,
+      52,
+      54,
+      55,
+      56,
+      57,
+      58,
+      60,
+      63,
+      64,
+      65,
+      68,
+      70,
+      73,
+      74,
+      75,
+      78,
+      80,
+      82,
+      84,
+      85,
+      86,
+      87,
+      88,
+      90,
+      91,
+      93,
+      94,
+      95,
+      96,
+      100,
+      102,
+      105,
+      109,
+      113,
+      117,
+      121
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9992252588272095
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

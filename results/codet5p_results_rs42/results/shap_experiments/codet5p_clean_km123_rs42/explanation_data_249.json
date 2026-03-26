@@ -1,0 +1,1751 @@
+{
+  "sample_index": 249,
+  "sample_metadata": {
+    "original_text": "package net.sourceforge.cruisecontrol.builders;\n\nimport java.io.File;\nimport java.util.ArrayList;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.StringTokenizer;\n\nimport net.sourceforge.cruisecontrol.Builder;\nimport net.sourceforge.cruisecontrol.CruiseControlException;\nimport net.sourceforge.cruisecontrol.Progress;\nimport net.sourceforge.cruisecontrol.util.BuildOutputLogger;\nimport net.sourceforge.cruisecontrol.util.DateUtil;\nimport net.sourceforge.cruisecontrol.util.OSEnvironment;\nimport net.sourceforge.cruisecontrol.util.Util;\nimport net.sourceforge.cruisecontrol.util.ValidationHelper;\nimport org.apache.log4j.Logger;\nimport org.jdom.Element;\nimport org.jdom.Attribute;\n\n\npublic class Maven2Builder extends Builder {\n\n    private static final Logger LOG = Logger.getLogger(Maven2Builder.class);\n    static final String MVN_BIN_DIR = \"bin\" + File.separator;\n\n    private String mvnHome;\n    private String mvnScript;\n    private String pomFile;\n    private String goal;\n    private String sitegoal;\n    private String settingsFile;\n    private String activateProfiles;\n    private long timeout = ScriptRunner.NO_TIMEOUT;\n    private String flags;\n    private final List<Property> properties = new ArrayList<Property>();\n\n    \n    public void setSettingsFile(String settingsFile) {\n\n        this.settingsFile = settingsFile;\n    }\n    String getSettingsFile() {\n        return settingsFile;\n    }\n\n    \n    public void setActivateProfiles(String activateProfiles) {\n\n        this.activateProfiles = activateProfiles;\n    }\n    String getActivateProfiles() {\n        return activateProfiles;\n    }\n\n    \n    public void setMvnHome(String mvnHome) {\n\n        if (!mvnHome.endsWith(File.separator)) {\n            mvnHome = mvnHome + File.separator;\n        }\n        this.mvnHome = mvnHome;\n\n        LOG.debug(\"MvnHome = \" + this.mvnHome + \" Mvn should be in \" + this.mvnHome + MVN_BIN_DIR);\n    }\n\n    \n    public void setMvnScript(final String mvnScipt) {\n        this.mvnScript = mvnScipt;\n    }\n    String getMvnScript() {\n        return mvnScript;\n    }\n\n    \n    public void setPomFile(String pomFile) {\n\n        this.pomFile = pomFile;\n\n        LOG.debug(\"pom file : \" + this.pomFile);\n    }\n    String getPomFile() {\n        return pomFile;\n    }\n\n    public void setGoal(String goal) {\n\n        this.goal = goal;\n    }\n\n    public void setSitegoal(String sitegoal) {\n\n        this.sitegoal = sitegoal;\n    }\n\n    public Property createProperty() {\n        final Property property = new Property();\n        properties.add(property);\n        return property;\n    }\n\n    public void setTimeout(long timeout) {\n\n        this.timeout = timeout;\n    }\n\n    \n    public void setShowBuildOutput(final boolean showMavenOutput) {\n        setLiveOutput(showMavenOutput);\n    }\n    \n    boolean getShowBuildOutput() {\n        return isLiveOutput();\n    }\n\n    \n    public void validate() throws CruiseControlException {\n\n        super.validate();\n\n        ValidationHelper.assertFalse(mvnScript != null && mvnHome != null,\n                    \"'mvnhome' and 'mvnscript' cannot both be set.\"\n                            + \"\\n\\tmvnhome: \" + mvnHome\n                            + \";\\n\\tmvnscript: \" + mvnScript);\n\n        if (mvnHome != null) {\n            ValidationHelper.assertIsSet(mvnHome, \"mvnhome\", getClass());\n            final File mvnHomeDir = new File(mvnHome);\n            ValidationHelper.assertTrue(mvnHomeDir.exists() && mvnHomeDir.isDirectory(),\n                    \"'mvnhome' must exist and be a directory. Expected to find \"\n                            + mvnHomeDir.getAbsolutePath()\n                            + \"; Check the mvnhome attribute of the maven2 plugin\");\n\n            mvnScript = findMaven2Script(Util.isWindows());\n            LOG.debug(\"Using mvnHome: \" + mvnHome + \", mvnScript found and set to: \" + mvnScript);\n        }\n        ValidationHelper.assertTrue(mvnScript != null, \"'mvnhome' or 'mvnscript' must be set.\");\n\n        ValidationHelper.assertIsSet(pomFile, \"pomfile\", getClass());\n        ValidationHelper.assertIsSet(goal, \"goal\", getClass());\n        if (getGoalSets().isEmpty()) {\n            ValidationHelper.assertIsSet(null, \"goal\", getClass());\n        }\n\n        if (settingsFile != null) {\n            ValidationHelper.assertTrue(new File(settingsFile).exists(),\n                    \"The settings file could not be found : \" + settingsFile);\n        }\n    }\n\n    \n    public Element build(final Map<String, String> buildProperties, final Progress progressIn)\n            throws CruiseControlException {\n\n        final Progress progress = getShowProgress() ? progressIn : null;\n\n        \n        \n        final File filePomFile = new File(pomFile);\n        validatePomFile(filePomFile);\n\n        final File workingDir = filePomFile.getAbsoluteFile().getParentFile();\n        LOG.debug(\"Working dir is : \" + workingDir.toString());\n\n        final long startTime = System.currentTimeMillis();\n\n        final Element buildLogElement = new Element(\"build\");\n\n        final List<String> goalSets = getGoalSets();\n        build(buildProperties, workingDir, goalSets, buildLogElement, progress);\n\n        final List<String> sitegoalSets = getSitegoalSets();\n\n        if (!sitegoalSets.isEmpty()) {\n            build(buildProperties, workingDir, sitegoalSets, buildLogElement, progress);\n        }\n\n        final long endTime = System.currentTimeMillis();\n\n        buildLogElement.setAttribute(\"time\", DateUtil.getDurationAsString((endTime - startTime)));\n        return buildLogElement;\n    }\n\n    private void build(final Map<String, String> buildProperties, final File workingDir, \n                       final List<String> goalSets, final Element buildLogElement, final Progress progress) \n            throws CruiseControlException {\n        Attribute saveErrorAttribute = buildLogElement.getAttribute(\"error\");\n        \n        if (saveErrorAttribute != null) {\n            synchronized (buildLogElement) {\n                buildLogElement.removeAttribute(saveErrorAttribute);\n            }\n        }\n\n        for (final String goals : goalSets) {\n\n            final OSEnvironment env = new OSEnvironment();\n            \n            mergeEnv(env);\n\n            final Maven2Script script = new Maven2Script(this, buildLogElement, goals, progress);\n            script.setBuildProperties(buildProperties);\n            script.setProperties(properties);\n            script.setEnv(env);\n\n            final BuildOutputLogger buildOutputConsumer\n                    = getBuildOutputConsumer(buildProperties.get(Builder.BUILD_PROP_PROJECTNAME), workingDir, null);\n\n            final ScriptRunner scriptRunner = new ScriptRunner();\n            final boolean scriptCompleted = scriptRunner.runScript(workingDir, script, timeout, buildOutputConsumer);\n            script.flushCurrentElement();\n\n            if (!scriptCompleted) {\n                LOG.warn(\"Build timeout timer of \" + timeout + \" seconds has expired\");\n                synchronized (buildLogElement) {\n                    buildLogElement.setAttribute(\"error\", \"build timeout\");\n                }\n            } else if (script.getExitCode() != 0) {\n                \n                \n                synchronized (buildLogElement) {\n                    buildLogElement.setAttribute(\"error\", \"Return code is \" + script.getExitCode());\n                }\n            }\n\n            if (buildLogElement.getAttribute(\"error\") != null) {\n                break;\n            }\n\n        }\n        \n        if (saveErrorAttribute != null) {\n            synchronized (buildLogElement) {\n                buildLogElement.setAttribute(saveErrorAttribute);\n            }\n        }\n    }\n\n\n    void validatePomFile(final File filePomFile) throws CruiseControlException {\n        ValidationHelper.assertTrue(filePomFile.exists(),\n                \"the pom file could not be found : \" + filePomFile.getAbsolutePath()\n                        + \"; Check the 'pomfile' attribute: \" + pomFile);\n        ValidationHelper.assertTrue(filePomFile.isFile(),\n                \"the pom file can't be a directory : \" + filePomFile.getAbsolutePath()\n                        + \"; Check the 'pomfile' attribute: \" + pomFile);\n    }\n\n    public Element buildWithTarget(final Map<String, String> properties, final String target, final Progress progress)\n            throws CruiseControlException {\n\n        final String origGoal = goal;\n        try {\n            goal = target;\n            return build(properties, progress);\n        } finally {\n            goal = origGoal;\n        }\n    }\n\n    \n    List<String> getGoalSets() {\n\n        return getGoalSets(goal);\n    }\n\n    \n    List<String> getSitegoalSets() {\n\n        return getGoalSets(sitegoal);\n    }\n\n    private List<String> getGoalSets(String goalattribute) {\n\n        final List<String> list = new ArrayList<String>();\n        if (goalattribute != null) {\n            final StringTokenizer stok = new StringTokenizer(goalattribute, \"|\");\n            while (stok.hasMoreTokens()) {\n                final String subSet = stok.nextToken().trim();\n                if (subSet == null || subSet.length() == 0) {\n                    continue;\n                }\n                list.add(subSet);\n            }\n        }\n        return list;\n    }\n\n    \n    public void setFlags(String flags) {\n\n        this.flags = flags;\n    }\n    String getFlags() {\n        return flags;\n    }\n\n\n    \n    protected String findMaven2Script(boolean isWindows) throws CruiseControlException {\n        if (mvnHome == null) {\n            throw new CruiseControlException(\"mvnhome attribute not set.\");\n        }\n\n        if (isWindows) {\n            return mvnHome + MVN_BIN_DIR  + \"mvn.bat\";\n        } else {\n            return mvnHome + MVN_BIN_DIR + \"mvn\";\n        }\n    }\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T02:29:53.790447"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9964755177497864,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0001056677574524656,
+      "Adapter": 0.0002980401332024485,
+      "Builder": 0.9964755177497864,
+      "Decorator": 9.756235522218049e-05,
+      "Facade": 0.0003481417370494455,
+      "FactoryMethod": 0.00016563152894377708,
+      "Memento": 6.69766086502932e-05,
+      "None": 0.00015270060976035893,
+      "Observer": 4.3077056034235284e-05,
+      "Prototype": 0.0006637305486947298,
+      "Proxy": 8.214444824261591e-05,
+      "Singleton": 0.0004087658890057355,
+      "Visitor": 0.0010919679189100862
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "build",
+      "ers",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "String",
+      "Tokenizer",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "C",
+      "ru",
+      "ise",
+      "Control",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "Progress",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "util",
+      "Build",
+      "Output",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "util",
+      "Date",
+      "Util",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "util",
+      "OS",
+      "Environment",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "util",
+      "Util",
+      "Ċ",
+      "import",
+      "Ġnet",
+      "source",
+      "for",
+      "ge",
+      "cr",
+      "u",
+      "is",
+      "econt",
+      "rol",
+      "util",
+      "Validation",
+      "Helper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "log",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "dom",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "j",
+      "dom",
+      "Attribute",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠMaven",
+      "2",
+      "Builder",
+      "Ġextends",
+      "ĠBuilder",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLogger",
+      "ĠLOG",
+      "ĠLogger",
+      "get",
+      "Logger",
+      "M",
+      "aven",
+      "2",
+      "Builder",
+      "class",
+      "Ċ",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠMV",
+      "N",
+      "BIN",
+      "DIR",
+      "bin",
+      "ĠFile",
+      "separator",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġmv",
+      "n",
+      "Home",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġmv",
+      "n",
+      "Script",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġpom",
+      "File",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġgoal",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġsite",
+      "goal",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġsettings",
+      "File",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġactivate",
+      "Profiles",
+      "Ċ",
+      "Ġprivate",
+      "Ġlong",
+      "Ġtimeout",
+      "ĠScript",
+      "Runner",
+      "NO",
+      "TIMEOUT",
+      "Ċ",
+      "Ġprivate",
+      "ĠString",
+      "Ġflags",
+      "Ċ",
+      "Ġprivate",
+      "Ġfinal",
+      "ĠList",
+      "Property",
+      "Ġproperties",
+      "Ġnew",
+      "ĠArrayList",
+      "Property",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "Settings",
+      "File",
+      "String",
+      "Ġsettings",
+      "File",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "settings",
+      "File",
+      "Ġsettings",
+      "File",
+      "Ċ",
+      "Ċ",
+      "ĠString",
+      "ĠgetSettings",
+      "File",
+      "Ċ",
+      "Ġreturn",
+      "Ġsettings",
+      "File",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "Activate",
+      "Profiles",
+      "String",
+      "Ġactivate",
+      "Profiles",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "activate",
+      "Profiles",
+      "Ġactivate",
+      "Profiles",
+      "Ċ",
+      "Ċ",
+      "ĠString",
+      "Ġget",
+      "Activate",
+      "Profiles",
+      "Ċ",
+      "Ġreturn",
+      "Ġactivate",
+      "Profiles",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "ĠsetM",
+      "vn",
+      "Home",
+      "String",
+      "Ġmv",
+      "n",
+      "Home",
+      "Ċ",
+      "Ċ",
+      "Ġif",
+      "mv",
+      "n",
+      "Home",
+      "ends",
+      "With",
+      "File",
+      "separator",
+      "Ċ",
+      "Ġmv",
+      "n",
+      "Home",
+      "Ġmv",
+      "n",
+      "Home",
+      "ĠFile"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "netsourceforgecruisecontrolbuilders",
+        "type": "identifier",
+        "shap_value": 2.2053163640245272
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.016754492117314057
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 2.1885618719072233
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilStringTokenizer",
+        "type": "syntax",
+        "shap_value": 1.9401448884193808
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "netsourceforgecruisecontrolBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "netsourceforgecruisecontrolCruiseControlException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "netsourceforgecruisecontrolProgress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "netsourceforgecruisecontrolutilBuildOutputLogger",
+        "type": "identifier",
+        "shap_value": 0.5681838233892641
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "netsourceforgecruisecontrolutilDateUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "netsourceforgecruisecontrolutilOSEnvironment",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "netsourceforgecruisecontrolutilUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "netsourceforgecruisecontrolutilValidationHelper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachelog4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgjdomElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgjdomAttribute",
+        "type": "identifier",
+        "shap_value": 0.5681838233892638
+      },
+      {
+        "index": 34,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Maven2Builder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Builder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "LoggergetLoggerMaven2Builderclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "MVNBINDIRbin",
+        "type": "identifier",
+        "shap_value": 0.07247023974593819
+      },
+      {
+        "index": 49,
+        "token": "Fileseparator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "mvnHome",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "mvnScript",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "pomFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "goal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "sitegoal",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "settingsFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "activateProfiles",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "timeout",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "ScriptRunnerNOTIMEOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "flags",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "ListProperty",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "properties",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "ArrayListProperty",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "setSettingsFileString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "settingsFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "thissettingsFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "settingsFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "getSettingsFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "settingsFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "setActivateProfilesString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "activateProfiles",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "thisactivateProfiles",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "activateProfiles",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "getActivateProfiles",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "activateProfiles",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "setMvnHomeString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "mvnHome",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "ifmvnHomeendsWithFileseparator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "mvnHome",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "mvnHome",
+        "type": "identifier",
+        "shap_value": 0.6467149628064602
+      },
+      {
+        "index": 111,
+        "token": "File",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolbuilders",
+        "identifier",
+        2.2053163640245272
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.016754492117314057
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        2.1885618719072233
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilStringTokenizer",
+        "syntax",
+        1.9401448884193808
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolCruiseControlException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolProgress",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilBuildOutputLogger",
+        "identifier",
+        0.5681838233892641
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilDateUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilOSEnvironment",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "netsourceforgecruisecontrolutilValidationHelper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachelog4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdomElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgjdomAttribute",
+        "identifier",
+        0.5681838233892638
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Maven2Builder",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "Builder",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggergetLoggerMaven2Builderclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "MVNBINDIRbin",
+        "identifier",
+        0.07247023974593819
+      ],
+      [
+        "Fileseparator",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "mvnHome",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "mvnScript",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "pomFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "goal",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "sitegoal",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "settingsFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "activateProfiles",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "timeout",
+        "identifier",
+        0.0
+      ],
+      [
+        "ScriptRunnerNOTIMEOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "flags",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "ListProperty",
+        "identifier",
+        0.0
+      ],
+      [
+        "properties",
+        "identifier",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "ArrayListProperty",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setSettingsFileString",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "thissettingsFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "settingsFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "getSettingsFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "settingsFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setActivateProfilesString",
+        "identifier",
+        0.0
+      ],
+      [
+        "activateProfiles",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisactivateProfiles",
+        "identifier",
+        0.0
+      ],
+      [
+        "activateProfiles",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "getActivateProfiles",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "activateProfiles",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setMvnHomeString",
+        "identifier",
+        0.0
+      ],
+      [
+        "mvnHome",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifmvnHomeendsWithFileseparator",
+        "identifier",
+        0.0
+      ],
+      [
+        "mvnHome",
+        "identifier",
+        0.0
+      ],
+      [
+        "mvnHome",
+        "identifier",
+        0.6467149628064602
+      ],
+      [
+        "File",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 4.060869213355454,
+    "syntax_shap_sum": 4.145461252443918,
+    "identifier_count": 50,
+    "syntax_count": 62,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      36,
+      38,
+      42,
+      43,
+      44,
+      48,
+      49,
+      52,
+      55,
+      58,
+      61,
+      64,
+      67,
+      70,
+      73,
+      74,
+      77,
+      80,
+      81,
+      83,
+      86,
+      87,
+      88,
+      89,
+      91,
+      93,
+      96,
+      97,
+      98,
+      99,
+      101,
+      103,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      35,
+      37,
+      39,
+      40,
+      41,
+      45,
+      46,
+      47,
+      50,
+      51,
+      53,
+      54,
+      56,
+      57,
+      59,
+      60,
+      62,
+      63,
+      65,
+      66,
+      68,
+      69,
+      71,
+      72,
+      75,
+      76,
+      78,
+      79,
+      82,
+      84,
+      85,
+      90,
+      92,
+      94,
+      95,
+      100,
+      102,
+      104,
+      105
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9964755177497864
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

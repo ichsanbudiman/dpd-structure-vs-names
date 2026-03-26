@@ -1,0 +1,1024 @@
+{
+  "sample_index": 1110,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.internal.ui.compare;\n\nimport java.util.Stack;\n\nimport org.eclipse.compare.structuremergeviewer.DocumentRangeNode;\nimport org.eclipse.jface.text.IDocument;\nimport org.eclipse.jface.text.Position;\n\nimport org.eclipse.cdt.core.dom.ast.ASTVisitor;\nimport org.eclipse.cdt.core.dom.ast.IASTASMDeclaration;\nimport org.eclipse.cdt.core.dom.ast.IASTCompositeTypeSpecifier;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclSpecifier;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclaration;\nimport org.eclipse.cdt.core.dom.ast.IASTDeclarator;\nimport org.eclipse.cdt.core.dom.ast.IASTEnumerationSpecifier;\nimport org.eclipse.cdt.core.dom.ast.IASTFileLocation;\nimport org.eclipse.cdt.core.dom.ast.IASTFunctionDeclarator;\nimport org.eclipse.cdt.core.dom.ast.IASTFunctionDefinition;\nimport org.eclipse.cdt.core.dom.ast.IASTName;\nimport org.eclipse.cdt.core.dom.ast.IASTNode;\nimport org.eclipse.cdt.core.dom.ast.IASTNodeLocation;\nimport org.eclipse.cdt.core.dom.ast.IASTPreprocessorIncludeStatement;\nimport org.eclipse.cdt.core.dom.ast.IASTPreprocessorMacroDefinition;\nimport org.eclipse.cdt.core.dom.ast.IASTProblemDeclaration;\nimport org.eclipse.cdt.core.dom.ast.IASTSimpleDeclaration;\nimport org.eclipse.cdt.core.dom.ast.IASTTranslationUnit;\nimport org.eclipse.cdt.core.dom.ast.IASTEnumerationSpecifier.IASTEnumerator;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTCompositeTypeSpecifier;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTExplicitTemplateInstantiation;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTLinkageSpecification;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTNamespaceAlias;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTNamespaceDefinition;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTTemplateDeclaration;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTTemplateSpecialization;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTUsingDeclaration;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTUsingDirective;\nimport org.eclipse.cdt.core.dom.ast.cpp.ICPPASTVisibilityLabel;\nimport org.eclipse.cdt.core.model.ICElement;\n\nimport org.eclipse.cdt.internal.core.model.ASTStringUtil;\nimport org.eclipse.cdt.internal.core.model.CoreModelMessages;\n\nimport org.eclipse.cdt.internal.ui.CUIMessages;\n\n\nclass CStructureCreatorVisitor extends ASTVisitor {\n\n\tprivate static final String TRANSLATION_UNIT_NAME = CUIMessages.CStructureCreatorVisitor_translationUnitName; \n\tprivate static final String ANONYMOUS_NAME= CoreModelMessages.getString(\"CElementLabels.anonymous\"); \n\t\n\tprivate Stack<DocumentRangeNode> fStack = new Stack<DocumentRangeNode>();\n\tprivate IDocument fDocument;\n\tprivate String fTranslationUnitFileName;\n\n\t\n\tpublic CStructureCreatorVisitor(DocumentRangeNode root) {\n\t\tfDocument = root.getDocument();\n\t\tfStack.clear();\n\t\tfStack.push(root);\n\t\t\n\t\tshouldVisitTranslationUnit= true;\n\t\tshouldVisitDeclarations= true;\n\t\tshouldVisitEnumerators=true;\n\t\tshouldVisitNamespaces=true;\n\t}\n\n\t\n\t@Override\n\tpublic int visit(IASTTranslationUnit tu) {\n\t\tfTranslationUnitFileName= tu.getFilePath();\n\n\t\tpush(ICElement.C_UNIT, TRANSLATION_UNIT_NAME, 0);\n\n\t\t\n\t\t\n\t\tfinal IASTPreprocessorIncludeStatement[] includeDirectives= tu.getIncludeDirectives();\n\t\tfor (int i= 0; i < includeDirectives.length; i++) {\n\t\t\tIASTPreprocessorIncludeStatement includeDirective= includeDirectives[i];\n\t\t\tif (isLocalToFile(includeDirective)) {\n\t\t\t\tpush(ICElement.C_INCLUDE, new String(includeDirective.getName().toCharArray()), getStartOffset(includeDirective));\n\t\t\t\tpop(getEndOffset(includeDirective));\n\t\t\t}\n\t\t}\n\t\t\n\t\tfinal IASTPreprocessorMacroDefinition[] macroDefinitions= tu.getMacroDefinitions();\n\t\tfor (int i= 0; i < macroDefinitions.length; i++) {\n\t\t\tIASTPreprocessorMacroDefinition macroDefinition= macroDefinitions[i];\n\t\t\tif (isLocalToFile(macroDefinition)) {\n\t\t\t\tpush(ICElement.C_MACRO, new String(macroDefinition.getName().toCharArray()), getStartOffset(macroDefinition));\n\t\t\t\tpop(getEndOffset(macroDefinition));\n\t\t\t}\n\t\t}\n\t\t\n\t\treturn super.visit(tu);\n\t}\n\n\t\n\tprivate boolean isLocalToFile(IASTNode node) {\n\t\treturn fTranslationUnitFileName.equals(node.getContainingFilename());\n\t}\n\n\t\n\tprivate int getStartOffset(IASTNode node) {\n\t\tIASTFileLocation fileLocation= getMinFileLocation(node.getNodeLocations());\n\t\tif (fileLocation != null) {\n\t\t\treturn fileLocation.getNodeOffset();\n\t\t}\n\t\tDocumentRangeNode container= getCurrentContainer();\n\t\tObject[] children= container.getChildren();\n\t\tif (children != null && children.length > 0) {\n\t\t\tPosition prevRange= ((DocumentRangeNode)children[children.length - 1]).getRange();\n\t\t\treturn prevRange.getOffset() + prevRange.getLength();\n\t\t}\n\t\t\n\t\tPosition containerRange= container.getRange();\n\t\treturn containerRange.getOffset();\n\t}\n\n\t\n\tprivate int getEndOffset(IASTNode node) {\n\t\tIASTFileLocation fileLocation= getMaxFileLocation(node.getNodeLocations());\n\t\tif (fileLocation != null) {\n\t\t\treturn fileLocation.getNodeOffset() + fileLocation.getNodeLength();\n\t\t}\n\t\t\n\t\tDocumentRangeNode container= getCurrentContainer();\n\t\tPosition containerRange= container.getRange();\n\t\treturn containerRange.getOffset() + containerRange.getLength();\n\t}\n\n\n\t@Override\n\tpublic int leave(IASTTranslationUnit tu) {\n\t\tsuper.leave(tu);\n\t\tassert getCurrentContainer().getTypeCode() == ICElement.C_UNIT;\n\t\tpop(fDocument.getLength());\n\t\treturn PROCESS_SKIP;\n\t}\n\t\n\t\n\t@Override\n\tpublic int visit(IASTDeclaration node) {\n\t\tboolean isTemplateDecl= isTemplateDecl(node);\n\t\tfinal int startOffset= isTemplateDecl ? getStartOffset(node.getParent()) : getStartOffset(node);\n\t\tfinal int endOffset= getEndOffset(node);\n\t\tif (node instanceof IASTFunctionDefinition) {\n\t\t\tIASTFunctionDefinition functionDef= (IASTFunctionDefinition)node;\n\t\t\tfinal int nodeType;\n\t\t\tif (inClassBody()) {\n\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_METHOD : ICElement.C_METHOD;\n\t\t\t} else {\n\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_FUNCTION : ICElement.C_FUNCTION;\n\t\t\t}\n\t\t\tpush(nodeType, getDeclaratorName(functionDef.getDeclarator()), startOffset);\n\t\t\tpop(endOffset);\n\t\t\treturn PROCESS_SKIP;\n\t\t} else if (node instanceof IASTSimpleDeclaration) {\n\t\t\tIASTSimpleDeclaration simpleDecl= (IASTSimpleDeclaration)node;\n\t\t\tIASTDeclSpecifier declSpec= simpleDecl.getDeclSpecifier();\n\t\t\tif (declSpec instanceof ICPPASTCompositeTypeSpecifier) {\n\t\t\t\tICPPASTCompositeTypeSpecifier compositeTypeSpec= (ICPPASTCompositeTypeSpecifier)declSpec;\n\t\t\t\tfinal String nodeName= getTypeName(compositeTypeSpec);\n\t\t\t\tfinal int nodeType;\n\t\t\t\tswitch (compositeTypeSpec.getKey()) {\n\t\t\t\tcase IASTCompositeTypeSpecifier.k_struct:\n\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_STRUCT : ICElement.C_STRUCT;\n\t\t\t\t\tbreak;\n\t\t\t\tcase IASTCompositeTypeSpecifier.k_union:\n\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_UNION : ICElement.C_UNION;\n\t\t\t\t\tbreak;\n\t\t\t\tcase ICPPASTCompositeTypeSpecifier.k_class:\n\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_CLASS : ICElement.C_CLASS;\n\t\t\t\t\tbreak;\n\t\t\t\tdefault:\n\t\t\t\t\tassert false : \"Unexpected composite type specifier\"; \n\t\t\t\t\treturn PROCESS_CONTINUE;\n\t\t\t\t}\n\t\t\t\tpush(nodeType, nodeName, startOffset);\n\t\t\t} else if (declSpec instanceof IASTEnumerationSpecifier) {\n\t\t\t\tIASTEnumerationSpecifier enumSpecifier= (IASTEnumerationSpecifier)declSpec;\n\t\t\t\tpush(ICElement.C_ENUMERATION, getEnumerationName(enumSpecifier), startOffset);\n\t\t\t} else {\n\t\t\t\tIASTDeclarator[] declarators= simpleDecl.getDeclarators();\n\t\t\t\tfor (int i = 0; i < declarators.length; i++) {\n\t\t\t\t\tIASTDeclarator declarator= declarators[i];\n\t\t\t\t\tint declStartOffset= declarators.length == 1 ? startOffset : getStartOffset(declarator);\n\t\t\t\t\tint declEndOffset= declarators.length == 1 ? endOffset : getEndOffset(declarator);\n\t\t\t\t\tfinal String nodeName = getDeclaratorName(declarator);\n\t\t\t\t\tif (declSpec.getStorageClass() == IASTDeclSpecifier.sc_typedef) {\n\t\t\t\t\t\tpush(ICElement.C_TYPEDEF, nodeName, declStartOffset);\n\t\t\t\t\t\tpop(declEndOffset);\n\t\t\t\t\t} else if (declarator instanceof IASTFunctionDeclarator && !hasNestedPointerOperators(declarator)) {\n\t\t\t\t\t\tfinal int nodeType;\n\t\t\t\t\t\tif (inClassBody()) {\n\t\t\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_METHOD_DECLARATION : ICElement.C_METHOD_DECLARATION;\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_FUNCTION_DECLARATION : ICElement.C_FUNCTION_DECLARATION;\n\t\t\t\t\t\t}\n\t\t\t\t\t\tpush(nodeType, nodeName, declStartOffset);\n\t\t\t\t\t\tpop(declEndOffset);\n\t\t\t\t\t} else if (declarator != null) {\n\t\t\t\t\t\tfinal int nodeType;\n\t\t\t\t\t\tif (inClassBody()) {\n\t\t\t\t\t\t\tnodeType= ICElement.C_FIELD;\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\tif (declSpec.getStorageClass() == IASTDeclSpecifier.sc_extern) {\n\t\t\t\t\t\t\t\tnodeType= ICElement.C_VARIABLE_DECLARATION;\n\t\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_VARIABLE : ICElement.C_VARIABLE;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t\tpush(nodeType, nodeName, declStartOffset);\n\t\t\t\t\t\tpop(declEndOffset);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t} else if (node instanceof IASTASMDeclaration) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTVisibilityLabel) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTNamespaceDefinition) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTNamespaceAlias) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTUsingDeclaration) {\n\t\t\tICPPASTUsingDeclaration usingDecl= (ICPPASTUsingDeclaration)node;\n\t\t\tpush(ICElement.C_USING, ASTStringUtil.getQualifiedName(usingDecl.getName()), startOffset);\n\t\t\tpop(endOffset);\n\t\t} else if (node instanceof ICPPASTUsingDirective) {\n\t\t\tICPPASTUsingDirective usingDirective= (ICPPASTUsingDirective)node;\n\t\t\tpush(ICElement.C_USING, ASTStringUtil.getQualifiedName(usingDirective.getQualifiedName()), startOffset);\n\t\t\tpop(endOffset);\n\t\t} else if (node instanceof ICPPASTLinkageSpecification) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTTemplateDeclaration) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTTemplateSpecialization) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTExplicitTemplateInstantiation) {\n\t\t\t\n\t\t} else if (node instanceof IASTProblemDeclaration) {\n\t\t\t\n\t\t}\n\t\treturn super.visit(node);\n\t}\n\n\t\n\t@Override\n\tpublic int visit(ICPPASTNamespaceDefinition namespace) {\n\t\tpush(ICElement.C_NAMESPACE, ASTStringUtil.getQualifiedName(namespace.getName()), getStartOffset(namespace));\n\t\treturn super.visit(namespace);\n\t}\n\n\t\n\t@Override\n\tpublic int visit(IASTEnumerator enumerator) {\n\t\tpush(ICElement.C_ENUMERATOR, ASTStringUtil.getQualifiedName(enumerator.getName()), getStartOffset(enumerator));\n\t\tpop(getEndOffset(enumerator));\n\t\treturn super.visit(enumerator);\n\t}\n\t\n\t\n\t@Override\n\tpublic int leave(IASTDeclaration node) {\n\t\tsuper.leave(node);\n\t\tboolean isTemplateDecl= isTemplateDecl(node);\n\t\tfinal int endOffset= isTemplateDecl ? getEndOffset(node.getParent()) : getEndOffset(node);\n\t\tif (node instanceof IASTFunctionDefinition) {\n\t\t\tfinal int nodeType;\n\t\t\tif (inClassBody()) {\n\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_METHOD : ICElement.C_METHOD;\n\t\t\t} else {\n\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_FUNCTION : ICElement.C_FUNCTION;\n\t\t\t}\n\t\t\tassert getCurrentContainer().getTypeCode() == nodeType;\n\t\t\tpop(endOffset);\n\t\t} else if (node instanceof IASTSimpleDeclaration) {\n\t\t\tIASTSimpleDeclaration simpleDecl= (IASTSimpleDeclaration)node;\n\t\t\tIASTDeclSpecifier declSpec= simpleDecl.getDeclSpecifier();\n\t\t\tboolean isCompositeType= false;\n\t\t\tif (declSpec instanceof ICPPASTCompositeTypeSpecifier) {\n\t\t\t\tisCompositeType= true;\n\t\t\t\tICPPASTCompositeTypeSpecifier compositeTypeSpec= (ICPPASTCompositeTypeSpecifier)declSpec;\n\t\t\t\tfinal int nodeType;\n\t\t\t\tswitch (compositeTypeSpec.getKey()) {\n\t\t\t\tcase IASTCompositeTypeSpecifier.k_struct:\n\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_STRUCT : ICElement.C_STRUCT;\n\t\t\t\t\tbreak;\n\t\t\t\tcase IASTCompositeTypeSpecifier.k_union:\n\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_UNION : ICElement.C_UNION;\n\t\t\t\t\tbreak;\n\t\t\t\tcase ICPPASTCompositeTypeSpecifier.k_class:\n\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_CLASS : ICElement.C_CLASS;\n\t\t\t\t\tbreak;\n\t\t\t\tdefault:\n\t\t\t\t\tassert false : \"Unexpected composite type specifier\"; \n\t\t\t\t\treturn PROCESS_CONTINUE;\n\t\t\t\t}\n\t\t\t\tassert getCurrentContainer().getTypeCode() == nodeType;\n\t\t\t\tpop(isTemplateDecl ? endOffset : getEndOffset(declSpec));\n\t\t\t} else if (declSpec instanceof IASTEnumerationSpecifier) {\n\t\t\t\tisCompositeType= true;\n\t\t\t\tassert getCurrentContainer().getTypeCode() == ICElement.C_ENUMERATION;\n\t\t\t\tpop(getEndOffset(declSpec));\n\t\t\t}\n\t\t\tif (isCompositeType) {\n\t\t\t\tIASTDeclarator[] declarators= simpleDecl.getDeclarators();\n\t\t\t\tfor (int i= 0; i < declarators.length; i++) {\n\t\t\t\t\tIASTDeclarator declarator= declarators[i];\n\t\t\t\t\tfinal String nodeName= getDeclaratorName(declarator);\n\t\t\t\t\tfinal int declStartOffset= getStartOffset(declarator);\n\t\t\t\t\tfinal int declEndOffset= getEndOffset(declarator);\n\t\t\t\t\tif (declSpec.getStorageClass() == IASTDeclSpecifier.sc_typedef) {\n\t\t\t\t\t\tpush(ICElement.C_TYPEDEF, nodeName, declStartOffset);\n\t\t\t\t\t\tpop(declEndOffset);\n\t\t\t\t\t} else if (declarator instanceof IASTFunctionDeclarator && !hasNestedPointerOperators(declarator)) {\n\t\t\t\t\t\tfinal int nodeType;\n\t\t\t\t\t\tif (inClassBody()) {\n\t\t\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_METHOD_DECLARATION : ICElement.C_METHOD_DECLARATION;\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_FUNCTION_DECLARATION : ICElement.C_FUNCTION_DECLARATION;\n\t\t\t\t\t\t}\n\t\t\t\t\t\tpush(nodeType, nodeName, declStartOffset);\n\t\t\t\t\t\tpop(declEndOffset);\n\t\t\t\t\t} else if (declarator != null) {\n\t\t\t\t\t\tfinal int nodeType;\n\t\t\t\t\t\tif (inClassBody()) {\n\t\t\t\t\t\t\tnodeType= ICElement.C_FIELD;\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\tif (declSpec.getStorageClass() == IASTDeclSpecifier.sc_extern) {\n\t\t\t\t\t\t\t\tnodeType= ICElement.C_VARIABLE_DECLARATION;\n\t\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t\tnodeType= isTemplateDecl ? ICElement.C_TEMPLATE_VARIABLE : ICElement.C_VARIABLE;\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t\tpush(nodeType, nodeName, declStartOffset);\n\t\t\t\t\t\tpop(declEndOffset);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t} else if (node instanceof IASTASMDeclaration) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTVisibilityLabel) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTNamespaceDefinition) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTNamespaceAlias) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTUsingDeclaration) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTUsingDirective) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTLinkageSpecification) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTTemplateDeclaration) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTTemplateSpecialization) {\n\t\t\t\n\t\t} else if (node instanceof ICPPASTExplicitTemplateInstantiation) {\n\t\t\t\n\t\t} else if (node instanceof IASTProblemDeclaration) {\n\t\t\t\n\t\t}\n\t\treturn PROCESS_CONTINUE;\n\t}\n\t\n\t\n\t@Override\n\tpublic int leave(ICPPASTNamespaceDefinition namespace) {\n\t\tassert getCurrentContainer().getTypeCode() == ICElement.C_NAMESPACE;\n\t\tpop(getEndOffset(namespace));\n\t\treturn super.leave(namespace);\n\t}\n\n\tprivate DocumentRangeNode getCurrentContainer() {\n\t\treturn fStack.peek();\n\t}\n\n\t\n\tprivate void push(int type, String name, int declarationStart) {\n\t\tif (name.length() == 0) {\n\t\t\tname= ANONYMOUS_NAME;\n\t\t}\n\t\tfStack.push(new CNode(getCurrentContainer(), type, name, declarationStart, 0));\n\t}\n\n\t\n\tprivate void pop(int declarationEnd) {\n\t\tDocumentRangeNode current= getCurrentContainer();\n\t\tcurrent.setAppendPosition(declarationEnd);\n\t\tcurrent.setLength(declarationEnd - current.getRange().getOffset());\n\t\tfStack.pop();\n\t}\n\n\t\n\t\n\tprivate boolean inClassBody() {\n\t\tint typeCode= getCurrentContainer().getTypeCode();\n\t\treturn typeCode == ICElement.C_CLASS\n\t\t\t\t|| typeCode == ICElement.C_TEMPLATE_CLASS\n\t\t\t\t|| typeCode == ICElement.C_STRUCT\n\t\t\t\t|| typeCode == ICElement.C_TEMPLATE_STRUCT\n\t\t\t\t|| typeCode == ICElement.C_UNION\n\t\t\t\t|| typeCode == ICElement.C_TEMPLATE_UNION;\n\t}\n\n\t\n\tprivate boolean isTemplateDecl(IASTDeclaration node) {\n\t\treturn node.getParent() instanceof ICPPASTTemplateDeclaration;\n\t}\n\n\tprivate boolean hasNestedPointerOperators(IASTDeclarator declarator) {\n\t\tdeclarator= declarator.getNestedDeclarator();\n\t\twhile (declarator != null) {\n\t\t\tif (declarator.getPointerOperators().length > 0) {\n\t\t\t\treturn true;\n\t\t\t}\n\t\t\tdeclarator= declarator.getNestedDeclarator();\n\t\t}\n\t\treturn false;\n\t}\n\n\tprivate String getEnumerationName(IASTEnumerationSpecifier enumSpecifier) {\n\t\tString nodeName= ASTStringUtil.getQualifiedName(enumSpecifier.getName());\n\t\tif (nodeName.length() == 0) {\n\t\t\tnodeName= ANONYMOUS_NAME;\n\t\t}\n\t\treturn nodeName;\n\t}\n\n\tprivate String getTypeName(IASTCompositeTypeSpecifier compositeTypeSpec) {\n\t\tString nodeName= ASTStringUtil.getQualifiedName(compositeTypeSpec.getName());\n\t\tif (nodeName.length() == 0) {\n\t\t\tnodeName= ANONYMOUS_NAME;\n\t\t}\n\t\treturn nodeName;\n\t}\n\n\tprivate String getDeclaratorName(IASTDeclarator node) {\n\t\tnode= getInnermostDeclarator(node);\n\t\tIASTName name= node.getName();\n\t\tString nodeName= ASTStringUtil.getQualifiedName(name);\n\t\tif (nodeName.length() == 0) {\n\t\t\tnodeName= ANONYMOUS_NAME;\n\t\t}\n\t\treturn nodeName;\n\t}\n\n\tprivate IASTDeclarator getInnermostDeclarator(IASTDeclarator node) {\n\t\tIASTDeclarator nested= node.getNestedDeclarator();\n\t\twhile (nested != null) {\n\t\t\tnode= nested;\n\t\t\tnested= node.getNestedDeclarator();\n\t\t}\n\t\treturn node;\n\t}\n\n\tprivate static IASTFileLocation getMaxFileLocation(IASTNodeLocation[] locations) {\n\t\tif (locations == null || locations.length == 0) {\n\t\t\treturn null;\n\t\t}\n\t\tfinal IASTNodeLocation nodeLocation= locations[locations.length-1];\n\t\treturn nodeLocation.asFileLocation();\n\t}\n\n\tprivate static IASTFileLocation getMinFileLocation(IASTNodeLocation[] locations) {\n\t\tif (locations == null || locations.length == 0) {\n\t\t\treturn null;\n\t\t}\n\t\tfinal IASTNodeLocation nodeLocation= locations[0];\n\t\treturn nodeLocation.asFileLocation();\n\t}\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T03:59:52.032234"
+  },
+  "prediction": {
+    "predicted_pattern": "Visitor",
+    "confidence": 0.9340730905532837,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0003223152889404446,
+      "Adapter": 0.0012760355602949858,
+      "Builder": 0.013008168898522854,
+      "Decorator": 0.0004111305170226842,
+      "Facade": 0.01314584817737341,
+      "FactoryMethod": 0.0008965887245722115,
+      "Memento": 0.0040967222303152084,
+      "None": 0.012014628387987614,
+      "Observer": 0.0006163721554912627,
+      "Prototype": 0.001983516151085496,
+      "Proxy": 0.01545033697038889,
+      "Singleton": 0.0027051223441958427,
+      "Visitor": 0.9340730905532837
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "internal",
+      "ui",
+      "compare",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Stack",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "compare",
+      "structure",
+      "merge",
+      "viewer",
+      "Document",
+      "Range",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "face",
+      "text",
+      "ID",
+      "ocument",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "face",
+      "text",
+      "Position",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "AST",
+      "Visitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "AS",
+      "MD",
+      "ec",
+      "lar",
+      "ation",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Composite",
+      "Type",
+      "Specifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Decl",
+      "Specifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Declaration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Declar",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Enumeration",
+      "Specifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "File",
+      "Location",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Function",
+      "Declar",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Function",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Name",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Node",
+      "Location",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Preprocessor",
+      "Include",
+      "Statement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Preprocessor",
+      "Macro",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Problem",
+      "Declaration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Simple",
+      "Declaration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Translation",
+      "Unit",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "I",
+      "AST",
+      "Enumeration",
+      "Specifier",
+      "I",
+      "AST",
+      "Enum",
+      "erator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "dom",
+      "ast",
+      "cpp",
+      "IC",
+      "P",
+      "PA",
+      "ST",
+      "Composite",
+      "Type",
+      "Specifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtinternaluicompare",
+        "type": "identifier",
+        "shap_value": -0.24219988243962448
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilStack",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgeclipsecomparestructuremergeviewerDocumentRangeNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgeclipsejfacetextIDocument",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsejfacetextPosition",
+        "type": "identifier",
+        "shap_value": 0.3269983308198339
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecdtcoredomastASTVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecdtcoredomastIASTASMDeclaration",
+        "type": "identifier",
+        "shap_value": 0.6399383655030189
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecdtcoredomastIASTCompositeTypeSpecifier",
+        "type": "identifier",
+        "shap_value": 0.29661073802387505
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecdtcoredomastIASTDeclSpecifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecdtcoredomastIASTDeclaration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecdtcoredomastIASTDeclarator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecdtcoredomastIASTEnumerationSpecifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecdtcoredomastIASTFileLocation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecdtcoredomastIASTFunctionDeclarator",
+        "type": "identifier",
+        "shap_value": 0.007892185462044609
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecdtcoredomastIASTFunctionDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.2976924841278745
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecdtcoredomastIASTName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecdtcoredomastIASTNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecdtcoredomastIASTNodeLocation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecdtcoredomastIASTPreprocessorIncludeStatement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecdtcoredomastIASTPreprocessorMacroDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecdtcoredomastIASTProblemDeclaration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsecdtcoredomastIASTSimpleDeclaration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsecdtcoredomastIASTTranslationUnit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsecdtcoredomastIASTEnumerationSpecifierIASTEnumerator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsecdtcoredomastcppICPPASTCompositeTypeSpecifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipsec",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternaluicompare",
+        "identifier",
+        -0.24219988243962448
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilStack",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecomparestructuremergeviewerDocumentRangeNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextIDocument",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejfacetextPosition",
+        "identifier",
+        0.3269983308198339
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastASTVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTASMDeclaration",
+        "identifier",
+        0.6399383655030189
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTCompositeTypeSpecifier",
+        "identifier",
+        0.29661073802387505
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTDeclSpecifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTDeclaration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTDeclarator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTEnumerationSpecifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTFileLocation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTFunctionDeclarator",
+        "identifier",
+        0.007892185462044609
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTFunctionDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.2976924841278745
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTNodeLocation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTPreprocessorIncludeStatement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTPreprocessorMacroDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTProblemDeclaration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTSimpleDeclaration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTTranslationUnit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastIASTEnumerationSpecifierIASTEnumerator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoredomastcppICPPASTCompositeTypeSpecifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsec",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.029239737369148,
+    "syntax_shap_sum": 0.2976924841278745,
+    "identifier_count": 25,
+    "syntax_count": 27,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50
+    ],
+    "predicted_pattern": "Visitor",
+    "true_pattern": "Visitor",
+    "correct": true,
+    "confidence": 0.9340730905532837
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": true
+  }
+}

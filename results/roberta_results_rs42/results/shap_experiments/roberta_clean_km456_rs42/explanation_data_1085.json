@@ -1,0 +1,1177 @@
+{
+  "sample_index": 1085,
+  "sample_metadata": {
+    "original_text": "package org.richfaces.cdk.templatecompiler;\n\nimport java.io.IOException;\nimport java.text.MessageFormat;\nimport java.util.Collection;\nimport java.util.Collections;\nimport java.util.EnumSet;\nimport java.util.List;\nimport java.util.Set;\n\nimport javax.faces.application.ResourceDependencies;\nimport javax.faces.component.UIComponent;\nimport javax.faces.context.FacesContext;\nimport javax.faces.context.ResponseWriter;\nimport javax.xml.namespace.QName;\n\nimport org.richfaces.cdk.CdkClassLoader;\nimport org.richfaces.cdk.CdkException;\nimport org.richfaces.cdk.Logger;\nimport org.richfaces.cdk.model.ClassName;\nimport org.richfaces.cdk.model.PropertyBase;\nimport org.richfaces.cdk.templatecompiler.builder.model.Argument;\nimport org.richfaces.cdk.templatecompiler.builder.model.JavaAnnotation;\nimport org.richfaces.cdk.templatecompiler.builder.model.JavaClass;\nimport org.richfaces.cdk.templatecompiler.builder.model.JavaField;\nimport org.richfaces.cdk.templatecompiler.builder.model.JavaMethod;\nimport org.richfaces.cdk.templatecompiler.builder.model.JavaModifier;\nimport org.richfaces.cdk.templatecompiler.builder.model.JavaStatement;\nimport org.richfaces.cdk.templatecompiler.el.types.ELType;\nimport org.richfaces.cdk.templatecompiler.el.types.TypesFactory;\nimport org.richfaces.cdk.templatecompiler.model.AnyElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkBodyElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkCallElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkCaseElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkChooseElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkDefaultElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkForEachElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkFragmentElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkIfElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkObjectElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkOtherwiseElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkRenderFragmentElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkScriptObjectElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkScriptOptionElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkSwitchElement;\nimport org.richfaces.cdk.templatecompiler.model.CdkWhenElement;\nimport org.richfaces.cdk.templatecompiler.model.ClassImport;\nimport org.richfaces.cdk.templatecompiler.model.CompositeImplementation;\nimport org.richfaces.cdk.templatecompiler.model.CompositeInterface;\nimport org.richfaces.cdk.templatecompiler.model.CompositeRenderFacet;\nimport org.richfaces.cdk.templatecompiler.model.ResourceDependency;\nimport org.richfaces.cdk.templatecompiler.model.Template;\nimport org.richfaces.cdk.templatecompiler.model.TemplateVisitor;\nimport org.richfaces.cdk.templatecompiler.statements.AddAttributesToScriptHashStatement;\nimport org.richfaces.cdk.templatecompiler.statements.AttributesStatement;\nimport org.richfaces.cdk.templatecompiler.statements.CaseStatement;\nimport org.richfaces.cdk.templatecompiler.statements.CastComponentStatement;\nimport org.richfaces.cdk.templatecompiler.statements.ConstantReturnMethodBodyStatement;\nimport org.richfaces.cdk.templatecompiler.statements.DefineObjectStatement;\nimport org.richfaces.cdk.templatecompiler.statements.EncodeMethodPrefaceStatement;\nimport org.richfaces.cdk.templatecompiler.statements.EndElementStatement;\nimport org.richfaces.cdk.templatecompiler.statements.ForEachStatement;\nimport org.richfaces.cdk.templatecompiler.statements.HelperMethod;\nimport org.richfaces.cdk.templatecompiler.statements.HelperMethodFactory;\nimport org.richfaces.cdk.templatecompiler.statements.IfElseStatement;\nimport org.richfaces.cdk.templatecompiler.statements.IfStatement;\nimport org.richfaces.cdk.templatecompiler.statements.RenderFacetStatement;\nimport org.richfaces.cdk.templatecompiler.statements.RenderFragmentStatement;\nimport org.richfaces.cdk.templatecompiler.statements.ScriptObjectStatement;\nimport org.richfaces.cdk.templatecompiler.statements.ScriptOptionStatement;\nimport org.richfaces.cdk.templatecompiler.statements.StartElementStatement;\nimport org.richfaces.cdk.templatecompiler.statements.StatementsContainer;\nimport org.richfaces.cdk.templatecompiler.statements.SwitchStatement;\nimport org.richfaces.cdk.templatecompiler.statements.TemplateStatement;\nimport org.richfaces.cdk.templatecompiler.statements.TemplateStatementImpl;\nimport org.richfaces.cdk.templatecompiler.statements.WriteTextStatement;\nimport org.richfaces.cdk.util.Strings;\n\nimport com.google.common.collect.ImmutableMap;\nimport com.google.common.collect.Lists;\nimport com.google.inject.Injector;\n\n\npublic class RendererClassVisitor implements TemplateVisitor {\n    \n    \n    public static final String RENDER_KIT_UTILS_CLASS_NAME = \"org.richfaces.renderkit.RenderKitUtils\";\n\n    public static final String RENDERER_BASE_CLASS_NAME = \"org.richfaces.renderkit.RendererBase\";\n    \n    public static final String RESPONSE_WRITER_VARIABLE = \"responseWriter\";\n    \n    public static final String COMPONENT_VARIABLE = \"component\";\n    \n    public static final String COMPONENT_PARAMETER = \"uiComponent\";\n    \n    public static final String THIS_VARIABLE = \"this\";\n    \n    public static final String SUPER_VARIABLE = \"super\";\n    \n    public static final String FACES_CONTEXT_VARIABLE = \"facesContext\";\n    public static final ImmutableMap<String, Object> ENCODE_METHOD_VARIABLES = ImmutableMap.<String, Object>builder()\n            .put(\"facesContextVariable\", RendererClassVisitor.FACES_CONTEXT_VARIABLE)\n            .put(\"componentVariable\", RendererClassVisitor.COMPONENT_VARIABLE)\n            .put(\"responseWriterVariable\", RendererClassVisitor.RESPONSE_WRITER_VARIABLE)\n            .put(\"clientIdVariable\", RendererClassVisitor.CLIENT_ID_VARIABLE).build();\n    \n    static final String CLIENT_ID_VARIABLE = \"clientId\";\n    private final Logger log;\n    private final Injector injector;\n    private final TypesFactory typesFactory;\n    private final HelperMethodFactory helperMethodFactory;\n    private final CompositeInterface compositeInterface;\n    private final Collection<PropertyBase> attributes;\n    private StatementsContainer currentStatement;\n    private JavaClass generatedClass;\n    private ClassName componentBaseClass;\n    private ClassName rendererSuperClass;\n    private boolean isExtendingRendererBase = false;\n    private Set<HelperMethod> addedHelperMethods = EnumSet.noneOf(HelperMethod.class);\n    private CdkClassLoader loader;\n    private FragmentStore fragmentStore;\n\n    public RendererClassVisitor(CompositeInterface compositeInterface, Collection<PropertyBase> attributes, Logger log,\n            Injector injector, TypesFactory typesFactory, HelperMethodFactory helperFactory, CdkClassLoader loader) {\n        this.compositeInterface = compositeInterface;\n        this.attributes = attributes;\n        this.injector = injector;\n        this.typesFactory = typesFactory;\n        this.log = log;\n        this.helperMethodFactory = helperFactory;\n        this.loader = loader;\n\n        this.fragmentStore = new FragmentStore();\n        this.injector.injectMembers(this.fragmentStore);\n    }\n\n    private void initializeJavaClass() {\n        this.generatedClass = new JavaClass(compositeInterface.getJavaClass());\n        this.generatedClass.addModifier(JavaModifier.PUBLIC);\n        this.rendererSuperClass = compositeInterface.getBaseClass();\n        if (null != this.rendererSuperClass) {\n            this.generatedClass.setSuperClass(this.rendererSuperClass);\n            this.isExtendingRendererBase = isExtendingRendererBase();\n        }\n        this.componentBaseClass = compositeInterface.getComponentBaseClass();\n        if (null == this.componentBaseClass) {\n            this.componentBaseClass = new ClassName(UIComponent.class.getName());\n        }\n        this.generatedClass.addImport(FacesContext.class);\n        this.generatedClass.addImport(ResponseWriter.class);\n        this.generatedClass.addImport(UIComponent.class);\n\n        for (ClassImport classImport : compositeInterface.getClassImports()) {\n            List<String> importedNames = classImport.getNames();\n            if (importedNames == null || importedNames.isEmpty()) {\n                importedNames = Lists.newArrayList(\"*\");\n            }\n\n            for (String importedName : importedNames) {\n                this.generatedClass.addImport(Strings.DOT_JOINER.join(classImport.getPackage(), importedName),\n                        classImport.isStatic());\n            }\n        }\n\n        \n        \n        \n        \n\n        List<ResourceDependency> resourceDependencies = compositeInterface.getResourceDependencies();\n        ELType dependencyType = typesFactory.getType(javax.faces.application.ResourceDependency.class);\n        if (1 == resourceDependencies.size()) {\n            ResourceDependency resource = resourceDependencies.get(0);\n            this.generatedClass.addAnnotation(createResourceAnnotation(dependencyType, resource));\n        } else if (resourceDependencies.size() > 1) {\n            StringBuilder resources = new StringBuilder(\"{\");\n            for (ResourceDependency resource : resourceDependencies) {\n                if (resources.length() > 1) {\n                    resources.append(',');\n                }\n                resources.append(\"@ResourceDependency(\");\n                resources.append(\"name=\\\"\").append(resource.getName()).append(\"\\\",library=\\\"\").append(resource.getLibrary())\n                        .append(\"\\\",target=\\\"\").append(resource.getTarget()).append(\"\\\"\").append(\")\");\n            }\n            resources.append(\"}\");\n            this.generatedClass.addAnnotation(new JavaAnnotation(typesFactory.getType(ResourceDependencies.class), resources\n                    .toString()));\n            this.generatedClass.addImport(javax.faces.application.ResourceDependency.class);\n        }\n        this.createMethodContext();\n    }\n\n    private boolean isExtendingRendererBase() {\n        try {\n            Class<?> rendererSuperType = loader.loadClass(rendererSuperClass.getFullName());\n            Class<?> rendererBaseType = loader.loadClass(RENDERER_BASE_CLASS_NAME);\n            return rendererBaseType.isAssignableFrom(rendererSuperType);\n        } catch (ClassNotFoundException e) {\n            log.warn(\"Could not determine if the renderer-base-class extends \" + RENDERER_BASE_CLASS_NAME + \": \"\n                    + e.getMessage());\n            return false;\n        }\n    }\n\n    private JavaAnnotation createResourceAnnotation(ELType dependencyType, ResourceDependency resource) {\n        return new JavaAnnotation(dependencyType, \"name=\\\"\" + resource.getName() + \"\\\"\", \"library=\\\"\" + resource.getLibrary()\n                + \"\\\"\", \"target=\\\"\" + resource.getTarget() + \"\\\"\");\n    }\n\n    private void addHelperMethod(HelperMethod helperMethod) {\n        if (addedHelperMethods.add(helperMethod)) {\n            JavaMethod helperJavaMethod = helperMethodFactory.getHelperMethod(helperMethod);\n            if (helperJavaMethod.isHidden()) {\n                generatedClass.addImports(helperJavaMethod.getRequiredImports());\n            } else {\n                generatedClass.addMethod(helperJavaMethod);\n            }\n            addHelperMethods(helperJavaMethod.getMethodBody());\n        }\n    }\n\n    private void addHelperMethods(JavaStatement statement) {\n        if (statement instanceof TemplateStatement) {\n            TemplateStatement templateStatement = (TemplateStatement) statement;\n            for (HelperMethod helper : templateStatement.getRequiredMethods()) {\n                addHelperMethod(helper);\n            }\n        }\n    }\n\n    private ELType getType(Class<?> type) {\n        \n        return typesFactory.getType(type.getName());\n    }\n\n    private void createMethodContext() {\n        this.currentStatement = new StatementsContainer();\n        currentStatement.setVariable(FACES_CONTEXT_VARIABLE, getType(FacesContext.class));\n        currentStatement.setVariable(RESPONSE_WRITER_VARIABLE, getType(ResponseWriter.class));\n        currentStatement.setVariable(CLIENT_ID_VARIABLE, getType(String.class));\n\n        ELType componentBaseClassType = typesFactory.getType(componentBaseClass.getName());\n        currentStatement.setVariable(COMPONENT_VARIABLE, componentBaseClassType);\n\n        ELType generatedClassSuperType = typesFactory.getType(generatedClass.getSuperClass().getName());\n        currentStatement.setVariable(SUPER_VARIABLE, generatedClassSuperType);\n\n        ELType generatedClassType = typesFactory.getGeneratedType(generatedClass.getName(), generatedClassSuperType);\n        currentStatement.setVariable(THIS_VARIABLE, generatedClassType);\n    }\n\n    private void flushToMethod(String methodName, boolean enforce, boolean override, Collection<Argument> additionaArguments) {\n        if (enforce || !this.currentStatement.isEmpty()) {\n            Argument facesContextArgument = new Argument(FACES_CONTEXT_VARIABLE, getType(FacesContext.class));\n            Argument responseWriterArgument = new Argument(RESPONSE_WRITER_VARIABLE, getType(ResponseWriter.class));\n            Argument componentArgument;\n            int statementCount = 0;\n            if (null != compositeInterface.getComponentBaseClass()) {\n                ELType type = typesFactory.getType(compositeInterface.getComponentBaseClass().getName());\n                componentArgument = new Argument(COMPONENT_PARAMETER, getType(UIComponent.class));\n                CastComponentStatement statement = createStatement(CastComponentStatement.class);\n                statement.setType(type);\n                statement.setComponentParameter(COMPONENT_PARAMETER);\n                currentStatement.addStatement(statementCount, statement);\n                statementCount++;\n            } else {\n                componentArgument = new Argument(COMPONENT_VARIABLE, getType(UIComponent.class));\n            }\n\n            List<Argument> arguments = Lists.newLinkedList();\n            if (this.isExtendingRendererBase) {\n                arguments.add(responseWriterArgument);\n            }\n            arguments.add(facesContextArgument);\n            arguments.add(componentArgument);\n            arguments.addAll(additionaArguments);\n\n            JavaMethod javaMethod = new JavaMethod(methodName, arguments);\n            javaMethod.addModifier(JavaModifier.PUBLIC);\n            javaMethod.getExceptions().add(getType(IOException.class));\n            if (override) {\n                javaMethod.addAnnotation(new JavaAnnotation(getType(Override.class)));\n            }\n\n            EncodeMethodPrefaceStatement encodeMethodPreface = createStatement(EncodeMethodPrefaceStatement.class);\n            encodeMethodPreface.setRenderResponseWriter(!this.isExtendingRendererBase);\n            currentStatement.addStatement(statementCount, encodeMethodPreface);\n\n            javaMethod.setMethodBody(currentStatement);\n\n            addHelperMethods(currentStatement);\n            for (JavaField field : currentStatement.getRequiredFields()) {\n                generatedClass.addField(field);\n            }\n            generatedClass.addMethod(javaMethod);\n        }\n    }\n\n    private void flushToEncodeMethod(String encodeMethodName, boolean enforce) {\n        flushToMethod(encodeMethodName, enforce, true, Collections.EMPTY_LIST);\n        createMethodContext();\n    }\n\n    private void createRendersChildrenMethod() {\n        Boolean rendersChildren = compositeInterface.getRendersChildren();\n        if (rendersChildren != null) {\n            JavaMethod rendersChildrenMethod = new JavaMethod(\"getRendersChildren\", TypesFactory.BOOLEAN_TYPE);\n            rendersChildrenMethod.addModifier(JavaModifier.PUBLIC);\n            rendersChildrenMethod.addAnnotation(new JavaAnnotation(getType(Override.class)));\n\n            ConstantReturnMethodBodyStatement statement = createStatement(ConstantReturnMethodBodyStatement.class);\n            statement.setReturnValue(Boolean.toString(compositeInterface.getRendersChildren()));\n            rendersChildrenMethod.setMethodBody(statement);\n            generatedClass.addMethod(rendersChildrenMethod);\n        }\n    }\n\n    private <T extends TemplateStatement> T createStatement(Class<T> statementClass) {\n        return this.injector.getInstance(statementClass);\n    }\n\n    protected void pushStatement(StatementsContainer container) {\n        addStatement(container);\n        currentStatement = container;\n    }\n\n    protected <T extends StatementsContainer> T pushStatement(Class<T> container) {\n        T statement = createStatement(container);\n        pushStatement(statement);\n        return statement;\n    }\n\n    protected void popStatement() {\n        currentStatement = currentStatement.getParent();\n    }\n\n    protected <T extends TemplateStatement> T addStatement(Class<T> statementClass) {\n        T statement = createStatement(statementClass);\n        addStatement(statement);\n        return statement;\n    }\n\n    protected void addStatement(TemplateStatement statement) {\n        currentStatement.addStatement(statement);\n    }\n\n    \n    public JavaClass getGeneratedClass() {\n        return this.generatedClass;\n    }\n\n    \n\n    @Override\n    public void startElement(CdkBodyElement cdkBodyElement) throws CdkException {\n        if (this.isExtendingRendererBase) {\n            flushToEncodeMethod(\"doEncodeBegin\", false);\n        } else {\n            flushToEncodeMethod(\"encodeBegin\", false);\n        }\n    }\n\n    \n\n    @Override\n    public void endElement(CdkBodyElement cdkBodyElement) throws CdkException {\n        if (this.isExtendingRendererBase) {\n            flushToEncodeMethod(\"doEncodeChildren\", cdkBodyElement.isEnforce());\n        } else {\n            flushToEncodeMethod(\"encodeChildren\", cdkBodyElement.isEnforce());\n        }\n    }\n\n    \n\n    @Override\n    public void startElement(AnyElement anyElement) throws CdkException {\n        QName elementName = anyElement.getName();\n        if (Template.isDirectiveNamespace(elementName)) {\n            log.error(\"Unknown directive element \" + elementName);\n        } else {\n            StartElementStatement startElementStatement = addStatement(StartElementStatement.class);\n            startElementStatement.setElementName(elementName);\n            AttributesStatement attributesStatement = addStatement(AttributesStatement.class);\n            attributesStatement.processAttributes(anyElement, attributes);\n        }\n    }\n\n    \n\n    @Override\n    public void endElement(AnyElement anyElement) throws CdkException {\n        QName elementName = anyElement.getName();\n        EndElementStatement endElementStatement = addStatement(EndElementStatement.class);\n        endElementStatement.setElementName(elementName);\n    }\n\n    \n\n    @Override\n    public void visitElement(String text) throws CdkException {\n        if (text != null) {\n            String trimmedText = text.trim();\n            if (trimmedText.length() > 0) {\n                WriteTextStatement statement = addStatement(WriteTextStatement.class);\n                statement.setExpression(trimmedText);\n            }\n        }\n    }\n\n    \n\n    @Override\n    public void visitElement(CdkCallElement cdkCallElement) throws CdkException {\n        String expression = cdkCallElement.getExpression();\n        if (Strings.isEmpty(expression)) {\n            expression = cdkCallElement.getBodyValue();\n        }\n        addStatement(new TemplateStatementImpl(expression + \";\"));\n    }\n\n    \n\n    @Override\n    public void startElement(CdkIfElement cdkIfElement) {\n        pushStatement(IfElseStatement.class);\n        IfStatement ifStatement = pushStatement(IfStatement.class);\n        ifStatement.setTest(cdkIfElement.getTest());\n    }\n\n    \n\n    @Override\n    public void endElement(CdkIfElement cdkIfElement) {\n        popStatement();\n        popStatement();\n    }\n\n    \n\n    @Override\n    public void startElement(CdkChooseElement cdkChooseElement) {\n        pushStatement(IfElseStatement.class);\n    }\n\n    \n\n    @Override\n    public void endElement(CdkChooseElement cdkChooseElement) {\n        popStatement();\n    }\n\n    \n\n    @Override\n    public void startElement(CdkWhenElement cdkWhenElement) {\n        IfStatement ifStatement = pushStatement(IfStatement.class);\n        ifStatement.setTest(cdkWhenElement.getTest());\n    }\n\n    \n\n    @Override\n    public void endElement(CdkWhenElement cdkWhenElement) {\n        popStatement();\n    }\n\n    \n\n    @Override\n    public void startElement(CdkOtherwiseElement cdkOtherwiseElement) {\n        pushStatement(StatementsContainer.class);\n    }\n\n    \n\n    @Override\n    public void endElement(CdkOtherwiseElement cdkOtherwiseElement) {\n        popStatement();\n    }\n\n    \n\n    @Override\n    public void visitElement(CdkObjectElement cdkObjectElement) {\n        String name = cdkObjectElement.getName();\n        String value = cdkObjectElement.getValue();\n        if (Strings.isEmpty(value)) {\n            value = cdkObjectElement.getBodyValue();\n        }\n        String type = cdkObjectElement.getType();\n        DefineObjectStatement statement = addStatement(DefineObjectStatement.class);\n        statement.setObject(name, type, value, cdkObjectElement.isCast());\n        currentStatement.setVariable(name, statement.getType());\n    }\n\n    \n\n    @Override\n    public void startElement(CdkForEachElement cdkForEachElement) {\n        String items = cdkForEachElement.getItems();\n        \n\n        \n        \n        \n        \n        \n\n        String var = cdkForEachElement.getVar();\n        String varStatus = cdkForEachElement.getVarStatus();\n        Integer begin = cdkForEachElement.getBegin();\n        Integer end = cdkForEachElement.getEnd();\n        Integer step = cdkForEachElement.getStep();\n\n        ForEachStatement forEachStatement = pushStatement(ForEachStatement.class);\n        forEachStatement.setItemsExpression(items, var, varStatus, begin, end, step);\n        \n    }\n\n    \n\n    @Override\n    public void endElement(CdkForEachElement cdkForEachElement) {\n        popStatement();\n    }\n\n    @Override\n    public void startElement(CdkSwitchElement cdkSwitchElement) {\n        String key = cdkSwitchElement.getKey();\n        \n        SwitchStatement switchStatement = pushStatement(SwitchStatement.class);\n        switchStatement.setKeyExpression(key);\n    }\n\n    @Override\n    public void endElement(CdkSwitchElement cdkSwitchElement) {\n        popStatement();\n    }\n\n    @Override\n    public void startElement(CdkCaseElement cdkCaseElement) {\n        CaseStatement caseStatement = pushStatement(CaseStatement.class);\n        caseStatement.setValues(cdkCaseElement.getValues());\n    }\n\n    @Override\n    public void endElement(CdkCaseElement cdkCaseElement) {\n        popStatement();\n    }\n\n    @Override\n    public void startElement(CdkDefaultElement cdkDefaultElement) {\n        pushStatement(CaseStatement.class);\n    }\n\n    @Override\n    public void endElement(CdkDefaultElement cdkDefaultElement) {\n        popStatement();\n    }\n\n    \n    public void preProcess(CompositeImplementation impl) {\n        initializeJavaClass();\n    }\n\n    @Override\n    public void startElement(CompositeRenderFacet compositeRenderFacetElement) throws CdkException {\n        RenderFacetStatement renderFacetStatement = pushStatement(RenderFacetStatement.class);\n        renderFacetStatement.setName(compositeRenderFacetElement.getName());\n    }\n\n    @Override\n    public void endElement(CompositeRenderFacet compositeRenderFacetElement) throws CdkException {\n        popStatement();\n    }\n\n    \n    public void postProcess(CompositeImplementation impl) {\n        if (this.isExtendingRendererBase) {\n            flushToEncodeMethod(\"doEncodeEnd\", false);\n        } else {\n            flushToEncodeMethod(\"encodeEnd\", false);\n        }\n        createRendersChildrenMethod();\n    }\n\n    @Override\n    public void startElement(CdkScriptObjectElement cdkScriptObjectElement) {\n        ScriptObjectStatement scriptObjectStatement = pushStatement(ScriptObjectStatement.class);\n        scriptObjectStatement.setObject(cdkScriptObjectElement.getName(), cdkScriptObjectElement.getBase());\n    }\n\n    @Override\n    public void endElement(CdkScriptObjectElement cdkScriptObjectElement) {\n        popStatement();\n    }\n\n    private void addScriptHashAttributesPassthroughStatement(List<String> attributeNames, String wrapper) {\n        if (attributeNames == null || attributeNames.isEmpty()) {\n            return;\n        }\n\n        AddAttributesToScriptHashStatement statement = addStatement(AddAttributesToScriptHashStatement.class);\n        statement.setWrapper(wrapper);\n        statement.setAttributes(attributeNames, attributes);\n    }\n\n    private void addScriptOptionStatement(String name, String value, String defaultValue, String wrapper) {\n        ScriptOptionStatement scriptOptionStatement = addStatement(ScriptOptionStatement.class);\n        scriptOptionStatement.setName(name);\n        scriptOptionStatement.setValueExpression(value);\n        scriptOptionStatement.setDefaultValue(defaultValue);\n        scriptOptionStatement.setWrapper(wrapper);\n    }\n\n    @Override\n    public void visitElement(CdkScriptOptionElement cdkScriptOptionElement) {\n        addScriptHashAttributesPassthroughStatement(cdkScriptOptionElement.getAttributes(), cdkScriptOptionElement.getWrapper());\n\n        for (String variableName : cdkScriptOptionElement.getVariables()) {\n            addScriptOptionStatement(variableName, MessageFormat.format(\"#'{'{0}'}'\", variableName),\n                    cdkScriptOptionElement.getDefaultValue(), cdkScriptOptionElement.getWrapper());\n        }\n\n        if (!Strings.isEmpty(cdkScriptOptionElement.getName())) {\n            addScriptOptionStatement(cdkScriptOptionElement.getName(), cdkScriptOptionElement.getValue(),\n                    cdkScriptOptionElement.getDefaultValue(), cdkScriptOptionElement.getWrapper());\n        }\n    }\n\n    @Override\n    public void preProcess(CdkFragmentElement fragmentElement) {\n        Fragment fragment = fragmentStore.addFragment(fragmentElement);\n\n        this.createMethodContext();\n        for (Argument argument : fragment.getAllArguments()) {\n            currentStatement.setVariable(argument.getName(), argument.getType());\n        }\n    }\n\n    @Override\n    public void postProcess(CdkFragmentElement fragmentElement) {\n        Fragment fragment = fragmentStore.getFragment(fragmentElement.getName());\n        flushToMethod(fragment.getMethodName(), true, false, fragment.getAllArguments());\n\n        this.createMethodContext();\n    }\n\n    @Override\n    public void visitElement(CdkRenderFragmentElement renderFragmentElement) throws CdkException {\n        RenderFragmentStatement statement = addStatement(RenderFragmentStatement.class);\n        statement.setMethodName(renderFragmentElement.getName());\n        statement.setAttributes(renderFragmentElement.getAttributes());\n        statement.setFragmentStore(this.fragmentStore);\n        statement.setExtendingRendererBase(this.isExtendingRendererBase);\n    }\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T12:26:43.298806"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.251079797744751,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.012176236137747765,
+      "Adapter": 0.251079797744751,
+      "Builder": 0.16983044147491455,
+      "Decorator": 0.003355705412104726,
+      "Facade": 0.05734679102897644,
+      "FactoryMethod": 0.0881618857383728,
+      "Memento": 0.054166048765182495,
+      "None": 0.0031590836588293314,
+      "Observer": 0.022805385291576385,
+      "Prototype": 0.020192237570881844,
+      "Proxy": 0.17256228625774384,
+      "Singleton": 0.05210363119840622,
+      "Visitor": 0.09306047856807709
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "text",
+      "Message",
+      "Format",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Col",
+      "lections",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "En",
+      "um",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "faces",
+      "application",
+      "Resource",
+      "D",
+      "epend",
+      "encies",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "faces",
+      "component",
+      "U",
+      "IC",
+      "omp",
+      "onent",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "faces",
+      "context",
+      "F",
+      "aces",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "faces",
+      "context",
+      "Response",
+      "Writer",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "xml",
+      "names",
+      "pace",
+      "Q",
+      "Name",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "C",
+      "dk",
+      "Class",
+      "Loader",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "C",
+      "dk",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "Log",
+      "ger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "model",
+      "Class",
+      "Name",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "model",
+      "Property",
+      "Base",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Arg",
+      "ument",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Java",
+      "An",
+      "notation",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Java",
+      "Class",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Java",
+      "Field",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Java",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Java",
+      "Mod",
+      "ifier",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "builder",
+      "model",
+      "Java",
+      "Statement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "el",
+      "types",
+      "EL",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "el",
+      "types",
+      "Types",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "model",
+      "Any",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "model",
+      "C",
+      "dk",
+      "Body",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "model",
+      "C",
+      "dk",
+      "Call",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "model",
+      "C",
+      "dk",
+      "Case",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "rich",
+      "faces",
+      "cd",
+      "k",
+      "template",
+      "comp",
+      "iler",
+      "model",
+      "C",
+      "dk",
+      "Choose"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgrichfacescdktemplatecompiler",
+        "type": "identifier",
+        "shap_value": 0.009178070423864076
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.010697498850124438
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javatextMessageFormat",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilCollections",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilEnumSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javaxfacesapplicationResourceDependencies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javaxfacescomponentUIComponent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javaxfacescontextFacesContext",
+        "type": "identifier",
+        "shap_value": 0.002674139765257098
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "javaxfacescontextResponseWriter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javaxxmlnamespaceQName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgrichfacescdkCdkClassLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgrichfacescdkCdkException",
+        "type": "identifier",
+        "shap_value": 0.007614326033116517
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgrichfacescdkLogger",
+        "type": "identifier",
+        "shap_value": 0.0006090597189783045
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgrichfacescdkmodelClassName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgrichfacescdkmodelPropertyBase",
+        "type": "identifier",
+        "shap_value": 0.003670662253091513
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelArgument",
+        "type": "identifier",
+        "shap_value": 0.010329355933241574
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0030160612883368717
+      },
+      {
+        "index": 39,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelJavaAnnotation",
+        "type": "identifier",
+        "shap_value": 0.003677826170693354
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelJavaClass",
+        "type": "identifier",
+        "shap_value": 0.004038483339367089
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelJavaField",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelJavaMethod",
+        "type": "identifier",
+        "shap_value": 0.002674139765257099
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelJavaModifier",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgrichfacescdktemplatecompilerbuildermodelJavaStatement",
+        "type": "identifier",
+        "shap_value": 0.005066252658074146
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgrichfacescdktemplatecompilereltypesELType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgrichfacescdktemplatecompilereltypesTypesFactory",
+        "type": "identifier",
+        "shap_value": 0.013526272111551432
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgrichfacescdktemplatecompilermodelAnyElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgrichfacescdktemplatecompilermodelCdkBodyElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgrichfacescdktemplatecompilermodelCdkCallElement",
+        "type": "identifier",
+        "shap_value": 0.0034185294445367173
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgrichfacescdktemplatecompilermodelCdkCaseElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgrichfacescdktemplatecompilermodelCdkChoose",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompiler",
+        "identifier",
+        0.009178070423864076
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.010697498850124438
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javatextMessageFormat",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilCollections",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilEnumSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxfacesapplicationResourceDependencies",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxfacescomponentUIComponent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxfacescontextFacesContext",
+        "identifier",
+        0.002674139765257098
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxfacescontextResponseWriter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxxmlnamespaceQName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdkCdkClassLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdkCdkException",
+        "identifier",
+        0.007614326033116517
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdkLogger",
+        "identifier",
+        0.0006090597189783045
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdkmodelClassName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdkmodelPropertyBase",
+        "identifier",
+        0.003670662253091513
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelArgument",
+        "identifier",
+        0.010329355933241574
+      ],
+      [
+        "import",
+        "syntax",
+        0.0030160612883368717
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelJavaAnnotation",
+        "identifier",
+        0.003677826170693354
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelJavaClass",
+        "identifier",
+        0.004038483339367089
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelJavaField",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelJavaMethod",
+        "identifier",
+        0.002674139765257099
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelJavaModifier",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilerbuildermodelJavaStatement",
+        "identifier",
+        0.005066252658074146
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilereltypesELType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilereltypesTypesFactory",
+        "identifier",
+        0.013526272111551432
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilermodelAnyElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilermodelCdkBodyElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilermodelCdkCallElement",
+        "identifier",
+        0.0034185294445367173
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilermodelCdkCaseElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgrichfacescdktemplatecompilermodelCdkChoose",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.06647711761702892,
+    "syntax_shap_sum": 0.01371356013846131,
+    "identifier_count": 25,
+    "syntax_count": 39,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Visitor",
+    "correct": false,
+    "confidence": 0.251079797744751
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": false
+  }
+}

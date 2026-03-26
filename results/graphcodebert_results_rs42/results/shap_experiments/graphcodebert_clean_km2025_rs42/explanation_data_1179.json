@@ -1,0 +1,1293 @@
+{
+  "sample_index": 1179,
+  "sample_metadata": {
+    "original_text": "package org.apache.cxf.tools.corba.processors.idl;\n\nimport javax.wsdl.Binding;\nimport javax.wsdl.BindingFault;\nimport javax.wsdl.BindingInput;\nimport javax.wsdl.BindingOperation;\nimport javax.wsdl.BindingOutput;\nimport javax.wsdl.Definition;\nimport javax.wsdl.Fault;\nimport javax.wsdl.Input;\nimport javax.wsdl.Message;\nimport javax.wsdl.Operation;\nimport javax.wsdl.Output;\nimport javax.wsdl.Part;\nimport javax.wsdl.PortType;\nimport javax.wsdl.WSDLException;\nimport javax.wsdl.extensions.ExtensionRegistry;\nimport javax.xml.namespace.QName;\n\nimport antlr.collections.AST;\n\nimport org.apache.cxf.binding.corba.wsdl.ArgType;\nimport org.apache.cxf.binding.corba.wsdl.CorbaConstants;\nimport org.apache.cxf.binding.corba.wsdl.CorbaTypeImpl;\nimport org.apache.cxf.binding.corba.wsdl.OperationType;\nimport org.apache.cxf.binding.corba.wsdl.RaisesType;\nimport org.apache.cxf.tools.corba.common.ReferenceConstants;\nimport org.apache.ws.commons.schema.XmlSchema;\nimport org.apache.ws.commons.schema.XmlSchemaComplexType;\nimport org.apache.ws.commons.schema.XmlSchemaElement;\nimport org.apache.ws.commons.schema.XmlSchemaSequence;\nimport org.apache.ws.commons.schema.XmlSchemaType;\n\npublic class OperationVisitor extends VisitorBase {\n\n    private static final String REQUEST_SUFFIX = \"Request\";\n    private static final String RESPONSE_SUFFIX = \"Response\";\n\n    private static final String IN_PARAMETER = \"inparameter\";\n    private static final String OUT_PARAMETER = \"outparameter\";\n    \n    private static final String RETURN_PARAMETER = \"return\";\n\n    private ExtensionRegistry extReg;\n    private PortType portType;\n    private Binding binding;\n\n    private Message inputMsg;\n    private Message outputMsg;\n\n\n    private OperationType corbaOperation;\n\n    public OperationVisitor(Scope scope,\n                            Definition defn,\n                            XmlSchema schemaRef,\n                            WSDLASTVisitor wsdlVisitor,\n                            PortType wsdlPortType,\n                            Binding wsdlBinding) {\n        super(scope, defn, schemaRef, wsdlVisitor);\n        extReg = definition.getExtensionRegistry();\n        portType = wsdlPortType;\n        binding = wsdlBinding;\n    }\n\n    public static boolean accept(Scope scope,\n                                 Definition def,\n                                 XmlSchema schema,\n                                 AST node,\n                                 WSDLASTVisitor wsdlVisitor) {\n        boolean result = false;\n        AST node2 = node.getFirstChild();\n        \n        if (null == node2) {\n           \n           \n        } else if (node2.getType() == IDLTokenTypes.LITERAL_oneway) {\n            result = true;\n        } else {\n            int type = node2.getType();\n            result =\n                type == IDLTokenTypes.LITERAL_void\n                || PrimitiveTypesVisitor.accept(node2)\n                || StringVisitor.accept(node2)\n                || ScopedNameVisitor.accept(scope, def, schema, node2, wsdlVisitor)\n                \n                || ObjectReferenceVisitor.accept(scope, schema, def, node2, wsdlVisitor);\n        }\n        return result;\n    }\n\n    public void visit(AST node) {\n        \n        \n        \n        \n        \n        \n        \n        \n        \n        \n\n        QName operationQName = new QName(schema.getTargetNamespace(), node.toString());\n        boolean isDuplicate = false;\n        if (schema.getElements().containsKey(operationQName)) {\n            isDuplicate = true;\n        }\n\n        Operation operation = generateOperation(operationQName.getLocalPart(), isDuplicate);\n\n        BindingOperation bindingOperation = null;\n        if (isDuplicate) {\n            bindingOperation = generateBindingOperation(binding, operation, operationQName.getLocalPart());\n        } else {\n            bindingOperation = generateBindingOperation(binding, operation, operation.getName());\n        }\n\n        XmlSchemaSequence inputWrappingSequence = new XmlSchemaSequence();\n        XmlSchemaElement inputElement = generateWrapper(new QName(schema.getTargetNamespace(),\n                                                                  operation.getName()),\n                                                        inputWrappingSequence);\n        inputMsg = generateInputMessage(operation, bindingOperation);\n        generateInputPart(inputMsg, inputElement);\n\n        \n        node = node.getFirstChild();\n        XmlSchemaSequence outputWrappingSequence = null;\n        XmlSchemaElement outputElement = null;\n        if (node != null && (node.getType() == IDLTokenTypes.LITERAL_oneway)) {\n            \n            \n            node = node.getNextSibling();\n        } else {\n            \n            \n            outputWrappingSequence = new XmlSchemaSequence();\n            outputElement = generateWrapper(new QName(schema.getTargetNamespace(),\n                                                      operation.getName() + RESPONSE_SUFFIX),\n                                            outputWrappingSequence);\n            outputMsg = generateOutputMessage(operation, bindingOperation);\n            generateOutputPart(outputMsg, outputElement);\n        }\n\n        \n        visitOpTypeSpec(node, outputWrappingSequence);\n\n        \n        node = TypesUtils.getCorbaTypeNameNode(node);\n        while (ParamDclVisitor.accept(node)) {\n\n            ParamDclVisitor visitor = new ParamDclVisitor(getScope(),\n                                                          definition,\n                                                          schema,\n                                                          wsdlVisitor,\n                                                          inputWrappingSequence,\n                                                          outputWrappingSequence,\n                                                          corbaOperation);\n            visitor.visit(node);\n\n            node = node.getNextSibling();\n        }\n\n        \n        if (node != null\n            && node.getType() == IDLTokenTypes.LITERAL_raises) {\n            node = node.getFirstChild();\n\n            while (node != null) {\n                \n                ScopedNameVisitor visitor = new ScopedNameVisitor(getScope(),\n                                                                  definition,\n                                                                  schema,\n                                                                  wsdlVisitor);\n                visitor.setExceptionMode(true);\n                visitor.visit(node);\n                CorbaTypeImpl corbaType = visitor.getCorbaType();\n                XmlSchemaType schemaType = visitor.getSchemaType();\n                \n                int pos = schemaType.getQName().getLocalPart().indexOf(\"Type\");\n                QName elementQName = new QName(schemaType.getQName().getNamespaceURI(),\n                                               schemaType.getQName().getLocalPart().substring(0, pos));\n                createFaultMessage(corbaType, operation, bindingOperation, elementQName);\n                node = node.getNextSibling();\n                visitor.setExceptionMode(false);\n            }\n        }\n\n    }\n\n    private Operation generateOperation(String name, boolean isDuplicate) {\n        Operation op = definition.createOperation();\n        if (isDuplicate) {\n            \n            \n            \n            String prefix = getScope().toString().replace('.', '_');\n            name = prefix + \"_\" + name;\n        }\n        op.setName(name);\n        op.setUndefined(false);\n        portType.addOperation(op);\n        return op;\n    }\n\n    private BindingOperation generateBindingOperation(Binding wsdlBinding, Operation op,\n                                                      String corbaOpName) {\n        BindingOperation bindingOperation = definition.createBindingOperation();\n        \n        try {\n            corbaOperation = (OperationType)extReg.createExtension(BindingOperation.class,\n                                                                   CorbaConstants.NE_CORBA_OPERATION);\n        } catch (WSDLException ex) {\n            throw new RuntimeException(ex);\n        }\n        corbaOperation.setName(corbaOpName);\n        bindingOperation.addExtensibilityElement(corbaOperation);\n        bindingOperation.setOperation(op);\n        bindingOperation.setName(op.getName());\n        binding.addBindingOperation(bindingOperation);\n        return bindingOperation;\n    }\n\n\n    public Message generateInputMessage(Operation operation, BindingOperation bindingOperation) {\n        Message msg = definition.createMessage();\n        QName msgName;\n        if (!mapper.isDefaultMapping()) {\n            \n            \n            msgName = new QName(definition.getTargetNamespace(),\n                                getScope().tail() + \".\" + operation.getName());\n        } else {\n            msgName = new QName(definition.getTargetNamespace(), operation.getName());\n        }\n        msg.setQName(msgName);\n        msg.setUndefined(false);\n\n        String inputName = operation.getName() + REQUEST_SUFFIX;\n        Input input = definition.createInput();\n        input.setName(inputName);\n        input.setMessage(msg);\n\n        BindingInput bindingInput = definition.createBindingInput();\n        bindingInput.setName(inputName);\n\n        bindingOperation.setBindingInput(bindingInput);\n        operation.setInput(input);\n\n        definition.addMessage(msg);\n\n        return msg;\n    }\n\n    public Message generateOutputMessage(Operation operation, BindingOperation bindingOperation) {\n        Message msg = definition.createMessage();\n        QName msgName;\n        if (!mapper.isDefaultMapping()) {\n            \n            \n            msgName = new QName(definition.getTargetNamespace(),\n                                getScope().tail() + \".\" + operation.getName() + RESPONSE_SUFFIX);\n        } else {\n            msgName = new QName(definition.getTargetNamespace(),\n                                operation.getName() + RESPONSE_SUFFIX);\n        }\n        msg.setQName(msgName);\n        msg.setUndefined(false);\n\n        String outputName = operation.getName() + RESPONSE_SUFFIX;\n        Output output = definition.createOutput();\n        output.setName(outputName);\n        output.setMessage(msg);\n\n        BindingOutput bindingOutput = definition.createBindingOutput();\n        bindingOutput.setName(outputName);\n\n        bindingOperation.setBindingOutput(bindingOutput);\n        operation.setOutput(output);\n\n        definition.addMessage(msg);\n\n        return msg;\n    }\n\n    private Part generateInputPart(Message inputMessage, XmlSchemaElement element) {\n        \n        Part part = definition.createPart();\n        part.setName(IN_PARAMETER);\n        part.setElementName(element.getQName());\n        inputMessage.addPart(part);\n        return part;\n    }\n\n    private Part generateOutputPart(Message outputMessage, XmlSchemaElement element) {\n        \n        Part part = definition.createPart();\n        part.setName(OUT_PARAMETER);\n        part.setElementName(element.getQName());\n        outputMessage.addPart(part);\n        return part;\n    }\n\n    \n    private XmlSchemaElement generateWrapper(QName el, XmlSchemaSequence wrappingSequence) {\n        XmlSchemaComplexType schemaComplexType = new XmlSchemaComplexType(schema, false);\n        schemaComplexType.setParticle(wrappingSequence);\n\n        XmlSchemaElement wrappingSchemaElement = new XmlSchemaElement(schema, true);\n        wrappingSchemaElement.setName(el.getLocalPart());\n        wrappingSchemaElement.setSchemaType(schemaComplexType);\n\n        return wrappingSchemaElement;\n    }\n\n    private XmlSchemaElement addElement(XmlSchemaSequence schemaSequence,\n                                        XmlSchemaType schemaType,\n                                        Scope fqName,\n                                        String name) {\n        XmlSchemaElement element = new XmlSchemaElement(schema, false);\n        element.setName(name);\n        if (schemaType != null) {\n            element.setSchemaTypeName(schemaType.getQName());\n            if (schemaType.getQName().equals(ReferenceConstants.WSADDRESSING_TYPE)) {\n                element.setNillable(true);\n            }\n        } else {\n            wsdlVisitor.getDeferredActions().\n                add(fqName, new OperationDeferredAction(element));\n        }\n        schemaSequence.getItems().add(element);\n\n        return element;\n    }\n\n    private void visitOpTypeSpec(AST node, XmlSchemaSequence outputWrappingSequence) {\n        if (node.getType() == IDLTokenTypes.LITERAL_void) {\n            \n            return;\n        } else {\n            ParamTypeSpecVisitor visitor = new ParamTypeSpecVisitor(getScope(),\n                                                                    definition,\n                                                                    schema,\n                                                                    wsdlVisitor);\n\n            visitor.visit(node);\n\n            XmlSchemaType schemaType = visitor.getSchemaType();\n            CorbaTypeImpl corbaType = visitor.getCorbaType();\n            Scope fqName = visitor.getFullyQualifiedName();\n\n            addElement(outputWrappingSequence, schemaType, fqName, RETURN_PARAMETER);\n            addCorbaReturn(corbaType, fqName, RETURN_PARAMETER);\n        }\n    }\n\n    private void addCorbaReturn(CorbaTypeImpl corbaType, Scope fqName, String partName) {\n        ArgType param = new ArgType();\n        param.setName(partName);\n        if (corbaType != null) {\n            param.setIdltype(corbaType.getQName());\n        } else {\n            wsdlVisitor.getDeferredActions().\n                add(fqName, new OperationDeferredAction(param));\n        }\n        corbaOperation.setReturn(param);\n    }\n\n    private void createFaultMessage(CorbaTypeImpl corbaType,\n                                    Operation operation,\n                                    BindingOperation bindingOperation,\n                                    QName elementQName) {\n        String exceptionName = corbaType.getQName().getLocalPart();\n\n        Definition faultDef = manager.getWSDLDefinition(elementQName.getNamespaceURI());\n        if (faultDef == null) {\n            faultDef = definition;\n        }\n        Message faultMsg = faultDef.getMessage(new QName(faultDef.getTargetNamespace(), exceptionName));\n        if (faultMsg == null) {\n            throw new RuntimeException(\"Fault message for exception \" + exceptionName + \" not found\");\n        }\n\n        \n        Fault fault = definition.createFault();\n        fault.setMessage(faultMsg);\n        fault.setName(faultMsg.getQName().getLocalPart());\n        operation.addFault(fault);\n\n        \n        RaisesType raisesType = new RaisesType();\n        raisesType.setException(new QName(typeMap.getTargetNamespace(),\n                                          exceptionName));\n        corbaOperation.getRaises().add(raisesType);\n\n        \n        BindingFault bindingFault = definition.createBindingFault();\n        bindingFault.setName(faultMsg.getQName().getLocalPart());\n        bindingOperation.addBindingFault(bindingFault);\n\n        \n        String nsURI = elementQName.getNamespaceURI();\n        manager.addWSDLDefinitionNamespace(definition, mapper.mapNSToPrefix(nsURI), nsURI);\n    }\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-31T13:05:49.144841"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.3229404389858246,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.04541376978158951,
+      "Adapter": 0.0234447680413723,
+      "Builder": 0.3229404389858246,
+      "Decorator": 0.01505861897021532,
+      "Facade": 0.27210545539855957,
+      "FactoryMethod": 0.027180390432476997,
+      "Memento": 0.010934200137853622,
+      "None": 0.12627199292182922,
+      "Observer": 0.009331971406936646,
+      "Prototype": 0.018365878611803055,
+      "Proxy": 0.05830761790275574,
+      "Singleton": 0.018827905878424644,
+      "Visitor": 0.05181694030761719
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "cor",
+      "ba",
+      "process",
+      "ors",
+      "id",
+      "l",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "B",
+      "inding",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "F",
+      "ault",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Input",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Message",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Output",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Part",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "Port",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "W",
+      "SD",
+      "LE",
+      "x",
+      "ception",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "ws",
+      "dl",
+      "ext",
+      "ensions",
+      "Ext",
+      "ension",
+      "Reg",
+      "istry",
+      "Ċ",
+      "import",
+      "Ġj",
+      "av",
+      "ax",
+      "xml",
+      "names",
+      "pace",
+      "Q",
+      "Name",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġant",
+      "lr",
+      "col",
+      "lections",
+      "AST",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Arg",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Cor",
+      "ba",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Cor",
+      "ba",
+      "Type",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Operation",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "binding",
+      "cor",
+      "ba",
+      "ws",
+      "dl",
+      "Ra",
+      "ises",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "c",
+      "xf",
+      "tools",
+      "cor",
+      "ba",
+      "common",
+      "Reference",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ws",
+      "comm",
+      "ons",
+      "sche",
+      "ma",
+      "X",
+      "ml",
+      "Sche",
+      "ma",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ws",
+      "comm",
+      "ons",
+      "sche",
+      "ma",
+      "X",
+      "ml",
+      "Sche",
+      "ma",
+      "Com",
+      "plex",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ws",
+      "comm",
+      "ons",
+      "sche",
+      "ma",
+      "X",
+      "ml",
+      "Sche",
+      "ma",
+      "Element",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ws",
+      "comm",
+      "ons",
+      "sche",
+      "ma",
+      "X",
+      "ml",
+      "Sche",
+      "ma",
+      "Sequ",
+      "ence",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "ws",
+      "comm",
+      "ons",
+      "sche",
+      "ma",
+      "X",
+      "ml",
+      "Sche",
+      "ma",
+      "Type",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠOperation",
+      "Vis",
+      "itor",
+      "Ġextends",
+      "ĠVis",
+      "itor",
+      "Base",
+      "ĊĊ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠRE",
+      "QUEST",
+      "SU",
+      "FF",
+      "IX",
+      "Request",
+      "Ċ",
+      "Ġprivate",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠRESP",
+      "ON",
+      "SE",
+      "SU",
+      "FF",
+      "IX",
+      "Response",
+      "ĊĊ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachecxftoolscorbaprocessorsidl",
+        "type": "identifier",
+        "shap_value": -0.13349768197741094
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaxwsdlBinding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaxwsdlBindingFault",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javaxwsdlBindingInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javaxwsdlBindingOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javaxwsdlBindingOutput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "javaxwsdlDefinition",
+        "type": "identifier",
+        "shap_value": -0.010685351469721441
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "javaxwsdlFault",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "javaxwsdlInput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javaxwsdlMessage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javaxwsdlOperation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "javaxwsdlOutput",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javaxwsdlPart",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "javaxwsdlPortType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "javaxwsdlWSDLException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "javaxwsdlextensionsExtensionRegistry",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.027807917720035956
+      },
+      {
+        "index": 33,
+        "token": "javaxxmlnamespaceQName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "antlrcollectionsAST",
+        "type": "identifier",
+        "shap_value": -0.05645271334631963
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachecxfbindingcorbawsdlArgType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachecxfbindingcorbawsdlCorbaConstants",
+        "type": "identifier",
+        "shap_value": 0.1052561526603145
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachecxfbindingcorbawsdlCorbaTypeImpl",
+        "type": "identifier",
+        "shap_value": 0.11594150413003586
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachecxfbindingcorbawsdlOperationType",
+        "type": "identifier",
+        "shap_value": 0.046074768821507676
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgapachecxfbindingcorbawsdlRaisesType",
+        "type": "identifier",
+        "shap_value": 0.07909922436759793
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgapachecxftoolscorbacommonReferenceConstants",
+        "type": "identifier",
+        "shap_value": -0.0657944823336311
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgapachewscommonsschemaXmlSchema",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgapachewscommonsschemaXmlSchemaComplexType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgapachewscommonsschemaXmlSchemaElement",
+        "type": "identifier",
+        "shap_value": 0.02780791772003597
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgapachewscommonsschemaXmlSchemaSequence",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgapachewscommonsschemaXmlSchemaType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.03183706487339239
+      },
+      {
+        "index": 59,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "OperationVisitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "VisitorBase",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "REQUESTSUFFIXRequest",
+        "type": "identifier",
+        "shap_value": 0.05964498259342833
+      },
+      {
+        "index": 68,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "RESPONSESUFFIXResponse",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolscorbaprocessorsidl",
+        "identifier",
+        -0.13349768197741094
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBinding",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingFault",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlBindingOutput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlDefinition",
+        "identifier",
+        -0.010685351469721441
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlFault",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlInput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlMessage",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOperation",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlOutput",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPart",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlPortType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlWSDLException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxwsdlextensionsExtensionRegistry",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.027807917720035956
+      ],
+      [
+        "javaxxmlnamespaceQName",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "antlrcollectionsAST",
+        "identifier",
+        -0.05645271334631963
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlArgType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlCorbaConstants",
+        "identifier",
+        0.1052561526603145
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlCorbaTypeImpl",
+        "identifier",
+        0.11594150413003586
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlOperationType",
+        "identifier",
+        0.046074768821507676
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxfbindingcorbawsdlRaisesType",
+        "identifier",
+        0.07909922436759793
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecxftoolscorbacommonReferenceConstants",
+        "identifier",
+        -0.0657944823336311
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewscommonsschemaXmlSchema",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewscommonsschemaXmlSchemaComplexType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewscommonsschemaXmlSchemaElement",
+        "identifier",
+        0.02780791772003597
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewscommonsschemaXmlSchemaSequence",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachewscommonsschemaXmlSchemaType",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.03183706487339239
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "OperationVisitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "VisitorBase",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "REQUESTSUFFIXRequest",
+        "identifier",
+        0.05964498259342833
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "RESPONSESUFFIXResponse",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.1673943211658372,
+    "syntax_shap_sum": 0.05964498259342835,
+    "identifier_count": 33,
+    "syntax_count": 40,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      60,
+      62,
+      67,
+      72
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      59,
+      61,
+      63,
+      64,
+      65,
+      66,
+      68,
+      69,
+      70,
+      71
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Visitor",
+    "correct": false,
+    "confidence": 0.3229404389858246
+  },
+  "ground_truth": {
+    "true_pattern": "Visitor",
+    "correct": false
+  }
+}

@@ -1,0 +1,2483 @@
+{
+  "sample_index": 280,
+  "sample_metadata": {
+    "original_text": "/*\n * Licensed to the Apache Software Foundation (ASF) under one or more\n * contributor license agreements. See the NOTICE file distributed with\n * this work for additional information regarding copyright ownership.\n * The ASF licenses this file to You under the Apache License, Version 2.0\n * (the \"License\"); you may not use this file except in compliance with\n * the License. You may obtain a copy of the License at\n *\n * http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n */\npackage org.openehealth.coala.builder;\n\nimport java.io.StringWriter;\nimport java.util.Date;\nimport java.util.ResourceBundle;\n\nimport org.apache.velocity.Template;\nimport org.apache.velocity.VelocityContext;\nimport org.apache.velocity.app.VelocityEngine;\nimport org.apache.velocity.runtime.RuntimeConstants;\nimport org.apache.velocity.runtime.resource.loader.ClasspathResourceLoader;\nimport org.openehealth.coala.domain.Patient;\nimport org.openehealth.coala.domain.PatientConsentPolicy;\nimport org.openehealth.coala.exception.CDACreationException;\nimport org.openehealth.coala.util.PXSDateConverter;\nimport org.openehealth.ipf.commons.ihe.xds.core.metadata.DocumentEntry;\nimport org.slf4j.Logger;\n\n/**\n * this Class is responsible for the Consent CDA creation.\n * \n * @author mnachtma, wkais\n */\npublic class CDABuilder {\n\n\tprivate static final Logger LOG = org.slf4j.LoggerFactory\n\t\t\t.getLogger(CDABuilder.class);\n\n\tprivate static final String TAG_CDA_FAMILY = \"family\";\n\tprivate static final String TAG_CDA_GIVEN = \"given\";\n\tprivate static final String TAG_CDA_BIRTHDATE = \"birthTime\";\n\tprivate static final String TAG_CDA_VALIDFROM = \"lowvalue\";\n\tprivate static final String TAG_CDA_VALIDUNTIL = \"highvalue\";\n\tprivate static final String TAG_CDA_ADDRESS_STREET = \"streetAddressLine\";\n\tprivate static final String TAG_CDA_ADDRESS_CITY = \"city\";\n\tprivate static final String TAG_CDA_ADDRESS_STATE = \"state\";\n\tprivate static final String TAG_CDA_ADDRESS_POSTALCODE = \"postalCode\";\n\tprivate static final String TAG_CDA_ADDRESS_COUNTRY = \"country\";\n\tprivate static final String TAG_CDA_PATIENT_ID = \"pID\";\n\tprivate static final String TAG_CDA_PATIENT_GENDER = \"administrativeGenderCode\";\n\tprivate static final String TAG_CDA_PATIENT_ID_ROOT = \"pRoot\";\n\tprivate static final String TAG_CDA_ID_ROOT = \"idRoot\";\n\tprivate static final String TAG_CDA_CODE_CODE = \"cCode\";\n\tprivate static final String TAG_CDA_CODE_DISPLAYNAME = \"cDisplayName\";\n\tprivate static final String TAG_CDA_CODE_CODESYSTEM = \"cCodeSystem\";\n\tprivate static final String TAG_CDA_CODE_CODESYSTEMNAME = \"cCodeSystemName\";\n\tprivate static final String TAG_CDA_TITlE = \"title\";\n\tprivate static final String TAG_CDA_EFFECTIVETIME = \"effectiveTime\";\n\tprivate static final String TAG_CDA_CONFIDENTIALTY_CODE = \"confCode\";\n\tprivate static final String TAG_CDA_CONFIDENTIALTY_DISPLAYNAME = \"confDisplayName\";\n\tprivate static final String TAG_CDA_CONFIDENTIALTY_CODESYSTEM = \"confCodeSystem\";\n\tprivate static final String TAG_CDA_CONFIDENTIALTY_CODESYSTEMNAME = \"confCodeSystemName\";\n\tprivate static final String TAG_CDA_LANGUAGECODE = \"languageCode\";\n\tprivate static final String TAG_CDA_COMPONENT_TITLE = \"ComponentTitle\";\n\tprivate static final String TAG_CDA_COMPONENT_TEXT = \"ComponentText\";\n\tprivate static final String TAG_CDA_Author_TITLE = \"aTitle\";\n\tprivate static final String TAG_CDA_Author_FAMILY = \"aFamily\";\n\tprivate static final String TAG_CDA_Author_GIVEN = \"aGiven\";\n\n\tprivate Template t;\n\n\tprivate static String CDA_CODE_CODESYSTEM_OID;\n\n\tprivate static String CDA_CONFIDENTIALTY_CODESYSTEM_OID;\n\t\n\tprivate PXSDateConverter pxsDateConverter;\n\n\tpublic void setPxsDateConverter(PXSDateConverter pxsDateConverter) {\n\t\tthis.pxsDateConverter = pxsDateConverter;\n\t}\n\n\t/**\n\t * the constructor declares and initializes the Velocity-engine\n\t * \n\t * @param templateName\n\t *            the filename ( no path here ! ) of the CDA template to be\n\t *            used. Must not be null or empty.\n\t * @throws RuntimeException\n\t *             thrown if any errors occurred during initialization\n\t */\n\tpublic CDABuilder(String templateName) {\n\t\ttry {\n\t\t\tResourceBundle properties = ResourceBundle.getBundle(\"coala-document\");\n\t\t\tCDA_CODE_CODESYSTEM_OID = properties\n\t\t\t\t\t.getString(\"coala.cda.code.codeSystem\");\n\t\t\tCDA_CONFIDENTIALTY_CODESYSTEM_OID = properties\n\t\t\t\t\t.getString(\"coala.cda.confidentialty.codeSystem\");\n\t\t\t/* first, get and initialize an engine */\n\t\t\tVelocityEngine ve = new VelocityEngine();\n\t\t\tve.setProperty(RuntimeConstants.RESOURCE_LOADER, \"classpath\");\n\t\t\tve.setProperty(\"classpath.resource.loader.class\",\n\t\t\t\t\tClasspathResourceLoader.class.getName());\n\t\t\tve.init();\n\t\t\t/* next, get the Template */\n\t\t\tt = ve.getTemplate(templateName);\n\t\t} catch (Exception e) {\n\t\t\tthrow new RuntimeException(e.getLocalizedMessage(), e);\n\t\t}\n\t}\n\n\t/**\n\t * this method provides a valid consent CDA structure.\n\t * \n\t * @param patient\n\t *            the {@link Patient} instance for which the CDA should be\n\t *            created. Must not be null.\n\t * @param policy\n\t *            the {@link PatientConsentPolicy} that was chosen for this new\n\t *            consent CDA. Must not be null.\n\t * @param documentEntry\n\t *            the {@link DocumentEntry} that was associated to the consent\n\t *            CDA. Must not be null and have a valid {@link DocumentEntry}\n\t *            state.\n\t * @return CDA XML Document\n\t * @throws CDACreationException\n\t *             thrown if the new consent CDA could be generated.\n\t * @throws IllegalArgumentException\n\t *             thrown if one of the given parameters is invalid.\n\t */\n\tpublic String createConsentCDA(Patient patient,\n\t\t\tPatientConsentPolicy policy, DocumentEntry documentEntry) {\n\n\t\t// Basic checks\n\t\tif (patient == null)\n\t\t\tthrow new IllegalArgumentException(\"Patient cannot be null.\");\n\t\tif (policy == null)\n\t\t\tthrow new IllegalArgumentException(\"policy cannot be null.\");\n\t\tif (documentEntry == null)\n\t\t\tthrow new IllegalArgumentException(\"documentEntry cannot be null.\");\n\n\t\tStringWriter writer = new StringWriter();\n\n\t\t/* create a context and add data */\n\t\tVelocityContext context = new VelocityContext();\n\n\t\t/* load Metadata */\n\t\tcontext = createMetaContext(context, patient, policy, documentEntry);\n\n\t\tcontext.put(TAG_CDA_ID_ROOT, documentEntry.getUniqueId());\n\t\tcontext.put(TAG_CDA_CODE_CODE, documentEntry.getTypeCode().getCode());\n\t\tcontext.put(TAG_CDA_CODE_DISPLAYNAME, documentEntry.getTypeCode()\n\t\t\t\t.getDisplayName().getValue());\n\t\tcontext.put(TAG_CDA_CODE_CODESYSTEM, CDA_CODE_CODESYSTEM_OID);\n\t\tcontext.put(TAG_CDA_CODE_CODESYSTEMNAME, documentEntry.getTypeCode()\n\t\t\t\t.getSchemeName());\n\t\tcontext.put(TAG_CDA_EFFECTIVETIME, documentEntry.getCreationTime());\n\t\tcontext.put(TAG_CDA_CONFIDENTIALTY_CODE, documentEntry\n\t\t\t\t.getConfidentialityCodes().get(0).getCode());\n\t\tcontext.put(TAG_CDA_CONFIDENTIALTY_DISPLAYNAME, documentEntry\n\t\t\t\t.getConfidentialityCodes().get(0).getDisplayName().getValue());\n\t\tcontext.put(TAG_CDA_CONFIDENTIALTY_CODESYSTEM,\n\t\t\t\tCDA_CONFIDENTIALTY_CODESYSTEM_OID);\n\t\tcontext.put(TAG_CDA_CONFIDENTIALTY_CODESYSTEMNAME, documentEntry\n\t\t\t\t.getConfidentialityCodes().get(0).getSchemeName());\n\t\tcontext.put(TAG_CDA_LANGUAGECODE, documentEntry.getLanguageCode());\n\t\tcontext.put(TAG_CDA_Author_TITLE, documentEntry.getAuthor()\n\t\t\t\t.getAuthorPerson().getName().getPrefix());\n\t\tcontext.put(TAG_CDA_Author_FAMILY, documentEntry.getAuthor()\n\t\t\t\t.getAuthorPerson().getName().getFamilyName());\n\t\tcontext.put(TAG_CDA_Author_GIVEN, documentEntry.getAuthor()\n\t\t\t\t.getAuthorPerson().getName().getGivenName());\n\t\tcontext.put(TAG_CDA_VALIDFROM, documentEntry.getServiceStartTime());\n\t\tcontext.put(TAG_CDA_VALIDUNTIL, documentEntry.getServiceStopTime());\n\n\t\ttry {\n\t\t\t/* now render the template into a StringWriter */\n\t\t\tt.merge(context, writer);\n\t\t} catch (Exception e) {\n\t\t\tthrow new CDACreationException(e.getLocalizedMessage(), e);\n\t\t}\n\t\t/* show the World */\n\t\tLOG.debug(writer.toString());\n\t\treturn writer.toString();\n\t}\n\n\t/**\n\t * this Method is called to create a cda document by\n\t * {@link #createConsentCDA(Patient, Date, Date, PatientConsentPolicy, DocumentEntry)}\n\t * \n\t * @param context\n\t * @param patient\n\t * @param policy\n\t * @return\n\t */\n\tprivate VelocityContext createMetaContext(VelocityContext context,\n\t\t\tPatient patient, PatientConsentPolicy policy,\n\t\t\tDocumentEntry documentEntry) {\n\n\t\tcontext.put(TAG_CDA_FAMILY, patient.getLastName());\n\t\tcontext.put(TAG_CDA_GIVEN, patient.getGivenName());\n\t\tcontext.put(TAG_CDA_BIRTHDATE,\n\t\t\t\tpxsDateConverter.DateToShortString(patient.getBirthdate()));\n\t\tcontext.put(TAG_CDA_ADDRESS_STREET, patient.getAddress()\n\t\t\t\t.getStreetAddress());\n\t\tcontext.put(TAG_CDA_ADDRESS_CITY, patient.getAddress().getCity());\n\t\tcontext.put(TAG_CDA_ADDRESS_STATE, patient.getAddress()\n\t\t\t\t.getStateOrProvince());\n\t\tcontext.put(TAG_CDA_ADDRESS_POSTALCODE, patient.getAddress()\n\t\t\t\t.getZipOrPostalCode());\n\t\tcontext.put(TAG_CDA_ADDRESS_COUNTRY, patient.getAddress().getCountry());\n\t\tcontext.put(TAG_CDA_PATIENT_ID, patient.getPatientID());\n\t\tcontext.put(TAG_CDA_PATIENT_ID_ROOT,\n\t\t\t\tpatient.getPatientIDAssigningAuthorityUniversalId());\n\t\tcontext.put(TAG_CDA_TITlE, documentEntry.getTitle().getValue());\n\t\tcontext.put(TAG_CDA_PATIENT_GENDER, patient.getSex());\n\t\tcontext.put(TAG_CDA_COMPONENT_TITLE, policy.name());\n\t\tcontext.put(TAG_CDA_COMPONENT_TEXT, policy.getShortName());\n\n\t\treturn context;\n\t}\n\n}\n",
+    "training_variant": "anonymised_marked",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-09T01:58:45.770061"
+  },
+  "prediction": {
+    "predicted_pattern": "Singleton",
+    "confidence": 0.3604466915130615,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.004838702268898487,
+      "Adapter": 0.0008796108304522932,
+      "Builder": 0.23133952915668488,
+      "Decorator": 0.03471933305263519,
+      "Facade": 0.10441731661558151,
+      "FactoryMethod": 0.027252940461039543,
+      "Memento": 0.010543357580900192,
+      "None": 0.018596790730953217,
+      "Observer": 0.06857157498598099,
+      "Prototype": 0.06411013752222061,
+      "Proxy": 0.02546050027012825,
+      "Singleton": 0.3604466915130615,
+      "Visitor": 0.04882344976067543
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠL",
+      "ic",
+      "ensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFound",
+      "ation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ġor",
+      "Ġmore",
+      "Ċ",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagree",
+      "ments",
+      "ĠSee",
+      "Ġthe",
+      "ĠNO",
+      "TICE",
+      "Ġfile",
+      "Ġdistributed",
+      "Ġwith",
+      "Ċ",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "Ċ",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ġto",
+      "ĠYou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "Ċ",
+      "the",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ġwith",
+      "Ċ",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "licenses",
+      "LICENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġag",
+      "reed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ġsoftware",
+      "Ċ",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "AS",
+      "ĠIS",
+      "ĠBA",
+      "SIS",
+      "Ċ",
+      "ĠWITH",
+      "OUT",
+      "ĠW",
+      "AR",
+      "RAN",
+      "TIES",
+      "ĠOR",
+      "ĠCON",
+      "DITION",
+      "S",
+      "ĠOF",
+      "ĠANY",
+      "ĠKIND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgover",
+      "ning",
+      "Ġpermissions",
+      "Ġand",
+      "Ċ",
+      "Ġlimitations",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "open",
+      "e",
+      "health",
+      "co",
+      "ala",
+      "builder",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "String",
+      "Writer",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Date",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Resource",
+      "Bundle",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "velocity",
+      "Template",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "velocity",
+      "Velocity",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "velocity",
+      "app",
+      "Velocity",
+      "Engine",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "velocity",
+      "runtime",
+      "Runtime",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "velocity",
+      "runtime",
+      "resource",
+      "loader",
+      "Class",
+      "path",
+      "Resource",
+      "Loader",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "open",
+      "e",
+      "health",
+      "co",
+      "ala",
+      "domain",
+      "Patient",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "open",
+      "e",
+      "health",
+      "co",
+      "ala",
+      "domain",
+      "Patient",
+      "Conse",
+      "nt",
+      "Policy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "open",
+      "e",
+      "health",
+      "co",
+      "ala",
+      "exception",
+      "CD",
+      "AC",
+      "re",
+      "ation",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "open",
+      "e",
+      "health",
+      "co",
+      "ala",
+      "util",
+      "PX",
+      "S",
+      "Date",
+      "Converter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "open",
+      "e",
+      "health",
+      "ip",
+      "f",
+      "commons",
+      "i",
+      "he",
+      "x",
+      "ds",
+      "core",
+      "metadata",
+      "Document",
+      "Entry",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "slf",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "ĠClass",
+      "Ġis",
+      "Ġresponsible",
+      "Ġfor",
+      "Ġthe",
+      "ĠC",
+      "onse",
+      "nt",
+      "ĠC",
+      "DA",
+      "Ġcreation",
+      "Ċ",
+      "Ċ",
+      "author",
+      "Ġmn",
+      "ach",
+      "t",
+      "ma",
+      "Ġw",
+      "ka",
+      "is",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠCD",
+      "AB",
+      "u",
+      "ilder",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠLogger",
+      "ĠLOG",
+      "Ġorg",
+      "slf",
+      "4",
+      "j",
+      "Logger",
+      "Factory",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "getLogger",
+      "CD",
+      "AB",
+      "u",
+      "ilder",
+      "class",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠTAG",
+      "C",
+      "DA",
+      "FAMILY",
+      "family",
+      "Ċ",
+      "ĉ",
+      "private",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠTAG",
+      "C",
+      "DA",
+      "GI",
+      "VEN",
+      "given"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": -2.0782462564902384
+      },
+      {
+        "index": 5,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "theLicense",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.8176460386385817
+      },
+      {
+        "index": 50,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "anAS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "orgopenehealthcoalabuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "javaioStringWriter",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "javautilDate",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "javautilResourceBundle",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "orgapachevelocityTemplate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "orgapachevelocityVelocityContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "orgapachevelocityappVelocityEngine",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "orgapachevelocityruntimeRuntimeConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "orgapachevelocityruntimeresourceloaderClasspathResourceLoader",
+        "type": "identifier",
+        "shap_value": 0.8891436069448772
+      },
+      {
+        "index": 127,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "orgopenehealthcoaladomainPatient",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "orgopenehealthcoaladomainPatientConsentPolicy",
+        "type": "identifier",
+        "shap_value": 0.39620826948912247
+      },
+      {
+        "index": 131,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "orgopenehealthcoalaexceptionCDACreationException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "orgopenehealthcoalautilPXSDateConverter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "orgopenehealthipfcommonsihexdscoremetadataDocumentEntry",
+        "type": "identifier",
+        "shap_value": 0.30467352770040496
+      },
+      {
+        "index": 137,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "orgslf4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "Class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "responsible",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "Consent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "CDA",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "creation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "mnachtma",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "wkais",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "CDABuilder",
+        "type": "identifier",
+        "shap_value": 0.1040184299404802
+      },
+      {
+        "index": 154,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "LOG",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "orgslf4jLoggerFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "getLoggerCDABuilderclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "TAGCDAFAMILYfamily",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 166,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.10401842994048015
+      },
+      {
+        "index": 169,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "TAGCDAGIVENgiven",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        -2.0782462564902384
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20",
+        "identifier",
+        0.0
+      ],
+      [
+        "theLicense",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.8176460386385817
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        0.0
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "anAS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        0.0
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgopenehealthcoalabuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioStringWriter",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilDate",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilResourceBundle",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachevelocityTemplate",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachevelocityVelocityContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachevelocityappVelocityEngine",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachevelocityruntimeRuntimeConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachevelocityruntimeresourceloaderClasspathResourceLoader",
+        "identifier",
+        0.8891436069448772
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgopenehealthcoaladomainPatient",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgopenehealthcoaladomainPatientConsentPolicy",
+        "identifier",
+        0.39620826948912247
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgopenehealthcoalaexceptionCDACreationException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgopenehealthcoalautilPXSDateConverter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgopenehealthipfcommonsihexdscoremetadataDocumentEntry",
+        "identifier",
+        0.30467352770040496
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "Class",
+        "syntax",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "responsible",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Consent",
+        "identifier",
+        0.0
+      ],
+      [
+        "CDA",
+        "identifier",
+        0.0
+      ],
+      [
+        "creation",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.0
+      ],
+      [
+        "mnachtma",
+        "identifier",
+        0.0
+      ],
+      [
+        "wkais",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "CDABuilder",
+        "identifier",
+        0.1040184299404802
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "LOG",
+        "identifier",
+        0.0
+      ],
+      [
+        "orgslf4jLoggerFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "getLoggerCDABuilderclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "TAGCDAFAMILYfamily",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.10401842994048015
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "TAGCDAGIVENgiven",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.4334436162232278,
+    "syntax_shap_sum": 0.10401842994048015,
+    "identifier_count": 136,
+    "syntax_count": 35,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      110,
+      118,
+      120,
+      122,
+      124,
+      126,
+      128,
+      130,
+      132,
+      134,
+      136,
+      138,
+      139,
+      141,
+      142,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      153,
+      157,
+      158,
+      159,
+      160,
+      165,
+      170
+    ],
+    "syntax_indices": [
+      21,
+      98,
+      109,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      119,
+      121,
+      123,
+      125,
+      127,
+      129,
+      131,
+      133,
+      135,
+      137,
+      140,
+      143,
+      151,
+      152,
+      154,
+      155,
+      156,
+      161,
+      162,
+      163,
+      164,
+      166,
+      167,
+      168,
+      169
+    ],
+    "predicted_pattern": "Singleton",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.3604466915130615
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

@@ -1,0 +1,1095 @@
+{
+  "sample_index": 249,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.emf.cdo.releng.internal.version;\n\nimport org.eclipse.emf.cdo.releng.version.IElement;\nimport org.eclipse.emf.cdo.releng.version.IElement.Type;\nimport org.eclipse.emf.cdo.releng.version.IElementResolver;\nimport org.eclipse.emf.cdo.releng.version.IRelease;\nimport org.eclipse.emf.cdo.releng.version.IReleaseManager;\nimport org.eclipse.emf.cdo.releng.version.Markers;\nimport org.eclipse.emf.cdo.releng.version.VersionUtil;\nimport org.eclipse.emf.cdo.releng.version.VersionValidator;\n\nimport org.eclipse.core.resources.ICommand;\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IMarker;\nimport org.eclipse.core.resources.IProject;\nimport org.eclipse.core.resources.IProjectDescription;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.IResourceChangeEvent;\nimport org.eclipse.core.resources.IResourceChangeListener;\nimport org.eclipse.core.resources.IResourceDelta;\nimport org.eclipse.core.resources.IncrementalProjectBuilder;\nimport org.eclipse.core.resources.ResourcesPlugin;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.NullProgressMonitor;\nimport org.eclipse.core.runtime.Path;\nimport org.eclipse.osgi.service.resolver.BundleDescription;\nimport org.eclipse.osgi.service.resolver.BundleSpecification;\nimport org.eclipse.osgi.service.resolver.ExportPackageDescription;\nimport org.eclipse.osgi.service.resolver.ImportPackageSpecification;\nimport org.eclipse.osgi.service.resolver.VersionRange;\nimport org.eclipse.pde.core.IModel;\nimport org.eclipse.pde.core.plugin.IPluginBase;\nimport org.eclipse.pde.core.plugin.IPluginExtensionPoint;\nimport org.eclipse.pde.core.plugin.IPluginModelBase;\nimport org.eclipse.pde.core.plugin.PluginRegistry;\n\nimport org.osgi.framework.Version;\n\nimport java.io.ByteArrayInputStream;\nimport java.io.IOException;\nimport java.io.InputStream;\nimport java.security.MessageDigest;\nimport java.security.NoSuchAlgorithmException;\nimport java.util.ArrayList;\nimport java.util.Arrays;\nimport java.util.HashMap;\nimport java.util.HashSet;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Properties;\nimport java.util.Set;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n\n\npublic class VersionBuilder extends IncrementalProjectBuilder implements IElementResolver\n{\n  private static final Path DESCRIPTION_PATH = new Path(\".project\");\n\n  private static final Path OPTIONS_PATH = new Path(\".options\");\n\n  private static final Path MANIFEST_PATH = new Path(\"META-INF/MANIFEST.MF\");\n\n  private static final Path FEATURE_PATH = new Path(\"feature.xml\");\n\n  public static final String INTEGRATION_PROPERTY_KEY = \"baseline.for.integration\";\n\n  public static final String DEVIATIONS_PROPERTY_KEY = \"show.deviations\";\n\n  public static final String ROOT_PROJECTS_KEY = \"root.projects\";\n\n  public static final String IGNORED_REFERENCES_KEY = \"ignored.references\";\n\n  private static final Pattern DEBUG_OPTION_PATTERN = Pattern.compile(\"^( *)([^/ \\\\n\\\\r]+)/([^ =]+)( *=.*)$\",\n      Pattern.MULTILINE);\n\n  private static IResourceChangeListener postBuildListener;\n\n  private static final Set<String> releasePaths = new HashSet<String>();\n\n  private static final Map<IElement, IElement> elementCache = new HashMap<IElement, IElement>();\n\n  private static final Map<IElement, Set<IElement>> elementReferences = new HashMap<IElement, Set<IElement>>();\n\n  private IRelease release;\n\n  private Boolean integration;\n\n  private Boolean deviations;\n\n  private Set<String> rootProjects;\n\n  private Set<String> ignoredReferences;\n\n  private VersionBuilderArguments arguments;\n\n  public VersionBuilder()\n  {\n  }\n\n  public IElement resolveElement(IElement key)\n  {\n    try\n    {\n      ensureCacheExists();\n      return elementCache.get(key);\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n      return null;\n    }\n  }\n\n  public Set<IElement> resolveReferences(IElement key)\n  {\n    try\n    {\n      ensureCacheExists();\n      return elementReferences.get(key);\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n      return null;\n    }\n  }\n\n  private void ensureCacheExists() throws NoSuchAlgorithmException, CoreException, IOException\n  {\n    String path = arguments.getReleasePath();\n    if (releasePaths.add(path))\n    {\n      Map<IElement, IElement> elements = IReleaseManager.INSTANCE.createElements(arguments.getReleasePath(), false);\n      elementCache.putAll(elements);\n      for (IElement element : elements.keySet())\n      {\n        if (element.getType() == IElement.Type.FEATURE)\n        {\n          for (IElement child : element.getChildren())\n          {\n            Set<IElement> references = elementReferences.get(child);\n            if (references == null)\n            {\n              references = new HashSet<IElement>();\n              elementReferences.put(child, references);\n            }\n\n            references.add(element);\n          }\n        }\n      }\n    }\n  }\n\n  @Override\n  protected void clean(IProgressMonitor monitor) throws CoreException\n  {\n    IProject project = getProject();\n\n    monitor.beginTask(\"\", 1);\n    monitor.subTask(\"Cleaning version validity problems of \" + project.getName());\n\n    try\n    {\n      Activator.clearBuildState(project);\n      Markers.deleteAllMarkers(project);\n    }\n    finally\n    {\n      monitor.done();\n    }\n  }\n\n  @Override\n  protected final IProject[] build(int kind, Map<String, String> args, IProgressMonitor monitor) throws CoreException\n  {\n    List<IProject> buildDpependencies = new ArrayList<IProject>();\n    build(kind, args, monitor, buildDpependencies);\n    return buildDpependencies.toArray(new IProject[buildDpependencies.size()]);\n  }\n\n  private void build(int kind, Map<String, String> args, IProgressMonitor monitor, List<IProject> buildDpependencies)\n      throws CoreException\n  {\n    arguments = new VersionBuilderArguments(args);\n    VersionValidator validator = null;\n\n    IProject project = getProject();\n    IFile projectDescription = project.getFile(DESCRIPTION_PATH);\n\n    if (postBuildListener == null)\n    {\n      postBuildListener = new IResourceChangeListener()\n      {\n        public void resourceChanged(IResourceChangeEvent event)\n        {\n          elementCache.clear();\n          elementReferences.clear();\n          releasePaths.clear();\n          arguments = null;\n        }\n      };\n\n      project.getWorkspace().addResourceChangeListener(postBuildListener, IResourceChangeEvent.POST_BUILD);\n      Activator.setPostBuildListener(postBuildListener);\n    }\n\n    BuildState buildState = Activator.getBuildState(project);\n    byte[] releaseSpecDigest = buildState.getReleaseSpecDigest();\n\n    VersionBuilderArguments oldVersionBuilderArguments = new VersionBuilderArguments(buildState.getArguments());\n    buildState.setArguments(arguments);\n\n    IResourceDelta delta = releaseSpecDigest == null || kind == FULL_BUILD || kind == CLEAN_BUILD\n        || !oldVersionBuilderArguments.equals(arguments) ? null : getDelta(project);\n\n    monitor.beginTask(\"\", 1);\n    monitor.subTask(\"Checking version validity of \" + project.getName());\n\n    try\n    {\n      IModel componentModel = VersionUtil.getComponentModel(project);\n      IFile componentModelFile = (IFile)componentModel.getUnderlyingResource();\n\n      \n\n      String releasePathArg = arguments.getReleasePath();\n      if (releasePathArg == null)\n      {\n        String msg = \"Path to release spec file is not configured\";\n        Markers.addMarker(projectDescription, msg, IMarker.SEVERITY_ERROR, \"(\" + VersionUtil.BUILDER_ID + \")\");\n        return;\n      }\n\n      if (Activator.getIgnoredReleases().contains(releasePathArg))\n      {\n        return;\n      }\n\n      IPath releasePath = new Path(releasePathArg);\n\n      try\n      {\n        IFile releaseSpecFile = ResourcesPlugin.getWorkspace().getRoot().getFile(releasePath);\n        buildDpependencies.add(releaseSpecFile.getProject());\n\n        IRelease release;\n        if (!releaseSpecFile.exists())\n        {\n          release = IReleaseManager.INSTANCE.createRelease(releaseSpecFile);\n        }\n        else\n        {\n          release = IReleaseManager.INSTANCE.getRelease(releaseSpecFile);\n        }\n\n        byte[] digest = VersionUtil.getSHA1(releaseSpecFile);\n        if (releaseSpecDigest == null || !MessageDigest.isEqual(digest, releaseSpecDigest))\n        {\n          buildState.setReleaseSpecDigest(digest);\n          delta = null;\n        }\n\n        this.release = release;\n      }\n      catch (Exception ex)\n      {\n        Activator.log(ex);\n        String msg = \"Problem with release spec: \" + releasePath + \" (\" + ex.getMessage() + \")\";\n        IMarker marker = Markers.addMarker(projectDescription, msg, IMarker.SEVERITY_ERROR, \"(\"\n            + releasePath.toString().replace(\".\", \"\\\\.\") + \")\");\n        if (marker != null)\n        {\n          marker.setAttribute(Markers.PROBLEM_TYPE, Markers.RELEASE_PATH_PROBLEM);\n        }\n\n        return;\n      }\n\n      IFile propertiesFile = VersionUtil.getFile(releasePath, \"properties\");\n      long propertiesTimeStamp = propertiesFile.getLocalTimeStamp();\n      boolean formerDeviations = buildState.isDeviations();\n      if (buildState.getPropertiesTimeStamp() != propertiesTimeStamp)\n      {\n        if (initReleaseProperties(propertiesFile))\n        {\n          delta = null;\n        }\n\n        buildState.setDeviations(deviations);\n        buildState.setIntegration(integration);\n        buildState.setRootProjects(rootProjects);\n        buildState.setIgnoredReferences(ignoredReferences);\n        buildState.setPropertiesTimeStamp(propertiesTimeStamp);\n\n        if (formerDeviations && !deviations)\n        {\n          Markers.deleteAllMarkers(componentModelFile, Markers.DEVIATION_INFO);\n        }\n      }\n      else\n      {\n        deviations = formerDeviations;\n        integration = buildState.isIntegration();\n        rootProjects = buildState.getRootProjects();\n        ignoredReferences = buildState.getIgnoredReferences();\n      }\n\n      IPath componentModelPath = componentModelFile.getProjectRelativePath();\n      boolean checkComponentModel = delta == null || delta.findMember(componentModelPath) != null;\n\n      IElement element = IReleaseManager.INSTANCE.createElement(componentModel, true, false);\n      for (IElement child : element.getAllChildren(this, release))\n      {\n        IProject childProject = getProject(child);\n        if (childProject != null)\n        {\n          buildDpependencies.add(childProject);\n          if (checkComponentModel)\n          {\n            IModel childProjectComponentModel = VersionUtil.getComponentModel(childProject);\n            if (childProjectComponentModel != null)\n            {\n              IResource underlyingResource = childProjectComponentModel.getUnderlyingResource();\n              Markers.deleteAllMarkers(underlyingResource, Markers.UNREFERENCED_ELEMENT_PROBLEM);\n            }\n          }\n        }\n      }\n\n      Markers.deleteAllMarkers(componentModelFile, Markers.UNREFERENCED_ELEMENT_PROBLEM);\n      if (!rootProjects.contains(project.getName()))\n      {\n        Set<IElement> elementReference = resolveReferences(element);\n        if (elementReference == null || elementReference.isEmpty())\n        {\n          addUnreferencedElementMarker(componentModelFile, element);\n        }\n      }\n\n      if (componentModel instanceof IPluginModelBase)\n      {\n        if (!arguments.isIgnoreSchemaBuilder())\n        {\n          if (delta == null || delta.findMember(DESCRIPTION_PATH) != null)\n          {\n            checkSchemaBuilder((IPluginModelBase)componentModel, projectDescription);\n          }\n        }\n        else if (!oldVersionBuilderArguments.isIgnoreSchemaBuilder())\n        {\n          Markers.deleteAllMarkers(projectDescription, Markers.SCHEMA_BUILDER_PROBLEM);\n        }\n\n        if (!arguments.isIgnoreDebugOptions())\n        {\n          if (delta == null || delta.findMember(OPTIONS_PATH) != null)\n          {\n            checkDebugOptions((IPluginModelBase)componentModel);\n          }\n        }\n        else if (!oldVersionBuilderArguments.isIgnoreDebugOptions())\n        {\n          Markers.deleteAllMarkers(project.getFile(OPTIONS_PATH), Markers.DEBUG_OPTION_PROBLEM);\n        }\n\n        if (!arguments.isIgnoreMissingDependencyRanges())\n        {\n          if (checkComponentModel)\n          {\n            checkDependencyRanges((IPluginModelBase)componentModel);\n          }\n        }\n        else if (!oldVersionBuilderArguments.isIgnoreMissingDependencyRanges())\n        {\n          Markers.deleteAllMarkers(getProject().getFile(MANIFEST_PATH), Markers.DEPENDENCY_RANGE_PROBLEM);\n        }\n\n        if (!arguments.isIgnoreMissingExportVersions())\n        {\n          if (checkComponentModel)\n          {\n            checkPackageExports((IPluginModelBase)componentModel);\n          }\n        }\n        else if (!oldVersionBuilderArguments.isIgnoreMissingExportVersions())\n        {\n          Markers.deleteAllMarkers(getProject().getFile(MANIFEST_PATH), Markers.EXPORT_VERSION_PROBLEM);\n        }\n\n        if (hasAPIToolsMarker((IPluginModelBase)componentModel))\n        {\n          return;\n        }\n      }\n      else\n      {\n        if (!arguments.isIgnoreFeatureNature())\n        {\n          if (delta == null || delta.findMember(DESCRIPTION_PATH) != null)\n          {\n            checkFeatureNature(projectDescription);\n          }\n        }\n        else if (!oldVersionBuilderArguments.isIgnoreFeatureNature())\n        {\n          Markers.deleteAllMarkers(projectDescription, Markers.FEATURE_NATURE_PROBLEM);\n        }\n      }\n\n      if (!arguments.isIgnoreMalformedVersions())\n      {\n        if (checkComponentModel)\n        {\n          if (checkMalformedVersions(componentModel))\n          {\n            return;\n          }\n        }\n      }\n      else if (!oldVersionBuilderArguments.isIgnoreMalformedVersions())\n      {\n        Markers.deleteAllMarkers(componentModelFile, Markers.MALFORMED_VERSION_PROBLEM);\n      }\n\n      IElement releaseElement = release.getElements().get(element.trimVersion());\n      if (releaseElement == null)\n      {\n        if (VersionUtil.DEBUG)\n        {\n          System.out.println(\"Project has not been released: \" + project.getName());\n        }\n\n        return;\n      }\n\n      Markers.deleteAllMarkers(componentModelFile, Markers.VERSION_NATURE_PROBLEM);\n      for (IElement child : element.getChildren())\n      {\n        IModel childComponentModel = ReleaseManager.INSTANCE.getComponentModel(child);\n        if (childComponentModel != null)\n        {\n          IResource childComponentModelFile = childComponentModel.getUnderlyingResource();\n          if (childComponentModelFile != null)\n          {\n            IProject childProject = childComponentModelFile.getProject();\n            if (!childProject.hasNature(VersionNature.NATURE_ID))\n            {\n              Type childType = child.getType();\n              String name = child.getName();\n              String label = childType.toString();\n              String tag = childType.getTag();\n              String msg = label + \" '\" + name + \"' is missing the version management builder\";\n              IMarker marker = addFeatureChildMarker(componentModelFile, Markers.VERSION_NATURE_PROBLEM, tag, name,\n                  msg, child.isLicenseFeature(), false, null, IMarker.SEVERITY_ERROR);\n              marker.setAttribute(Markers.QUICK_FIX_NATURE, VersionNature.NATURE_ID);\n              marker.setAttribute(Markers.QUICK_FIX_PROJECT, childProject.getName());\n            }\n          }\n        }\n      }\n\n      Version elementVersion = element.getVersion();\n      Version releaseVersion = releaseElement.getVersion();\n      Version nextMicroVersion = getNextMicroVersion(releaseVersion);\n\n      int comparison = releaseVersion.compareTo(elementVersion);\n      if (comparison != 0 && deviations && checkComponentModel)\n      {\n        addDeviationMarker(componentModelFile, element, releaseVersion);\n      }\n\n      Markers.deleteAllMarkers(componentModelFile, Markers.COMPONENT_VERSION_PROBLEM);\n      boolean microVersionProperlyIncreased = false;\n\n      if (comparison < 0)\n      {\n        microVersionProperlyIncreased = nextMicroVersion.equals(elementVersion);\n        if (!microVersionProperlyIncreased)\n        {\n          boolean noOtherIncrements = elementVersion.getMajor() == nextMicroVersion.getMajor()\n              && elementVersion.getMinor() == nextMicroVersion.getMinor();\n          if (noOtherIncrements)\n          {\n            addVersionMarker(componentModelFile, \"Version should be \" + nextMicroVersion, nextMicroVersion);\n          }\n        }\n\n        if (element.getType() == IElement.Type.PLUGIN)\n        {\n          return;\n        }\n      }\n\n      if (comparison > 0)\n      {\n        addVersionMarker(componentModelFile, \"Version has been decreased after release \" + releaseVersion,\n            releaseVersion);\n        return;\n      }\n\n      if (element.getType() == IElement.Type.FEATURE)\n      {\n        if (!arguments.isIgnoreFeatureContentRedundancy())\n        {\n          checkFeatureRedundancy(componentModelFile, element);\n        }\n\n        if (!arguments.isIgnoreFeatureContentChanges())\n        {\n          List<Problem> problems = new ArrayList<Problem>();\n          checkFeatureReferences(componentModelFile, element, problems);\n          if (!problems.isEmpty())\n          {\n            createMarkers(componentModelFile, problems, ComponentReferenceType.UNRESOLVED);\n            return;\n          }\n\n          ComponentReferenceType change = checkFeatureContentChanges(element, releaseElement, problems);\n          if (change != ComponentReferenceType.UNCHANGED)\n          {\n            Version nextFeatureVersion = getNextFeatureVersion(releaseVersion, nextMicroVersion, change);\n            if (elementVersion.compareTo(nextFeatureVersion) < 0)\n            {\n              IMarker marker = addVersionMarker(componentModelFile, \"Version must be increased to \"\n                  + nextFeatureVersion + \" because the feature's references have changed\", nextFeatureVersion);\n              if (marker != null)\n              {\n                marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n                    IVersionBuilderArguments.IGNORE_CONTENT_CHANGES_ARGUMENT);\n              }\n\n              createMarkers(componentModelFile, problems, change);\n            }\n\n            return;\n          }\n\n          if (!elementVersion.equals(releaseVersion))\n          {\n            return;\n          }\n        }\n      }\n\n      if (microVersionProperlyIncreased)\n      {\n        return;\n      }\n\n      \n\n      String validatorClassName = arguments.getValidatorClassName();\n      if (validatorClassName == null)\n      {\n        validatorClassName = IVersionBuilderArguments.DEFAULT_VALIDATOR_CLASS_NAME;\n      }\n\n      try\n      {\n        Markers.deleteAllMarkers(projectDescription, Markers.VALIDATOR_CLASS_PROBLEM);\n\n        Class<?> c = Class.forName(validatorClassName, true, VersionBuilder.class.getClassLoader());\n        validator = (VersionValidator)c.newInstance();\n\n        if (VersionUtil.DEBUG)\n        {\n          System.out.println(validator.getClass().getName() + \": \" + project.getName());\n        }\n      }\n      catch (Exception ex)\n      {\n        String msg = ex.getLocalizedMessage() + \": \" + validatorClassName;\n        IMarker marker = Markers.addMarker(projectDescription, msg, IMarker.SEVERITY_ERROR, \".*(\" + validatorClassName\n            + \").*\");\n        if (marker != null)\n        {\n          marker.setAttribute(Markers.PROBLEM_TYPE, Markers.VALIDATOR_CLASS_PROBLEM);\n        }\n\n        return;\n      }\n\n      String validatorVersion = validator.getVersion();\n      if (!VersionUtil.equals(validatorClassName, buildState.getValidatorClass())\n          || !VersionUtil.equals(validatorVersion, buildState.getValidatorVersion()))\n      {\n        buildState.setValidatorState(null);\n        delta = null;\n      }\n\n      buildState.setValidatorClass(validatorClassName);\n      buildState.setValidatorVersion(validatorVersion);\n\n      \n\n      validator.updateBuildState(buildState, release, project, delta, componentModel, monitor);\n\n      if (buildState.isChangedSinceRelease())\n      {\n        addVersionMarker(componentModelFile, \"Version must be increased to \" + nextMicroVersion\n            + \" because the project's contents have changed\", nextMicroVersion);\n      }\n    }\n    catch (Exception ex)\n    {\n      try\n      {\n        if (validator != null)\n        {\n          validator.abort(buildState, project, ex, monitor);\n        }\n\n        Activator.log(ex);\n      }\n      catch (Exception ignore)\n      {\n        Activator.log(ignore);\n      }\n    }\n    finally\n    {\n      deviations = null;\n      integration = null;\n      release = null;\n      monitor.done();\n    }\n  }\n\n  private void createMarkers(IFile componentModelFile, List<Problem> problems, ComponentReferenceType change)\n  {\n    for (Problem problem : problems)\n    {\n      ComponentReferenceType componentReferenceType = problem.getComponentReferenceType();\n      if (componentReferenceType.ordinal() >= change.ordinal())\n      {\n        addIncludeMarker(componentModelFile, problem.getElement(), problem.getSeverity(), problem.getVersion(),\n            componentReferenceType);\n      }\n    }\n  }\n\n  private boolean hasAPIToolsMarker(IPluginModelBase pluginModel)\n  {\n    try\n    {\n      IResource manifest = pluginModel.getUnderlyingResource();\n      for (IMarker marker : manifest.findMarkers(IMarker.PROBLEM, true, IResource.DEPTH_ZERO))\n      {\n        if (marker.getType().startsWith(\"org.eclipse.pde.api.tools\"))\n        {\n          return true;\n        }\n      }\n    }\n    catch (CoreException ex)\n    {\n      Activator.log(ex);\n    }\n\n    return false;\n  }\n\n  private boolean initReleaseProperties(IFile propertiesFile) throws CoreException, IOException\n  {\n    if (propertiesFile.exists())\n    {\n      InputStream contents = null;\n\n      try\n      {\n        contents = propertiesFile.getContents();\n\n        Properties properties = new Properties();\n        properties.load(contents);\n\n        deviations = Boolean.valueOf(properties.getProperty(DEVIATIONS_PROPERTY_KEY, \"false\"));\n\n        rootProjects = new HashSet<String>();\n        for (String rootProject : Arrays.asList(properties.getProperty(ROOT_PROJECTS_KEY, \"\").split(\" \")))\n        {\n          rootProjects.add(rootProject.replace(\"\\\\ \", \" \").replace(\"\\\\\\\\\", \"\\\\\"));\n        }\n\n        ignoredReferences = new HashSet<String>();\n        for (String ignoredReference : Arrays.asList(properties.getProperty(IGNORED_REFERENCES_KEY, \"\").split(\" \")))\n        {\n          ignoredReferences.add(ignoredReference.replace(\"\\\\ \", \" \").replace(\"\\\\\\\\\", \"\\\\\"));\n        }\n\n        Boolean newValue = Boolean.valueOf(properties.getProperty(INTEGRATION_PROPERTY_KEY, \"true\"));\n        if (!newValue.equals(integration))\n        {\n          integration = newValue;\n          return true;\n        }\n\n        return false;\n      }\n      finally\n      {\n        VersionUtil.close(contents);\n      }\n    }\n\n    deviations = false;\n    integration = true;\n    rootProjects = new HashSet<String>();\n    ignoredReferences = new HashSet<String>();\n\n    String lineDelimiter = VersionUtil.getLineDelimiter(propertiesFile);\n    String contents = INTEGRATION_PROPERTY_KEY + \" = \" + integration + lineDelimiter + DEVIATIONS_PROPERTY_KEY + \" = \"\n        + deviations + lineDelimiter + ROOT_PROJECTS_KEY + \" = \";\n\n    String charsetName = propertiesFile.getCharset();\n    byte[] bytes = contents.getBytes(charsetName);\n\n    ByteArrayInputStream bais = new ByteArrayInputStream(bytes);\n    propertiesFile.create(bais, true, new NullProgressMonitor());\n    return true;\n  }\n\n  private Version getNextMicroVersion(Version releaseVersion)\n  {\n    return new Version(releaseVersion.getMajor(), releaseVersion.getMinor(), releaseVersion.getMicro()\n        + (integration ? 100 : 1));\n  }\n\n  private Version getNextFeatureVersion(Version releaseVersion, Version nextImplementationVersion,\n      ComponentReferenceType change)\n  {\n    switch (change)\n    {\n    case REMOVED:\n    case MAJOR_CHANGED:\n      return new Version(releaseVersion.getMajor() + 1, 0, 0);\n    case ADDED:\n    case MINOR_CHANGED:\n      return new Version(releaseVersion.getMajor(), releaseVersion.getMinor() + 1, 0);\n    case MICRO_CHANGED:\n      return nextImplementationVersion;\n    default:\n      throw new IllegalArgumentException();\n    }\n  }\n\n  private void checkFeatureReferences(IFile file, IElement element, List<Problem> problems)\n  {\n    for (IElement child : element.getChildren())\n    {\n      \n      \n      boolean hasSpecificVersion = !child.isVersionUnresolved();\n      if (hasSpecificVersion)\n      {\n        IElement resolvedChild = resolveElement(child);\n        if (resolvedChild == null)\n        {\n          resolvedChild = resolveElement(child.trimVersion());\n          Version resolvedChildVersion = resolvedChild == null ? null : resolvedChild.getVersion();\n          addProblem(child, IMarker.SEVERITY_ERROR, ComponentReferenceType.UNRESOLVED, resolvedChildVersion, problems);\n        }\n      }\n    }\n  }\n\n  private void checkFeatureRedundancy(IFile file, IElement element)\n  {\n    int i = 0;\n    List<IElement> children = element.getChildren();\n    for (IElement pluginChild : children)\n    {\n      if (pluginChild.getType() == IElement.Type.PLUGIN)\n      {\n        for (IElement featureChild : children)\n        {\n          if (featureChild.getType() == IElement.Type.FEATURE)\n          {\n            featureChild = resolveElement(featureChild);\n            if (featureChild != null)\n            {\n              Set<IElement> allChildren = featureChild.getAllChildren(this, release);\n              if (allChildren.contains(pluginChild))\n              {\n                try\n                {\n                  addRedundancyMarker(file, pluginChild, featureChild);\n                }\n                catch (Exception ex)\n                {\n                  Activator.log(ex);\n                }\n              }\n            }\n          }\n        }\n\n        if (children.indexOf(pluginChild) != i)\n        {\n          addRedundancyMarker(file, pluginChild, null);\n        }\n      }\n\n      ++i;\n    }\n  }\n\n  private ComponentReferenceType checkFeatureContentChanges(IElement element, IElement releasedElement,\n      List<Problem> problems)\n  {\n    ComponentReferenceType biggestChange = ComponentReferenceType.UNCHANGED;\n    Set<IElement> allChildren = element.getAllChildren(this, release);\n    for (IElement child : allChildren)\n    {\n      ComponentReferenceType change = checkFeatureContentChanges(element, releasedElement, child, problems);\n      biggestChange = ComponentReferenceType.values()[Math.max(biggestChange.ordinal(), change.ordinal())];\n    }\n\n    for (IElement releasedElementsChild : releasedElement.getAllChildren(release, this))\n    {\n      IElement trimmedVersion = releasedElementsChild.trimVersion();\n      if (!allChildren.contains(trimmedVersion))\n      {\n        \n        \n        {\n          if (addProblem(releasedElementsChild, IMarker.SEVERITY_WARNING, ComponentReferenceType.REMOVED, null,\n              problems))\n          {\n            biggestChange = ComponentReferenceType.REMOVED;\n          }\n        }\n      }\n    }\n\n    return biggestChange;\n  }\n\n  private ComponentReferenceType checkFeatureContentChanges(IElement element, IElement releasedElement,\n      IElement childElement, List<Problem> problems)\n  {\n    IElement releasedElementsChild = releasedElement.getChild(release, this, childElement);\n    if (releasedElementsChild == null)\n    {\n      \n      \n      releasedElementsChild = releasedElement.getChild(release, this, childElement.trimVersion());\n      if (releasedElementsChild == null)\n      {\n        if (addProblem(childElement, IMarker.SEVERITY_WARNING, ComponentReferenceType.ADDED, null, problems))\n        {\n          return ComponentReferenceType.ADDED;\n        }\n      }\n    }\n\n    IElement childsReleasedElement = release.getElements().get(childElement);\n    if (childsReleasedElement == null)\n    {\n      childsReleasedElement = release.getElements().get(childElement.trimVersion());\n      if (childsReleasedElement == null)\n      {\n        return ComponentReferenceType.UNCHANGED;\n      }\n    }\n\n    if (!childsReleasedElement.isVersionUnresolved())\n    {\n      Version releasedVersion = childsReleasedElement.getVersion();\n      Version version = childElement.trimVersion().getResolvedVersion();\n      if (!version.equals(Version.emptyVersion))\n      {\n        if (version.getMajor() != releasedVersion.getMajor())\n        {\n          if (addProblem(childsReleasedElement, IMarker.SEVERITY_WARNING, ComponentReferenceType.MAJOR_CHANGED,\n              version, problems))\n          {\n            return ComponentReferenceType.MAJOR_CHANGED;\n          }\n        }\n\n        if (version.getMinor() != releasedVersion.getMinor())\n        {\n          if (addProblem(childsReleasedElement, IMarker.SEVERITY_WARNING, ComponentReferenceType.MINOR_CHANGED,\n              version, problems))\n          {\n            return ComponentReferenceType.MINOR_CHANGED;\n          }\n        }\n\n        if (version.getMicro() != releasedVersion.getMicro())\n        {\n          if (addProblem(childsReleasedElement, IMarker.SEVERITY_WARNING, ComponentReferenceType.MICRO_CHANGED,\n              version, problems))\n          {\n            return ComponentReferenceType.MICRO_CHANGED;\n          }\n        }\n      }\n    }\n\n    return ComponentReferenceType.UNCHANGED;\n  }\n\n  private boolean addProblem(IElement element, int severity, ComponentReferenceType componentReferenceType,\n      Version version, List<Problem> problems)\n  {\n    String elementName = element.getName();\n    if (!ignoredReferences.contains(elementName))\n    {\n      problems.add(new Problem(element, severity, componentReferenceType, version));\n      return true;\n    }\n\n    return false;\n  }\n\n  private IProject getProject(IElement element)\n  {\n    String name = element.getName();\n    if (element.getType() == IElement.Type.PLUGIN)\n    {\n      return getPluginProject(name);\n    }\n\n    return getFeatureProject(name);\n  }\n\n  private IProject getPluginProject(String name)\n  {\n    IPluginModelBase pluginModel = PluginRegistry.findModel(name);\n    if (pluginModel != null)\n    {\n      IResource resource = pluginModel.getUnderlyingResource();\n      if (resource != null)\n      {\n        return resource.getProject();\n      }\n    }\n\n    return null;\n  }\n\n  @SuppressWarnings(\"restriction\")\n  private IProject getFeatureProject(String name)\n  {\n    org.eclipse.pde.internal.core.ifeature.IFeatureModel[] featureModels = org.eclipse.pde.internal.core.PDECore\n        .getDefault().getFeatureModelManager().getWorkspaceModels();\n\n    for (org.eclipse.pde.internal.core.ifeature.IFeatureModel featureModel : featureModels)\n    {\n      IResource resource = featureModel.getUnderlyingResource();\n      if (resource != null && featureModel.getFeature().getId().equals(name))\n      {\n        return resource.getProject();\n      }\n    }\n\n    return null;\n  }\n\n  private boolean checkMalformedVersions(IModel componentModel) throws CoreException\n  {\n    IResource underlyingResource = componentModel.getUnderlyingResource();\n    if (underlyingResource != null)\n    {\n      Markers.deleteAllMarkers(underlyingResource, Markers.MALFORMED_VERSION_PROBLEM);\n\n      IProject project = underlyingResource.getProject();\n      if (project.isAccessible())\n      {\n        IFile file = null;\n        String regex = null;\n        if (componentModel instanceof IPluginModelBase)\n        {\n          file = project.getFile(MANIFEST_PATH);\n          regex = \"Bundle-Version: *(\\\\d+(\\\\.\\\\d+(\\\\.\\\\d+(\\\\.[-_a-zA-Z0-9]+)?)?)?)\";\n        }\n        else\n        {\n          file = project.getFile(FEATURE_PATH);\n          regex = \"feature.*?version\\\\s*=\\\\s*[\\\"'](\\\\d+(\\\\.\\\\d+(\\\\.\\\\d+(\\\\.[-_a-zA-Z0-9]+)?)?)?)\";\n        }\n\n        if (file.exists())\n        {\n          try\n          {\n            String content = VersionUtil.getContents(file);\n            Pattern pattern = Pattern.compile(regex, Pattern.MULTILINE | Pattern.DOTALL);\n            Matcher matcher = pattern.matcher(content);\n            if (matcher.find())\n            {\n              String version = matcher.group(1);\n              if (matcher.groupCount() < 4 || !\".qualifier\".equals(matcher.group(4)))\n              {\n                Version expectedVersion = new Version(version);\n                addMalformedVersionMarker(file, regex,\n                    new Version(expectedVersion.getMajor(), expectedVersion.getMinor(), expectedVersion.getMicro(),\n                        \"qualifier\"));\n                return true;\n              }\n            }\n          }\n          catch (Exception ex)\n          {\n            Activator.log(ex);\n          }\n        }\n      }\n    }\n\n    return false;\n  }\n\n  private void checkDependencyRanges(IPluginModelBase pluginModel) throws CoreException, IOException\n  {\n    BundleDescription description = pluginModel.getBundleDescription();\n    if (description == null)\n    {\n      return;\n    }\n\n    IFile file = getProject().getFile(MANIFEST_PATH);\n    Markers.deleteAllMarkers(file, Markers.DEPENDENCY_RANGE_PROBLEM);\n\n    for (BundleSpecification requiredBundle : description.getRequiredBundles())\n    {\n      VersionRange range = requiredBundle.getVersionRange();\n      if (isUnspecified(getMaximum(range)))\n      {\n        addRequireMarker(file, requiredBundle.getName(), \"dependency must specify a version range\");\n      }\n      else\n      {\n        if (!range.getIncludeMinimum())\n        {\n          addRequireMarker(file, requiredBundle.getName(), \"dependency range must include the minimum\");\n        }\n\n        if (range.getIncludeMaximum())\n        {\n          addRequireMarker(file, requiredBundle.getName(), \"dependency range must not include the maximum\");\n        }\n      }\n    }\n\n    for (ImportPackageSpecification importPackage : description.getImportPackages())\n    {\n      VersionRange range = importPackage.getVersionRange();\n      if (isUnspecified(getMaximum(range)))\n      {\n        addImportMarker(file, importPackage.getName(), \"dependency must specify a version range\");\n      }\n      else\n      {\n        if (!range.getIncludeMinimum())\n        {\n          addImportMarker(file, importPackage.getName(), \"dependency range must include the minimum\");\n        }\n\n        if (range.getIncludeMaximum())\n        {\n          addImportMarker(file, importPackage.getName(), \"dependency range must not include the maximum\");\n        }\n      }\n    }\n  }\n\n  @SuppressWarnings(\"deprecation\")\n  private Version getMaximum(VersionRange range)\n  {\n    DeprecationUtil.someDeprecatedCode(); \n    return range.getMaximum();\n  }\n\n  private boolean isUnspecified(Version version)\n  {\n    if (version.getMajor() != Integer.MAX_VALUE)\n    {\n      return false;\n    }\n\n    if (version.getMinor() != Integer.MAX_VALUE)\n    {\n      return false;\n    }\n\n    if (version.getMicro() != Integer.MAX_VALUE)\n    {\n      return false;\n    }\n\n    return true;\n  }\n\n  private void checkPackageExports(IPluginModelBase pluginModel) throws CoreException, IOException\n  {\n    IFile file = getProject().getFile(MANIFEST_PATH);\n    Markers.deleteAllMarkers(file, Markers.EXPORT_VERSION_PROBLEM);\n\n    BundleDescription description = pluginModel.getBundleDescription();\n    String bundleName = description.getSymbolicName();\n    Version bundleVersion = VersionUtil.normalize(description.getVersion());\n\n    for (ExportPackageDescription packageExport : description.getExportPackages())\n    {\n      String packageName = packageExport.getName();\n      if (isBundlePackage(packageName, bundleName))\n      {\n        Version packageVersion = packageExport.getVersion();\n        if (packageVersion != null && !packageVersion.equals(Version.emptyVersion)\n            && !packageVersion.equals(bundleVersion))\n        {\n          addExportMarker(file, packageName, bundleVersion);\n        }\n      }\n    }\n  }\n\n  private void checkFeatureNature(IFile file) throws CoreException, IOException\n  {\n    IProject project = file.getProject();\n    Markers.deleteAllMarkers(project, Markers.FEATURE_NATURE_PROBLEM);\n    IProjectDescription description = project.getDescription();\n\n    \n    for (ICommand command : description.getBuildSpec())\n    {\n      if (\"org.eclipse.pde.FeatureBuilder\".equals(command.getBuilderName()))\n      {\n        if (project.hasNature(\"org.eclipse.pde.FeatureNature\"))\n        {\n          return;\n        }\n      }\n    }\n\n    String regex = \"<buildSpec\\\\s*>()\";\n    String msg = \"Feature builder is missing\";\n    IMarker marker = Markers.addMarker(file, msg, IMarker.SEVERITY_WARNING, regex);\n    marker.setAttribute(Markers.PROBLEM_TYPE, Markers.FEATURE_NATURE_PROBLEM);\n    marker.setAttribute(Markers.QUICK_FIX_NATURE, \"org.eclipse.pde.FeatureNature\");\n    marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION, IVersionBuilderArguments.IGNORE_FEATURE_NATURE_ARGUMENT);\n  }\n\n  private void checkSchemaBuilder(IPluginModelBase pluginModel, IFile file) throws CoreException, IOException\n  {\n    Markers.deleteAllMarkers(file, Markers.SCHEMA_BUILDER_PROBLEM);\n    IProjectDescription description = getProject().getDescription();\n\n    IPluginBase pluginBase = pluginModel.getPluginBase();\n    if (pluginBase != null)\n    {\n      IPluginExtensionPoint[] extensionPoints = pluginBase.getExtensionPoints();\n      if (extensionPoints != null & extensionPoints.length != 0)\n      {\n        \n        for (ICommand command : description.getBuildSpec())\n        {\n          if (\"org.eclipse.pde.SchemaBuilder\".equals(command.getBuilderName()))\n          {\n            return;\n          }\n        }\n\n        String regex = \"<buildCommand\\\\s*>\\\\s*<name>\\\\s*org.eclipse.pde.ManifestBuilder\\\\s*</name>.*?</buildCommand>(\\\\s*)\";\n        String msg = \"Schema builder is missing\";\n\n        IMarker marker = Markers.addMarker(file, msg, IMarker.SEVERITY_WARNING, regex);\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.SCHEMA_BUILDER_PROBLEM);\n        marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n        String lineDelimiter = VersionUtil.getLineDelimiter(file);\n        marker.setAttribute(Markers.QUICK_FIX_REPLACEMENT, lineDelimiter + \"\\t\\t<buildCommand>\" + lineDelimiter\n            + \"\\t\\t\\t<name>org.eclipse.pde.SchemaBuilder</name>\" + lineDelimiter + \"\\t\\t\\t<arguments>\" + lineDelimiter\n            + \"\\t\\t\\t</arguments>\" + lineDelimiter + \"\\t\\t</buildCommand>\" + lineDelimiter + \"\\t\\t\");\n        marker\n            .setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION, IVersionBuilderArguments.IGNORE_SCHEMA_BUILDER_ARGUMENT);\n        return;\n      }\n    }\n\n    \n    for (ICommand command : description.getBuildSpec())\n    {\n      if (\"org.eclipse.pde.SchemaBuilder\".equals(command.getBuilderName()))\n      {\n        String regex = \"(<buildCommand\\\\s*>\\\\s*<name>\\\\s*org.eclipse.pde.SchemaBuilder\\\\s*</name>.*?</buildCommand>)\\\\s*\";\n        String msg = \"No schema builder is needed because no extension point is declared\";\n\n        IMarker marker = Markers.addMarker(file, msg, IMarker.SEVERITY_WARNING, regex);\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.SCHEMA_BUILDER_PROBLEM);\n        marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n        marker\n            .setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION, IVersionBuilderArguments.IGNORE_SCHEMA_BUILDER_ARGUMENT);\n        break;\n      }\n    }\n  }\n\n  private void checkDebugOptions(IPluginModelBase pluginModel) throws CoreException, IOException\n  {\n    IFile file = getProject().getFile(OPTIONS_PATH);\n    if (file.isAccessible())\n    {\n      Markers.deleteAllMarkers(file, Markers.DEBUG_OPTION_PROBLEM);\n\n      String symbolicName = pluginModel.getBundleDescription().getSymbolicName();\n      String content = VersionUtil.getContents(file);\n\n      Matcher matcher = DEBUG_OPTION_PATTERN.matcher(content);\n      while (matcher.find())\n      {\n        String pluginID = matcher.group(2);\n        if (!symbolicName.equals(pluginID))\n        {\n          String prefix = matcher.group(1);\n          String suffix = \"/\" + (matcher.group(3) + matcher.group(4)).replace(\".\", \"\\\\.\");\n          pluginID = pluginID.replace(\".\", \"\\\\.\");\n\n          String regex = prefix + \"(\" + pluginID + \")\" + suffix;\n          String msg = \"Debug option should be '\" + symbolicName + \"/\" + matcher.group(3) + \"'\";\n\n          IMarker marker = Markers.addMarker(file, msg, IMarker.SEVERITY_ERROR, regex);\n          marker.setAttribute(Markers.PROBLEM_TYPE, Markers.DEBUG_OPTION_PROBLEM);\n          marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n          marker.setAttribute(Markers.QUICK_FIX_REPLACEMENT, symbolicName);\n          marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n              IVersionBuilderArguments.IGNORE_DEBUG_OPTIONS_ARGUMENT);\n        }\n      }\n    }\n  }\n\n  private boolean isBundlePackage(String packageName, String bundleName)\n  {\n    if (packageName.startsWith(bundleName))\n    {\n      return true;\n    }\n\n    int lastDot = bundleName.lastIndexOf('.');\n    if (lastDot != -1)\n    {\n      String bundleStart = bundleName.substring(0, lastDot);\n      String bundleEnd = bundleName.substring(lastDot + 1);\n      if (packageName.startsWith(bundleStart + \".internal.\" + bundleEnd))\n      {\n        return true;\n      }\n\n      if (packageName.startsWith(bundleStart + \".spi.\" + bundleEnd))\n      {\n        return true;\n      }\n    }\n\n    return false;\n  }\n\n  private void addRequireMarker(IFile file, String name, String message)\n  {\n    try\n    {\n      String regex = name.replace(\".\", \"\\\\.\") + \";bundle-version=\\\"([^\\\\\\\"]*)\\\"\";\n\n      IMarker marker = Markers.addMarker(file, \"'\" + name + \"' \" + message, IMarker.SEVERITY_ERROR, regex);\n      if (marker != null)\n      {\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.DEPENDENCY_RANGE_PROBLEM);\n        marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n            IVersionBuilderArguments.IGNORE_DEPENDENCY_RANGES_ARGUMENT);\n      }\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n    }\n  }\n\n  private void addImportMarker(IFile file, String name, String message)\n  {\n    try\n    {\n      String regex = name.replace(\".\", \"\\\\.\") + \";version=\\\"([^\\\\\\\"]*)\\\"\";\n\n      IMarker marker = Markers.addMarker(file, \"'\" + name + \"' \" + message, IMarker.SEVERITY_ERROR, regex);\n      if (marker != null)\n      {\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.DEPENDENCY_RANGE_PROBLEM);\n        marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n            IVersionBuilderArguments.IGNORE_DEPENDENCY_RANGES_ARGUMENT);\n      }\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n    }\n  }\n\n  private void addExportMarker(IFile file, String name, Version bundleVersion)\n  {\n    String versionString = bundleVersion.toString();\n\n    try\n    {\n      String message = \"Export of package '\" + name + \"' should have the version \" + versionString;\n      String regex = name.replace(\".\", \"\\\\.\") + \";version=\\\"([0123456789\\\\.]*)\\\"\";\n\n      IMarker marker = Markers.addMarker(file, message, IMarker.SEVERITY_ERROR, regex);\n      marker.setAttribute(Markers.PROBLEM_TYPE, Markers.EXPORT_VERSION_PROBLEM);\n      marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n      marker.setAttribute(Markers.QUICK_FIX_REPLACEMENT, versionString);\n      marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION, IVersionBuilderArguments.IGNORE_EXPORT_VERSIONS_ARGUMENT);\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n    }\n  }\n\n  private void addMalformedVersionMarker(IFile file, String regex, Version version)\n  {\n    try\n    {\n      String versionString = version.toString();\n      IMarker marker = Markers.addMarker(file, \"The version should be of the form '\" + versionString + \"'\",\n          IMarker.SEVERITY_ERROR, regex);\n      marker.setAttribute(Markers.PROBLEM_TYPE, Markers.MALFORMED_VERSION_PROBLEM);\n      marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n      marker.setAttribute(Markers.QUICK_FIX_REPLACEMENT, versionString);\n      marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n          IVersionBuilderArguments.IGNORE_MALFORMED_VERSIONS_ARGUMENT);\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n    }\n  }\n\n  private IMarker addUnreferencedElementMarker(IFile file, IElement element)\n  {\n    try\n    {\n      String type;\n      if (element.getType() == IElement.Type.PLUGIN)\n      {\n        type = \"Plug-in\";\n      }\n      else\n      {\n        type = \"Feature\";\n      }\n\n      String message = type + \" '\" + element.getName() + \"' is not referenced by any other feature\";\n      String regex;\n      if (file.getFullPath().lastSegment().equals(\"MANIFEST.MF\"))\n      {\n        regex = \"Bundle-SymbolicName: *([^;\\n\\r]*)\";\n      }\n      else\n      {\n        regex = \"feature.*?id\\\\s*=\\\\s*[\\\"']([^\\\"']*)\";\n      }\n\n      IMarker marker = Markers.addMarker(file, message, IMarker.SEVERITY_ERROR, regex);\n      if (marker != null)\n      {\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.UNREFERENCED_ELEMENT_PROBLEM);\n      }\n\n      return marker;\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n      return null;\n    }\n  }\n\n  private IMarker addDeviationMarker(IFile file, IElement element, Version releasedVersion)\n  {\n    try\n    {\n      String type;\n      if (element.getType() == IElement.Type.PLUGIN)\n      {\n        type = \"Plug-in\";\n      }\n      else\n      {\n        type = \"Feature\";\n      }\n\n      Version version = element.getVersion();\n      String message = type + \" '\" + element.getName() + \"' has been changed from \" + releasedVersion + \" to \"\n          + version;\n      IMarker marker = addVersionMarker(file, message, version, IMarker.SEVERITY_INFO);\n      if (marker != null)\n      {\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.DEVIATION_INFO);\n      }\n\n      return marker;\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n      return null;\n    }\n  }\n\n  private IMarker addVersionMarker(IFile file, String message, Version version)\n  {\n    try\n    {\n      IMarker marker = addVersionMarker(file, message, version, IMarker.SEVERITY_ERROR);\n      if (marker != null)\n      {\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.COMPONENT_VERSION_PROBLEM);\n      }\n\n      return marker;\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n      return null;\n    }\n  }\n\n  private IMarker addVersionMarker(IFile file, String message, Version version, int severity)\n  {\n    try\n    {\n      String regex;\n      if (file.getFullPath().lastSegment().equals(\"MANIFEST.MF\"))\n      {\n        regex = \"Bundle-Version: *(\\\\d+(\\\\.\\\\d+(\\\\.\\\\d+)?)?)\";\n      }\n      else\n      {\n        regex = \"feature.*?version\\\\s*=\\\\s*[\\\"'](\\\\d+(\\\\.\\\\d+(\\\\.\\\\d+)?)?)\";\n      }\n\n      IMarker marker = Markers.addMarker(file, message, severity, regex);\n      if (severity != IMarker.SEVERITY_INFO)\n      {\n        marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n        marker.setAttribute(Markers.QUICK_FIX_REPLACEMENT, version.toString());\n      }\n\n      return marker;\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n      return null;\n    }\n  }\n\n  private void addRedundancyMarker(IFile file, IElement pluginChild, IElement featureChild)\n  {\n    try\n    {\n      String name = pluginChild.getName();\n      String cause = featureChild != null ? \"feature '\" + featureChild.getName() + \"' already includes it\"\n          : \" because it occurs more than once in this feature\";\n      String msg = \"Plug-in reference '\" + name + \"' is redundant because \" + cause;\n\n      IMarker marker = addFeatureChildMarker(file, Markers.COMPONENT_VERSION_PROBLEM, \"plugin\", name, msg, false, true,\n          null, IMarker.SEVERITY_WARNING);\n      marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n          IVersionBuilderArguments.IGNORE_CONTENT_REDUNDANCY_ARGUMENT);\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n    }\n  }\n\n  private void addIncludeMarker(IFile file, IElement element, int severity, Version version,\n      ComponentReferenceType componentReferenceType)\n  {\n    try\n    {\n      String label;\n      String tag;\n      if (element.getType() == IElement.Type.PLUGIN)\n      {\n        label = \"Plug-in\";\n        tag = \"plugin\";\n      }\n      else\n      {\n        label = \"Feature\";\n        tag = \"includes\";\n      }\n\n      String name = element.getName();\n\n      if (componentReferenceType == ComponentReferenceType.REMOVED)\n      {\n        String msg = label + \" reference '\" + name + \"' has been removed\";\n        IMarker marker = Markers.addMarker(file, msg, severity);\n        marker.setAttribute(Markers.PROBLEM_TYPE, Markers.COMPONENT_VERSION_PROBLEM);\n        marker.setAttribute(Markers.QUICK_FIX_REFERENCE, name);\n      }\n      else\n      {\n        String msg;\n        Version replacementVersion = null;\n        switch (componentReferenceType)\n        {\n        case UNRESOLVED:\n        {\n          if (version == null)\n          {\n            msg = label + \" reference '\" + name + \"' cannot be resolved \";\n          }\n          else\n          {\n            msg = label + \" reference '\" + name + \"' resolves to the different version \" + version;\n            replacementVersion = version;\n          }\n          break;\n        }\n        case ADDED:\n        {\n          msg = label + \" reference '\" + name + \"' has been added with \" + element.getResolvedVersion();\n          break;\n        }\n        case MAJOR_CHANGED:\n        case MINOR_CHANGED:\n        case MICRO_CHANGED:\n        {\n          msg = label + \" reference '\" + name + \"' has been changed from \" + element.getVersion() + \" to \" + version;\n          break;\n        }\n        default:\n        {\n          throw new IllegalStateException(\"This should be unreachable code\");\n        }\n        }\n\n        IMarker marker = addFeatureChildMarker(file, Markers.COMPONENT_VERSION_PROBLEM, tag, name, msg,\n            element.isLicenseFeature(), componentReferenceType == ComponentReferenceType.ADDED, replacementVersion,\n            severity);\n        if (severity == IMarker.SEVERITY_ERROR)\n        {\n          marker.setAttribute(Markers.QUICK_FIX_CONFIGURE_OPTION,\n              IVersionBuilderArguments.IGNORE_CONTENT_CHANGES_ARGUMENT);\n        }\n        else\n        {\n          marker.setAttribute(Markers.QUICK_FIX_REFERENCE, name);\n        }\n      }\n    }\n    catch (Exception ex)\n    {\n      Activator.log(ex);\n    }\n  }\n\n  private IMarker addFeatureChildMarker(IFile file, String problemType, String tag, String name, String msg,\n      boolean isLicense, boolean hasQuickFix, Version version, int severity) throws CoreException, IOException\n  {\n    String regex = isLicense ? \"\\\\s+.*?license-feature-version\\\\s*=\\\\s*[\\\"']([^\\\"']*)[\\\"']\"\n        : version != null ? \"[ \\\\t\\\\x0B\\\\f]*<\" + tag + \"\\\\s+[^<]*id\\\\s*=\\\\s*[\\\"']\" + name.replace(\".\", \"\\\\.\")\n            + \"[\\\"'].*?version\\\\s*=\\\\s*[\\\"']([^\\\"']*)[\\\"'].*?/>([ \\\\t\\\\x0B\\\\f]*[\\\\n\\\\r])*\" : \"[ \\\\t\\\\x0B\\\\f]*<\" + tag\n            + \"\\\\s+[^<]*id\\\\s*=\\\\s*[\\\"'](\" + name.replace(\".\", \"\\\\.\") + \")[\\\"'].*?/>([ \\\\t\\\\x0B\\\\f]*[\\\\n\\\\r])*\";\n    IMarker marker = Markers.addMarker(file, msg, severity, regex);\n    marker.setAttribute(Markers.PROBLEM_TYPE, problemType);\n    if (version != null)\n    {\n      marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n      marker.setAttribute(Markers.QUICK_FIX_REPLACEMENT, version.toString());\n      marker.setAttribute(Markers.QUICK_FIX_ALTERNATIVE_REPLACEMENT, \"0.0.0\");\n    }\n    else if (hasQuickFix)\n    {\n      marker.setAttribute(Markers.QUICK_FIX_PATTERN, regex);\n    }\n\n    return marker;\n  }\n\n  \n  private static enum ComponentReferenceType\n  {\n    UNRESOLVED, UNCHANGED, MICRO_CHANGED, MINOR_CHANGED, ADDED, MAJOR_CHANGED, REMOVED\n  }\n\n  private static class Problem\n  {\n    private IElement element;\n\n    private int severity;\n\n    private ComponentReferenceType componentReferenceType;\n\n    private Version version;\n\n    public Problem(IElement element, int severity, ComponentReferenceType componentReferenceType, Version version)\n    {\n      this.element = element;\n      this.severity = severity;\n      this.componentReferenceType = componentReferenceType;\n      this.version = version;\n    }\n\n    public IElement getElement()\n    {\n      return element;\n    }\n\n    public int getSeverity()\n    {\n      return severity;\n    }\n\n    public ComponentReferenceType getComponentReferenceType()\n    {\n      return componentReferenceType;\n    }\n\n    public Version getVersion()\n    {\n      return version;\n    }\n  }\n}",
+    "variant": "clean",
+    "timestamp": "2025-12-29T19:36:05.507478"
+  },
+  "prediction": {
+    "predicted_pattern": "Builder",
+    "confidence": 0.9705180525779724,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0006304326234385371,
+      "Adapter": 0.0017078917007893324,
+      "Builder": 0.9705180525779724,
+      "Decorator": 0.0008242223411798477,
+      "Facade": 0.01667010970413685,
+      "FactoryMethod": 0.0014136030804365873,
+      "Memento": 0.000698730000294745,
+      "None": 0.0016897934256121516,
+      "Observer": 0.0005640021990984678,
+      "Prototype": 0.0007318797870539129,
+      "Proxy": 0.0020964238792657852,
+      "Singleton": 0.0008503328426741064,
+      "Visitor": 0.0016045229276642203
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "internal",
+      "version",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "IE",
+      "lement",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "IE",
+      "lement",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "IE",
+      "lement",
+      "Res",
+      "olver",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "I",
+      "Release",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "I",
+      "Release",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "Mark",
+      "ers",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "Version",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "c",
+      "do",
+      "rel",
+      "eng",
+      "version",
+      "Version",
+      "Valid",
+      "ator",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IC",
+      "omm",
+      "and",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IM",
+      "ark",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Change",
+      "Event",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Change",
+      "Listener",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Delta",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Incre",
+      "mental",
+      "Project",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Resources",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IP",
+      "ath",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Null",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Path",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "os",
+      "gi",
+      "service",
+      "res",
+      "olver",
+      "B",
+      "undle",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "os",
+      "gi",
+      "service",
+      "res",
+      "olver",
+      "B",
+      "undle",
+      "Spec",
+      "ification",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "os",
+      "gi",
+      "service",
+      "res",
+      "olver",
+      "Export",
+      "Package",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "os",
+      "gi",
+      "service",
+      "res",
+      "olver",
+      "Import",
+      "Package",
+      "Spec",
+      "ification"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipseemfcdorelenginternalversion",
+        "type": "identifier",
+        "shap_value": 1.8078434065355544
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "orgeclipseemfcdorelengversionIElement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "orgeclipseemfcdorelengversionIElementType",
+        "type": "identifier",
+        "shap_value": 0.16209946178624615
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgeclipseemfcdorelengversionIElementResolver",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipseemfcdorelengversionIRelease",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipseemfcdorelengversionIReleaseManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipseemfcdorelengversionMarkers",
+        "type": "identifier",
+        "shap_value": -0.09459829633668201
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipseemfcdorelengversionVersionUtil",
+        "type": "identifier",
+        "shap_value": 0.6139264434607854
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipseemfcdorelengversionVersionValidator",
+        "type": "identifier",
+        "shap_value": 0.3325050558403591
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecoreresourcesICommand",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecoreresourcesIMarker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecoreresourcesIProject",
+        "type": "identifier",
+        "shap_value": 0.13964645751264376
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreresourcesIProjectDescription",
+        "type": "identifier",
+        "shap_value": 0.015483787656461401
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecoreresourcesIResourceChangeEvent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecoreresourcesIResourceChangeListener",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecoreresourcesIResourceDelta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecoreresourcesResourcesPlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsecoreruntimeNullProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsecoreruntimePath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipseosgiserviceresolverBundleDescription",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipseosgiserviceresolverBundleSpecification",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipseosgiserviceresolverExportPackageDescription",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipseosgiserviceresolverImportPackageSpecification",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelenginternalversion",
+        "identifier",
+        1.8078434065355544
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionIElement",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionIElementType",
+        "identifier",
+        0.16209946178624615
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionIElementResolver",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionIRelease",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionIReleaseManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionMarkers",
+        "identifier",
+        -0.09459829633668201
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionVersionUtil",
+        "identifier",
+        0.6139264434607854
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcdorelengversionVersionValidator",
+        "identifier",
+        0.3325050558403591
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesICommand",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIMarker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProject",
+        "identifier",
+        0.13964645751264376
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProjectDescription",
+        "identifier",
+        0.015483787656461401
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceChangeEvent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceChangeListener",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceDelta",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesResourcesPlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeNullProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimePath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseosgiserviceresolverBundleDescription",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseosgiserviceresolverBundleSpecification",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseosgiserviceresolverExportPackageDescription",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseosgiserviceresolverImportPackageSpecification",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.976906316455368,
+    "syntax_shap_sum": 0.0,
+    "identifier_count": 29,
+    "syntax_count": 29,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56
+    ],
+    "predicted_pattern": "Builder",
+    "true_pattern": "Builder",
+    "correct": true,
+    "confidence": 0.9705180525779724
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": true
+  }
+}

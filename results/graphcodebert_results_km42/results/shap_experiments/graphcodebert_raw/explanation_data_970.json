@@ -1,0 +1,2517 @@
+{
+  "sample_index": 970,
+  "sample_metadata": {
+    "original_text": "/*\n * $HeadURL: http://svn.apache.org/repos/asf/httpcomponents/httpcore/trunk/module-main/src/examples/org/apache/http/examples/ElementalHttpServer.java $\n * $Revision: 702589 $\n * $Date: 2008-10-07 21:13:28 +0200 (Tue, 07 Oct 2008) $\n *\n * ====================================================================\n * Licensed to the Apache Software Foundation (ASF) under one\n * or more contributor license agreements.  See the NOTICE file\n * distributed with this work for additional information\n * regarding copyright ownership.  The ASF licenses this file\n * to you under the Apache License, Version 2.0 (the\n * \"License\"); you may not use this file except in compliance\n * with the License.  You may obtain a copy of the License at\n *\n *   http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing,\n * software distributed under the License is distributed on an\n * \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY\n * KIND, either express or implied.  See the License for the\n * specific language governing permissions and limitations\n * under the License.\n * ====================================================================\n *\n * This software consists of voluntary contributions made by many\n * individuals on behalf of the Apache Software Foundation.  For more\n * information on the Apache Software Foundation, please see\n * <http://www.apache.org/>.\n *\n */\n\npackage org.apache.http.examples;\n\nimport java.io.IOException;\nimport java.io.InterruptedIOException;\nimport java.net.ServerSocket;\nimport java.net.Socket;\n\nimport org.apache.http.ConnectionClosedException;\nimport org.apache.http.ConnectionReuseStrategy;\nimport org.apache.http.HttpClientConnection;\nimport org.apache.http.HttpException;\nimport org.apache.http.HttpHost;\nimport org.apache.http.HttpRequest;\nimport org.apache.http.HttpResponse;\nimport org.apache.http.HttpServerConnection;\nimport org.apache.http.impl.DefaultConnectionReuseStrategy;\nimport org.apache.http.impl.DefaultHttpClientConnection;\nimport org.apache.http.impl.DefaultHttpResponseFactory;\nimport org.apache.http.impl.DefaultHttpServerConnection;\nimport org.apache.http.params.BasicHttpParams;\nimport org.apache.http.params.CoreConnectionPNames;\nimport org.apache.http.params.CoreProtocolPNames;\nimport org.apache.http.params.HttpParams;\nimport org.apache.http.protocol.BasicHttpContext;\nimport org.apache.http.protocol.BasicHttpProcessor;\nimport org.apache.http.protocol.ExecutionContext;\nimport org.apache.http.protocol.HTTP;\nimport org.apache.http.protocol.HttpContext;\nimport org.apache.http.protocol.HttpProcessor;\nimport org.apache.http.protocol.HttpRequestExecutor;\nimport org.apache.http.protocol.HttpRequestHandler;\nimport org.apache.http.protocol.HttpRequestHandlerRegistry;\nimport org.apache.http.protocol.HttpService;\nimport org.apache.http.protocol.RequestConnControl;\nimport org.apache.http.protocol.RequestContent;\nimport org.apache.http.protocol.RequestExpectContinue;\nimport org.apache.http.protocol.RequestTargetHost;\nimport org.apache.http.protocol.RequestUserAgent;\nimport org.apache.http.protocol.ResponseConnControl;\nimport org.apache.http.protocol.ResponseContent;\nimport org.apache.http.protocol.ResponseDate;\nimport org.apache.http.protocol.ResponseServer;\n\n/**\n * Rudimentary HTTP/1.1 reverse proxy.\n * <p>\n * Please note the purpose of this application is demonstrate the usage of HttpCore APIs.\n * It is NOT intended to demonstrate the most efficient way of building an HTTP reverse proxy. \n * \n *\n * @version $Revision: $\n */\npublic class ElementalReverseProxy {\n\n    private static final String HTTP_IN_CONN = \"http.proxy.in-conn\";\n    private static final String HTTP_OUT_CONN = \"http.proxy.out-conn\";\n    private static final String HTTP_CONN_KEEPALIVE = \"http.proxy.conn-keepalive\";\n    \n    public static void main(String[] args) throws Exception {\n        if (args.length < 1) {\n            System.err.println(\"Please specified target hostname and port\");\n            System.exit(1);\n        }\n        String hostname = args[0];\n        int port = 80;\n        if (args.length > 1) {\n            port = Integer.parseInt(args[1]);\n        }\n        HttpHost target = new HttpHost(hostname, port);\n        \n        Thread t = new RequestListenerThread(8888, target);\n        t.setDaemon(false);\n        t.start();\n    }\n    \n    static class ProxyHandler implements HttpRequestHandler  {\n        \n        private final HttpHost target;\n        private final HttpProcessor httpproc;\n        private final HttpRequestExecutor httpexecutor;\n        private final ConnectionReuseStrategy connStrategy;\n        \n        public ProxyHandler(\n                final HttpHost target,\n                final HttpProcessor httpproc,\n                final HttpRequestExecutor httpexecutor) {\n            super();\n            this.target = target;\n            this.httpproc = httpproc;\n            this.httpexecutor = httpexecutor;\n            this.connStrategy = new DefaultConnectionReuseStrategy();\n        }\n        \n        public void handle(\n                final HttpRequest request, \n                final HttpResponse response,\n                final HttpContext context) throws HttpException, IOException {\n            \n            HttpClientConnection conn = (HttpClientConnection) context.getAttribute(\n                    HTTP_OUT_CONN);\n\n            context.setAttribute(ExecutionContext.HTTP_CONNECTION, conn);\n            context.setAttribute(ExecutionContext.HTTP_TARGET_HOST, this.target);\n\n            System.out.println(\">> Request URI: \" + request.getRequestLine().getUri());\n\n            // Remove hop-by-hop headers\n            request.removeHeaders(HTTP.CONTENT_LEN);\n            request.removeHeaders(HTTP.TRANSFER_ENCODING);\n            request.removeHeaders(HTTP.CONN_DIRECTIVE);\n            request.removeHeaders(\"Keep-Alive\");\n            request.removeHeaders(\"Proxy-Authenticate\");\n            request.removeHeaders(\"TE\");\n            request.removeHeaders(\"Trailers\");\n            request.removeHeaders(\"Upgrade\");\n            \n            this.httpexecutor.preProcess(request, this.httpproc, context);\n            HttpResponse targetResponse = this.httpexecutor.execute(request, conn, context);\n            this.httpexecutor.postProcess(response, this.httpproc, context);\n            \n            // Remove hop-by-hop headers\n            targetResponse.removeHeaders(HTTP.CONTENT_LEN);\n            targetResponse.removeHeaders(HTTP.TRANSFER_ENCODING);\n            targetResponse.removeHeaders(HTTP.CONN_DIRECTIVE);\n            targetResponse.removeHeaders(\"Keep-Alive\");\n            targetResponse.removeHeaders(\"TE\");\n            targetResponse.removeHeaders(\"Trailers\");\n            targetResponse.removeHeaders(\"Upgrade\");\n            \n            response.setStatusLine(targetResponse.getStatusLine());\n            response.setHeaders(targetResponse.getAllHeaders());\n            response.setEntity(targetResponse.getEntity());\n            \n            System.out.println(\"<< Response: \" + response.getStatusLine());\n\n            boolean keepalive = this.connStrategy.keepAlive(response, context);\n            context.setAttribute(HTTP_CONN_KEEPALIVE, new Boolean(keepalive));\n        }\n        \n    }\n    \n    static class RequestListenerThread extends Thread {\n\n        private final HttpHost target;\n        private final ServerSocket serversocket;\n        private final HttpParams params; \n        private final HttpService httpService;\n        \n        public RequestListenerThread(int port, final HttpHost target) throws IOException {\n            this.target = target;\n            this.serversocket = new ServerSocket(port);\n            this.params = new BasicHttpParams();\n            this.params\n                .setIntParameter(CoreConnectionPNames.SO_TIMEOUT, 5000)\n                .setIntParameter(CoreConnectionPNames.SOCKET_BUFFER_SIZE, 8 * 1024)\n                .setBooleanParameter(CoreConnectionPNames.STALE_CONNECTION_CHECK, false)\n                .setBooleanParameter(CoreConnectionPNames.TCP_NODELAY, true)\n                .setParameter(CoreProtocolPNames.ORIGIN_SERVER, \"HttpComponents/1.1\");\n\n            // Set up HTTP protocol processor for incoming connections\n            BasicHttpProcessor inhttpproc = new BasicHttpProcessor();\n            inhttpproc.addInterceptor(new ResponseDate());\n            inhttpproc.addInterceptor(new ResponseServer());\n            inhttpproc.addInterceptor(new ResponseContent());\n            inhttpproc.addInterceptor(new ResponseConnControl());\n\n            // Set up HTTP protocol processor for outgoing connections\n            BasicHttpProcessor outhttpproc = new BasicHttpProcessor();\n            outhttpproc.addInterceptor(new RequestContent());\n            outhttpproc.addInterceptor(new RequestTargetHost());\n            outhttpproc.addInterceptor(new RequestConnControl());\n            outhttpproc.addInterceptor(new RequestUserAgent());\n            outhttpproc.addInterceptor(new RequestExpectContinue());\n\n            // Set up outgoing request executor \n            HttpRequestExecutor httpexecutor = new HttpRequestExecutor();\n            \n            // Set up incoming request handler\n            HttpRequestHandlerRegistry reqistry = new HttpRequestHandlerRegistry();\n            reqistry.register(\"*\", new ProxyHandler(\n                    this.target, \n                    outhttpproc, \n                    httpexecutor));\n            \n            // Set up the HTTP service\n            this.httpService = new HttpService(\n                    inhttpproc, \n                    new DefaultConnectionReuseStrategy(), \n                    new DefaultHttpResponseFactory());\n            this.httpService.setParams(this.params);\n            this.httpService.setHandlerResolver(reqistry);\n        }\n        \n        public void run() {\n            System.out.println(\"Listening on port \" + this.serversocket.getLocalPort());\n            while (!Thread.interrupted()) {\n                try {\n                    // Set up incoming HTTP connection\n                    Socket insocket = this.serversocket.accept();\n                    DefaultHttpServerConnection inconn = new DefaultHttpServerConnection();\n                    System.out.println(\"Incoming connection from \" + insocket.getInetAddress());\n                    inconn.bind(insocket, this.params);\n\n                    // Set up outgoing HTTP connection\n                    Socket outsocket = new Socket(this.target.getHostName(), this.target.getPort());\n                    DefaultHttpClientConnection outconn = new DefaultHttpClientConnection();\n                    outconn.bind(outsocket, this.params);\n                    System.out.println(\"Outgoing connection to \" + outsocket.getInetAddress());\n                    \n                    // Start worker thread\n                    Thread t = new ProxyThread(this.httpService, inconn, outconn);\n                    t.setDaemon(true);\n                    t.start();\n                } catch (InterruptedIOException ex) {\n                    break;\n                } catch (IOException e) {\n                    System.err.println(\"I/O error initialising connection thread: \" \n                            + e.getMessage());\n                    break;\n                }\n            }\n        }\n    }\n    \n    static class ProxyThread extends Thread {\n\n        private final HttpService httpservice;\n        private final HttpServerConnection inconn;\n        private final HttpClientConnection outconn;\n        \n        public ProxyThread(\n                final HttpService httpservice, \n                final HttpServerConnection inconn,\n                final HttpClientConnection outconn) {\n            super();\n            this.httpservice = httpservice;\n            this.inconn = inconn;\n            this.outconn = outconn;\n        }\n        \n        public void run() {\n            System.out.println(\"New connection thread\");\n            HttpContext context = new BasicHttpContext(null);\n            \n            // Bind connection objects to the execution context\n            context.setAttribute(HTTP_IN_CONN, this.inconn);\n            context.setAttribute(HTTP_OUT_CONN, this.outconn);\n            \n            try {\n                while (!Thread.interrupted()) {\n                    if (!this.inconn.isOpen()) {\n                        this.outconn.close();\n                        break;\n                    }\n                    \n                    this.httpservice.handleRequest(this.inconn, context);\n                    \n                    Boolean keepalive = (Boolean) context.getAttribute(HTTP_CONN_KEEPALIVE);\n                    if (!Boolean.TRUE.equals(keepalive)) {\n                        this.outconn.close();\n                        this.inconn.close();\n                        break;\n                    }\n                }\n            } catch (ConnectionClosedException ex) {\n                System.err.println(\"Client closed connection\");\n            } catch (IOException ex) {\n                System.err.println(\"I/O error: \" + ex.getMessage());\n            } catch (HttpException ex) {\n                System.err.println(\"Unrecoverable HTTP protocol violation: \" + ex.getMessage());\n            } finally {\n                try {\n                    this.inconn.shutdown();\n                } catch (IOException ignore) {}\n                try {\n                    this.outconn.shutdown();\n                } catch (IOException ignore) {}\n            }\n        }\n\n    }\n    \n}\n",
+    "variant": "raw",
+    "timestamp": "2025-12-29T16:46:39.177200"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.924518883228302,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.003639396745711565,
+      "Adapter": 0.00201466609723866,
+      "Builder": 0.0047792429104447365,
+      "Decorator": 0.0016361860325559974,
+      "Facade": 0.008590688928961754,
+      "FactoryMethod": 0.000584238616283983,
+      "Memento": 0.002684233011677861,
+      "None": 0.0340597927570343,
+      "Observer": 0.004098258912563324,
+      "Prototype": 0.006788564845919609,
+      "Proxy": 0.924518883228302,
+      "Singleton": 0.003129071556031704,
+      "Visitor": 0.0034768737386912107
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "Head",
+      "URL",
+      "Ġhttp",
+      "sv",
+      "n",
+      "apache",
+      "org",
+      "re",
+      "pos",
+      "as",
+      "f",
+      "http",
+      "comp",
+      "onents",
+      "http",
+      "core",
+      "tr",
+      "unk",
+      "module",
+      "main",
+      "src",
+      "ex",
+      "amples",
+      "org",
+      "apache",
+      "http",
+      "ex",
+      "amples",
+      "Element",
+      "al",
+      "Http",
+      "Server",
+      "java",
+      "Ċ",
+      "Rev",
+      "ision",
+      "Ġ70",
+      "25",
+      "89",
+      "Ċ",
+      "Date",
+      "Ġ2008",
+      "10",
+      "07",
+      "Ġ21",
+      "13",
+      "28",
+      "0200",
+      "Tue",
+      "Ġ07",
+      "ĠOct",
+      "Ġ2008",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠLicensed",
+      "Ġto",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "AS",
+      "F",
+      "Ġunder",
+      "Ġone",
+      "Ċ",
+      "Ġor",
+      "Ġmore",
+      "Ġcontributor",
+      "Ġlicense",
+      "Ġagreements",
+      "ĠSee",
+      "Ġthe",
+      "ĠNOTICE",
+      "Ġfile",
+      "Ċ",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġadditional",
+      "Ġinformation",
+      "Ċ",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "ĠThe",
+      "ĠAS",
+      "F",
+      "Ġlicenses",
+      "Ġthis",
+      "Ġfile",
+      "Ċ",
+      "Ġto",
+      "Ġyou",
+      "Ġunder",
+      "Ġthe",
+      "ĠApache",
+      "ĠLicense",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "Ċ",
+      "License",
+      "Ġyou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ġcompliance",
+      "Ċ",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "ĠYou",
+      "Ġmay",
+      "Ġobtain",
+      "Ġa",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġat",
+      "Ċ",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "apache",
+      "org",
+      "lic",
+      "enses",
+      "L",
+      "IC",
+      "ENSE",
+      "2",
+      "0",
+      "Ċ",
+      "Ċ",
+      "ĠUnless",
+      "Ġrequired",
+      "Ġby",
+      "Ġapplicable",
+      "Ġlaw",
+      "Ġor",
+      "Ġagreed",
+      "Ġto",
+      "Ġin",
+      "Ġwriting",
+      "Ċ",
+      "Ġsoftware",
+      "Ġdistributed",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġdistributed",
+      "Ġon",
+      "Ġan",
+      "Ċ",
+      "AS",
+      "ĠIS",
+      "ĠBAS",
+      "IS",
+      "ĠWITHOUT",
+      "ĠWARRANT",
+      "IES",
+      "ĠOR",
+      "ĠCON",
+      "DIT",
+      "IONS",
+      "ĠOF",
+      "ĠANY",
+      "Ċ",
+      "ĠK",
+      "IND",
+      "Ġeither",
+      "Ġexpress",
+      "Ġor",
+      "Ġimplied",
+      "ĠSee",
+      "Ġthe",
+      "ĠLicense",
+      "Ġfor",
+      "Ġthe",
+      "Ċ",
+      "Ġspecific",
+      "Ġlanguage",
+      "Ġgoverning",
+      "Ġpermissions",
+      "Ġand",
+      "Ġlimitations",
+      "Ċ",
+      "Ġunder",
+      "Ġthe",
+      "ĠLicense",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠThis",
+      "Ġsoftware",
+      "Ġconsists",
+      "Ġof",
+      "Ġvoluntary",
+      "Ġcontributions",
+      "Ġmade",
+      "Ġby",
+      "Ġmany",
+      "Ċ",
+      "Ġindividuals",
+      "Ġon",
+      "Ġbehalf",
+      "Ġof",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "ĠFor",
+      "Ġmore",
+      "Ċ",
+      "Ġinformation",
+      "Ġon",
+      "Ġthe",
+      "ĠApache",
+      "ĠSoftware",
+      "ĠFoundation",
+      "Ġplease",
+      "Ġsee",
+      "Ċ",
+      "http",
+      "www",
+      "apache",
+      "org",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "apache",
+      "http",
+      "ex",
+      "amples",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Inter",
+      "rupted",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Server",
+      "Socket",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Socket",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Connection",
+      "Cl",
+      "osed",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Connection",
+      "Re",
+      "use",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Client",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Host",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Response",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Server",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Connection",
+      "Re",
+      "use",
+      "Str",
+      "ategy",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "HeadURL",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "httpsvnapacheorgreposasfhttpcomponentshttpcoretrunkmodulemainsrcexamplesorgapachehttpexamplesElementalHttpServerjava",
+        "type": "identifier",
+        "shap_value": 4.7005238084472785
+      },
+      {
+        "index": 2,
+        "token": "Revision",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "702589",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Date",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "20081007",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "2113280200Tue",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "07",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "Oct",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "2008",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "Licensed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "FoundationASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "one",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "contributor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "license",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "agreements",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "NOTICE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 1.1529398591627065
+      },
+      {
+        "index": 28,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "additional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "ASF",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "licenses",
+        "type": "identifier",
+        "shap_value": 0.780552924235972
+      },
+      {
+        "index": 40,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "20the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "obtain",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "httpwwwapacheorglicensesLICENSE20",
+        "type": "identifier",
+        "shap_value": 2.3528882425728113
+      },
+      {
+        "index": 73,
+        "token": "Unless",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "required",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "applicable",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "law",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "agreed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "writing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.030157193426438425
+      },
+      {
+        "index": 86,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "AS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "BASIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "WITHOUT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "WARRANTIES",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "OR",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "CONDITIONS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "OF",
+        "type": "identifier",
+        "shap_value": 4.766872787125954
+      },
+      {
+        "index": 100,
+        "token": "ANY",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "KIND",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "either",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "express",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "or",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "implied",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "specific",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "language",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "governing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "permissions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "limitations",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "consists",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "voluntary",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "contributions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": -5.138056138728262
+      },
+      {
+        "index": 127,
+        "token": "by",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "many",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "individuals",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "behalf",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "Foundation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "For",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "more",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "Apache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": -1.3346823242265438
+      },
+      {
+        "index": 144,
+        "token": "Foundation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "please",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "see",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "httpwwwapacheorg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "orgapachehttpexamples",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "javaioInterruptedIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "javanetServerSocket",
+        "type": "syntax",
+        "shap_value": -0.6348534794827191
+      },
+      {
+        "index": 156,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "javanetSocket",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "orgapachehttpConnectionClosedException",
+        "type": "identifier",
+        "shap_value": 7.447438705388579
+      },
+      {
+        "index": 160,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "orgapachehttpConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": -0.22920604708420758
+      },
+      {
+        "index": 162,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "orgapachehttpHttpClientConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "orgapachehttpHttpException",
+        "type": "identifier",
+        "shap_value": -1.2533793300781264
+      },
+      {
+        "index": 166,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "orgapachehttpHttpHost",
+        "type": "identifier",
+        "shap_value": -2.242025528108529
+      },
+      {
+        "index": 168,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 169,
+        "token": "orgapachehttpHttpRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "orgapachehttpHttpResponse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 173,
+        "token": "orgapachehttpHttpServerConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "HeadURL",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpsvnapacheorgreposasfhttpcomponentshttpcoretrunkmodulemainsrcexamplesorgapachehttpexamplesElementalHttpServerjava",
+        "identifier",
+        4.7005238084472785
+      ],
+      [
+        "Revision",
+        "identifier",
+        0.0
+      ],
+      [
+        "702589",
+        "identifier",
+        0.0
+      ],
+      [
+        "Date",
+        "identifier",
+        0.0
+      ],
+      [
+        "20081007",
+        "identifier",
+        0.0
+      ],
+      [
+        "2113280200Tue",
+        "identifier",
+        0.0
+      ],
+      [
+        "07",
+        "identifier",
+        0.0
+      ],
+      [
+        "Oct",
+        "identifier",
+        0.0
+      ],
+      [
+        "2008",
+        "identifier",
+        0.0
+      ],
+      [
+        "Licensed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "FoundationASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "one",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributor",
+        "identifier",
+        0.0
+      ],
+      [
+        "license",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreements",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "NOTICE",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        1.1529398591627065
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "additional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "ASF",
+        "identifier",
+        0.0
+      ],
+      [
+        "licenses",
+        "identifier",
+        0.780552924235972
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtain",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorglicensesLICENSE20",
+        "identifier",
+        2.3528882425728113
+      ],
+      [
+        "Unless",
+        "identifier",
+        0.0
+      ],
+      [
+        "required",
+        "identifier",
+        0.0
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "applicable",
+        "identifier",
+        0.0
+      ],
+      [
+        "law",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "agreed",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "writing",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.030157193426438425
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.0
+      ],
+      [
+        "AS",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "BASIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "WITHOUT",
+        "identifier",
+        0.0
+      ],
+      [
+        "WARRANTIES",
+        "identifier",
+        0.0
+      ],
+      [
+        "OR",
+        "identifier",
+        0.0
+      ],
+      [
+        "CONDITIONS",
+        "identifier",
+        0.0
+      ],
+      [
+        "OF",
+        "identifier",
+        4.766872787125954
+      ],
+      [
+        "ANY",
+        "identifier",
+        0.0
+      ],
+      [
+        "KIND",
+        "identifier",
+        0.0
+      ],
+      [
+        "either",
+        "identifier",
+        0.0
+      ],
+      [
+        "express",
+        "identifier",
+        0.0
+      ],
+      [
+        "or",
+        "identifier",
+        0.0
+      ],
+      [
+        "implied",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "specific",
+        "identifier",
+        0.0
+      ],
+      [
+        "language",
+        "identifier",
+        0.0
+      ],
+      [
+        "governing",
+        "identifier",
+        0.0
+      ],
+      [
+        "permissions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "limitations",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "software",
+        "identifier",
+        0.0
+      ],
+      [
+        "consists",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "voluntary",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributions",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        -5.138056138728262
+      ],
+      [
+        "by",
+        "identifier",
+        0.0
+      ],
+      [
+        "many",
+        "identifier",
+        0.0
+      ],
+      [
+        "individuals",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "behalf",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.0
+      ],
+      [
+        "Foundation",
+        "identifier",
+        0.0
+      ],
+      [
+        "For",
+        "syntax",
+        0.0
+      ],
+      [
+        "more",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Apache",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        -1.3346823242265438
+      ],
+      [
+        "Foundation",
+        "identifier",
+        0.0
+      ],
+      [
+        "please",
+        "identifier",
+        0.0
+      ],
+      [
+        "see",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwwapacheorg",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpexamples",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioInterruptedIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetServerSocket",
+        "syntax",
+        -0.6348534794827191
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetSocket",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpConnectionClosedException",
+        "identifier",
+        7.447438705388579
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpConnectionReuseStrategy",
+        "identifier",
+        -0.22920604708420758
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpClientConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpException",
+        "identifier",
+        -1.2533793300781264
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpHost",
+        "identifier",
+        -2.242025528108529
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpResponse",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpServerConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 11.03402415213407,
+    "syntax_shap_sum": -0.6348534794827191,
+    "identifier_count": 155,
+    "syntax_count": 21,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      149,
+      159,
+      161,
+      163,
+      165,
+      167,
+      169,
+      171,
+      173,
+      175
+    ],
+    "syntax_indices": [
+      31,
+      109,
+      137,
+      148,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      160,
+      162,
+      164,
+      166,
+      168,
+      170,
+      172,
+      174
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.924518883228302
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

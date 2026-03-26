@@ -1,0 +1,1893 @@
+{
+  "sample_index": 305,
+  "sample_metadata": {
+    "original_text": "package ccw.builder;\n\nimport java.util.ArrayList;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\n\nimport org.eclipse.core.resources.IFile;\nimport org.eclipse.core.resources.IFolder;\nimport org.eclipse.core.resources.IProject;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.IResourceDelta;\nimport org.eclipse.core.resources.IncrementalProjectBuilder;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.NullProgressMonitor;\nimport org.eclipse.core.runtime.SubProgressMonitor;\nimport org.eclipse.jdt.core.IClasspathEntry;\nimport org.eclipse.jdt.core.IJavaProject;\nimport org.eclipse.jdt.core.JavaCore;\n\nimport ccw.CCWPlugin;\nimport ccw.launching.ClojureLaunchDelegate;\nimport ccw.repl.REPLView;\n\n/*\n * gaetan.morice:\n * \"\n * Note that this code is just a prototype and there is still lots of problems to fix. Among then :\n * Incremental build : I only implement full build.\n *  Synchronization with JDT build : as clojure and java files could depend on each others, the two builders\n *  need to be launch several time to resolve all the dependencies. \n */\npublic class ClojureBuilder extends IncrementalProjectBuilder {\n\tpublic static final String CLOJURE_COMPILER_PROBLEM_MARKER_TYPE = \"ccw.markers.problemmarkers.compilation\";\n    \n    static public final String BUILDER_ID = \"ccw.builder\";\n    \n    @SuppressWarnings(\"unchecked\")\n    @Override\n    protected IProject[] build(int kind, Map args, IProgressMonitor monitor)\n            throws CoreException {\n//    \tSystem.out.println(\"clojure build required\");\n    \tif (getProject()==null) {\n    \t\treturn null;\n    \t}\n    \t\n    \tif (kind == AUTO_BUILD || kind == INCREMENTAL_BUILD) {\n\t    \tif (onlyClassesOrOutputFolderRelatedDelta() && !onlyProjectTouched() ) {\n//\t    \t\tSystem.out.println(\"nothing to build (onlyClassesOrOutputFolderRelatedDelta()=\" + onlyClassesOrOutputFolderRelatedDelta()\n//\t    \t\t\t\t+ \", !onlyProjectTouched()=\" + !onlyProjectTouched());\n\t    \t\treturn null;\n\t    \t}\n    \t}\n    \t\n    \tfullBuild(getProject(), monitor);\n        return null;\n    }\n    \n    /** Only project touch is treated similarly to a full build request */\n    private boolean onlyProjectTouched() {\n        IResourceDelta delta = getDelta(getProject());\n        return delta.getResource().equals(getProject()) && delta.getAffectedChildren().length == 0;\n    }\n    \n    private boolean onlyClassesOrOutputFolderRelatedDelta() throws CoreException {\n    \tif (getDelta(getProject()) == null) {\n    \t\treturn false;\n    \t}\n    \t\n    \tList<IPath> folders = new ArrayList<IPath>();\n    \tfolders.add(getClassesFolder(getProject()).getFullPath());\n\t\tfor (IFolder outputPath: getSrcFolders(getProject()).values()) {\n\t\t\tfolders.add(outputPath.getFullPath());\n\t\t}\n        folders.add(getProject().getFolder(\".settings\").getFullPath());\n\t\t\n\t\tdelta_loop: for (IResourceDelta d: getDelta(getProject()).getAffectedChildren()) {\n\t\t\tfor (IPath folder: folders) {\n\t\t\t\tif (folder.isPrefixOf(d.getFullPath())) {\n\t\t\t\t\tcontinue delta_loop;\n\t\t\t\t}\n\t\t\t}\n//\t\t\tSystem.out.println(\"affected children for build:\" + d.getFullPath());\n\t\t\treturn false;\n\t\t}\n\t\treturn true;\n\t}\n\t\n\n    protected void incrementalBuild(IResourceDelta delta, IProgressMonitor monitor) {\n        // TODO Auto-generated method stub\n        \n    }\n\n    public static void fullBuild(IProject project, IProgressMonitor monitor) throws CoreException{\n        \n        if(monitor == null) {\n            monitor = new NullProgressMonitor();\n        }\n\n        createClassesFolder(project, new SubProgressMonitor(monitor, 0));\n        \n        // Issue #203 is probably related to the following way of getting a REPLView.\n        // A race condition between the builder and the Eclipse machinery creating the views, etc.\n        // We will probably have to refactor stuff to separate things a little bit more, but for the time\n        // being, as an experiment and hopefully a temporary patch for the problem, I'll just add a little bit\n        // delay in the build:\n        \n        // TODO see if we can do something more clever than having to use the UI thread and get a View object ...\n        REPLView repl = CCWPlugin.getDefault().getProjectREPL(project);\n        if (repl == null) {\n        \t// Another chance, to fight with a hack, temporarily at least, the race condition\n        \ttry {\n    \t\t\tThread.sleep(500);\n    \t\t} catch (InterruptedException e) {\n    \t\t\te.printStackTrace();\n    \t\t}\n    \t\trepl = CCWPlugin.getDefault().getProjectREPL(project);\n        }\n        if (repl == null || repl.isDisposed() || !ClojureLaunchDelegate.isAutoReloadEnabled(repl.getLaunch())) {\n//        \tSystem.out.println(\"REPL not found, or disposed, or autoReloadEnabled not found on launch configuration\");\n        \treturn;\n        }\n        \n        deleteMarkers(project);\n        \n        \n        ClojureVisitor visitor = new ClojureVisitor(repl.getToolingConnection());\n        visitor.visit(getSrcFolders(project));\n        \n        getClassesFolder(project).refreshLocal(IResource.DEPTH_INFINITE, new SubProgressMonitor(monitor, 0));\n    }\n    \n    private static IFolder getClassesFolder(IProject project) {\n    \treturn project.getFolder(\"classes\");\n    }\n\n    private static Map<IFolder, IFolder> getSrcFolders(IProject project) throws CoreException {\n        Map<IFolder, IFolder> srcFolders = new HashMap<IFolder, IFolder>();\n        \n        IJavaProject jProject = JavaCore.create(project);\n        IClasspathEntry[] entries = jProject.getResolvedClasspath(true);\n        IPath defaultOutputFolder = jProject.getOutputLocation();\n        for(IClasspathEntry entry : entries){\n            switch (entry.getEntryKind()) {\n            case IClasspathEntry.CPE_SOURCE:\n                IFolder folder = project.getWorkspace().getRoot().getFolder(entry.getPath());\n                IFolder outputFolder = project.getWorkspace().getRoot().getFolder(\n                \t\t(entry.getOutputLocation()==null) ? defaultOutputFolder : entry.getOutputLocation());\n                if (folder.exists())\n                \tsrcFolders.put(folder, outputFolder);\n                break;\n            case IClasspathEntry.CPE_LIBRARY:\n                break;\n            case IClasspathEntry.CPE_PROJECT:\n            \t// TODO should compile here ?\n                break;\n            case IClasspathEntry.CPE_CONTAINER:\n            case IClasspathEntry.CPE_VARIABLE:\n            \t// Impossible cases, since entries are resolved\n            default:\n                break;\n            }\n        }\n        return srcFolders;\n    }\n    \n    private static void createClassesFolder(IProject project, IProgressMonitor monitor) throws CoreException {\n    \tif (!getClassesFolder(project).exists()) {\n    \t\tgetClassesFolder(project).create(true, true, monitor);\n    \t}\n    }\n    \n    @Override\n    protected void clean(IProgressMonitor monitor) throws CoreException {\n    \tif (monitor==null) {\n    \t\tmonitor = new NullProgressMonitor();\n    \t}\n    \t\n    \ttry {\n    \t\tgetClassesFolder(getProject()).delete(true, new SubProgressMonitor(monitor, 0));\n    \t\tcreateClassesFolder(getProject(), new SubProgressMonitor(monitor, 0));\n\t        getClassesFolder(getProject()).refreshLocal(IResource.DEPTH_INFINITE, new SubProgressMonitor(monitor, 0));\n\t        getClassesFolder(getProject()).setDerived(true); //, monitor); removed monitor argument, probably a 3.5/3.6 only stuff\n    \t} catch (CoreException e) {\n    \t\tCCWPlugin.logError(\"Unable to correctly clean classes folder\", e);\n    \t}\n\n        deleteMarkers(getProject());\n    }\n    \n    private static void deleteMarkers(IProject project) throws CoreException {\n        for (IFolder srcFolder: getSrcFolders(project).keySet()) {\n        \tsrcFolder.deleteMarkers(CLOJURE_COMPILER_PROBLEM_MARKER_TYPE, true, IFile.DEPTH_INFINITE);\n        }\n    }\n    \n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-06T07:52:22.887737"
+  },
+  "prediction": {
+    "predicted_pattern": "Adapter",
+    "confidence": 0.22098380327224731,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.018709979951381683,
+      "Adapter": 0.22098380327224731,
+      "Builder": 0.1952328085899353,
+      "Decorator": 0.003960360772907734,
+      "Facade": 0.09026698768138885,
+      "FactoryMethod": 0.06779852509498596,
+      "Memento": 0.0894583985209465,
+      "None": 0.004295268561691046,
+      "Observer": 0.01656603440642357,
+      "Prototype": 0.03140934929251671,
+      "Proxy": 0.1550569087266922,
+      "Singleton": 0.038548544049263,
+      "Visitor": 0.06771297752857208
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġcc",
+      "w",
+      "builder",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Hash",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "ile",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IF",
+      "older",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "IR",
+      "es",
+      "ource",
+      "Delta",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "resources",
+      "Incre",
+      "mental",
+      "Project",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IP",
+      "ath",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Null",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "Sub",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "IC",
+      "lass",
+      "path",
+      "Entry",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "IJ",
+      "ava",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "j",
+      "dt",
+      "core",
+      "Java",
+      "Core",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġcc",
+      "w",
+      "CC",
+      "W",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġcc",
+      "w",
+      "laun",
+      "ching",
+      "Cl",
+      "ojure",
+      "Launch",
+      "De",
+      "legate",
+      "Ċ",
+      "import",
+      "Ġcc",
+      "w",
+      "repl",
+      "RE",
+      "PL",
+      "View",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ġga",
+      "et",
+      "an",
+      "mor",
+      "ice",
+      "Ċ",
+      "Ċ",
+      "ĠNote",
+      "Ġthat",
+      "Ġthis",
+      "Ġcode",
+      "Ġis",
+      "Ġjust",
+      "Ġa",
+      "Ġprototype",
+      "Ġand",
+      "Ġthere",
+      "Ġis",
+      "Ġstill",
+      "Ġlots",
+      "Ġof",
+      "Ġproblems",
+      "Ġto",
+      "Ġfix",
+      "ĠAmong",
+      "Ġthen",
+      "Ċ",
+      "ĠIncre",
+      "mental",
+      "Ġbuild",
+      "ĠI",
+      "Ġonly",
+      "Ġimplement",
+      "Ġfull",
+      "Ġbuild",
+      "Ċ",
+      "ĠSyn",
+      "chron",
+      "ization",
+      "Ġwith",
+      "ĠJ",
+      "DT",
+      "Ġbuild",
+      "Ġas",
+      "Ġcl",
+      "ojure",
+      "Ġand",
+      "Ġjava",
+      "Ġfiles",
+      "Ġcould",
+      "Ġdepend",
+      "Ġon",
+      "Ġeach",
+      "Ġothers",
+      "Ġthe",
+      "Ġtwo",
+      "Ġbuilders",
+      "Ċ",
+      "Ġneed",
+      "Ġto",
+      "Ġbe",
+      "Ġlaunch",
+      "Ġseveral",
+      "Ġtime",
+      "Ġto",
+      "Ġresolve",
+      "Ġall",
+      "Ġthe",
+      "Ġdependencies",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠClojure",
+      "Builder",
+      "Ġextends",
+      "ĠIncre",
+      "mental",
+      "Project",
+      "Builder",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠCL",
+      "O",
+      "J",
+      "URE",
+      "COM",
+      "P",
+      "IL",
+      "ER",
+      "PR",
+      "OB",
+      "LE",
+      "M",
+      "M",
+      "ARK",
+      "ER",
+      "TYPE",
+      "cc",
+      "w",
+      "mark",
+      "ers",
+      "pro",
+      "ble",
+      "mm",
+      "ark",
+      "ers",
+      "comp",
+      "ilation",
+      "Ċ",
+      "Ċ",
+      "Ġstatic",
+      "Ġpublic",
+      "Ġfinal",
+      "ĠString",
+      "ĠBU",
+      "IL",
+      "DER",
+      "ID",
+      "cc",
+      "w",
+      "builder",
+      "Ċ",
+      "Ċ",
+      "Supp",
+      "ress",
+      "W",
+      "arn",
+      "ings",
+      "un",
+      "checked",
+      "Ċ",
+      "Override",
+      "Ċ",
+      "Ġprotected",
+      "ĠI",
+      "Project",
+      "Ġbuild",
+      "int",
+      "Ġkind",
+      "ĠMap",
+      "Ġargs",
+      "ĠI",
+      "Progress",
+      "Monitor",
+      "Ġmonitor",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "ccwbuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecoreresourcesIFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecoreresourcesIFolder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecoreresourcesIProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecoreresourcesIResourceDelta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.03275700632485597
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "type": "identifier",
+        "shap_value": 0.010143319827129287
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecoreruntimeNullProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecoreruntimeSubProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsejdtcoreIClasspathEntry",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsejdtcoreIJavaProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsejdtcoreJavaCore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "ccwCCWPlugin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "ccwlaunchingClojureLaunchDelegate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "ccwreplREPLView",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "gaetanmorice",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "Note",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "code",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "just",
+        "type": "identifier",
+        "shap_value": -0.038614831500357556
+      },
+      {
+        "index": 51,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": -0.08989287186959577
+      },
+      {
+        "index": 52,
+        "token": "prototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "there",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "still",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "lots",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "problems",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "fix",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "Among",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "then",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "Incremental",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "build",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "I",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "only",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "implement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "full",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "build",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "Synchronization",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "JDT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "build",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "clojure",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "java",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "files",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "could",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "depend",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "on",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "each",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "others",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "two",
+        "type": "identifier",
+        "shap_value": 0.06000014696877435
+      },
+      {
+        "index": 87,
+        "token": "builders",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "need",
+        "type": "identifier",
+        "shap_value": 0.03223640273320445
+      },
+      {
+        "index": 89,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "be",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "launch",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "several",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "time",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "resolve",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "all",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "dependencies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": -0.0011579414609369568
+      },
+      {
+        "index": 100,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "ClojureBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "IncrementalProjectBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "CLOJURECOMPILERPROBLEMMARKERTYPEccwmarkersproblemmarkerscompilation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": -0.0011579414609369568
+      },
+      {
+        "index": 111,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "BUILDERIDccwbuilder",
+        "type": "identifier",
+        "shap_value": -0.0011579414609369655
+      },
+      {
+        "index": 114,
+        "token": "SuppressWarningsunchecked",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "IProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "buildint",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "kind",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "Map",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "args",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "IProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "monitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwbuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIFolder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceDelta",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.03275700632485597
+      ],
+      [
+        "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "identifier",
+        0.010143319827129287
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeNullProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeSubProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreIClasspathEntry",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreIJavaProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejdtcoreJavaCore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwCCWPlugin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwlaunchingClojureLaunchDelegate",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "ccwreplREPLView",
+        "identifier",
+        0.0
+      ],
+      [
+        "gaetanmorice",
+        "identifier",
+        0.0
+      ],
+      [
+        "Note",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "code",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "just",
+        "identifier",
+        -0.038614831500357556
+      ],
+      [
+        "a",
+        "identifier",
+        -0.08989287186959577
+      ],
+      [
+        "prototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "there",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "still",
+        "identifier",
+        0.0
+      ],
+      [
+        "lots",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "problems",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "fix",
+        "identifier",
+        0.0
+      ],
+      [
+        "Among",
+        "identifier",
+        0.0
+      ],
+      [
+        "then",
+        "identifier",
+        0.0
+      ],
+      [
+        "Incremental",
+        "identifier",
+        0.0
+      ],
+      [
+        "build",
+        "identifier",
+        0.0
+      ],
+      [
+        "I",
+        "identifier",
+        0.0
+      ],
+      [
+        "only",
+        "identifier",
+        0.0
+      ],
+      [
+        "implement",
+        "identifier",
+        0.0
+      ],
+      [
+        "full",
+        "identifier",
+        0.0
+      ],
+      [
+        "build",
+        "identifier",
+        0.0
+      ],
+      [
+        "Synchronization",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "JDT",
+        "identifier",
+        0.0
+      ],
+      [
+        "build",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "clojure",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "java",
+        "identifier",
+        0.0
+      ],
+      [
+        "files",
+        "identifier",
+        0.0
+      ],
+      [
+        "could",
+        "identifier",
+        0.0
+      ],
+      [
+        "depend",
+        "identifier",
+        0.0
+      ],
+      [
+        "on",
+        "identifier",
+        0.0
+      ],
+      [
+        "each",
+        "identifier",
+        0.0
+      ],
+      [
+        "others",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "two",
+        "identifier",
+        0.06000014696877435
+      ],
+      [
+        "builders",
+        "identifier",
+        0.0
+      ],
+      [
+        "need",
+        "identifier",
+        0.03223640273320445
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "be",
+        "identifier",
+        0.0
+      ],
+      [
+        "launch",
+        "identifier",
+        0.0
+      ],
+      [
+        "several",
+        "identifier",
+        0.0
+      ],
+      [
+        "time",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "resolve",
+        "identifier",
+        0.0
+      ],
+      [
+        "all",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "dependencies",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        -0.0011579414609369568
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "ClojureBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "IncrementalProjectBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "CLOJURECOMPILERPROBLEMMARKERTYPEccwmarkersproblemmarkerscompilation",
+        "identifier",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        -0.0011579414609369568
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BUILDERIDccwbuilder",
+        "identifier",
+        -0.0011579414609369655
+      ],
+      [
+        "SuppressWarningsunchecked",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "IProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "buildint",
+        "identifier",
+        0.0
+      ],
+      [
+        "kind",
+        "identifier",
+        0.0
+      ],
+      [
+        "Map",
+        "identifier",
+        0.0
+      ],
+      [
+        "args",
+        "identifier",
+        0.0
+      ],
+      [
+        "IProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "monitor",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.027285775301782195,
+    "syntax_shap_sum": -0.03507288924672988,
+    "identifier_count": 86,
+    "syntax_count": 38,
+    "vote": "syntax",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      101,
+      103,
+      108,
+      113,
+      114,
+      115,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      99,
+      100,
+      102,
+      104,
+      105,
+      106,
+      107,
+      109,
+      110,
+      111,
+      112,
+      116
+    ],
+    "predicted_pattern": "Adapter",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.22098380327224731
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

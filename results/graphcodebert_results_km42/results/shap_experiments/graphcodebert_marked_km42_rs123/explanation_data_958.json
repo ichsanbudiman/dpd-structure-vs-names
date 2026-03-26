@@ -1,0 +1,1308 @@
+{
+  "sample_index": 958,
+  "sample_metadata": {
+    "original_text": "package org.apache.http.examples;\n\nimport java.io.IOException;\nimport java.io.InterruptedIOException;\nimport java.net.ServerSocket;\nimport java.net.Socket;\n\nimport org.apache.http.ConnectionClosedException;\nimport org.apache.http.ConnectionReuseStrategy;\nimport org.apache.http.HttpClientConnection;\nimport org.apache.http.HttpException;\nimport org.apache.http.HttpHost;\nimport org.apache.http.HttpRequest;\nimport org.apache.http.HttpResponse;\nimport org.apache.http.HttpServerConnection;\nimport org.apache.http.impl.DefaultConnectionReuseStrategy;\nimport org.apache.http.impl.DefaultHttpClientConnection;\nimport org.apache.http.impl.DefaultHttpResponseFactory;\nimport org.apache.http.impl.DefaultHttpServerConnection;\nimport org.apache.http.params.BasicHttpParams;\nimport org.apache.http.params.CoreConnectionPNames;\nimport org.apache.http.params.CoreProtocolPNames;\nimport org.apache.http.params.HttpParams;\nimport org.apache.http.protocol.BasicHttpContext;\nimport org.apache.http.protocol.BasicHttpProcessor;\nimport org.apache.http.protocol.ExecutionContext;\nimport org.apache.http.protocol.HTTP;\nimport org.apache.http.protocol.HttpContext;\nimport org.apache.http.protocol.HttpProcessor;\nimport org.apache.http.protocol.HttpRequestExecutor;\nimport org.apache.http.protocol.HttpRequestHandler;\nimport org.apache.http.protocol.HttpRequestHandlerRegistry;\nimport org.apache.http.protocol.HttpService;\nimport org.apache.http.protocol.RequestConnControl;\nimport org.apache.http.protocol.RequestContent;\nimport org.apache.http.protocol.RequestExpectContinue;\nimport org.apache.http.protocol.RequestTargetHost;\nimport org.apache.http.protocol.RequestUserAgent;\nimport org.apache.http.protocol.ResponseConnControl;\nimport org.apache.http.protocol.ResponseContent;\nimport org.apache.http.protocol.ResponseDate;\nimport org.apache.http.protocol.ResponseServer;\n\n\n[CLASS] public class ElementalReverseProxy {\n\n[VAR]     private static final String HTTP_IN_CONN = \"http.proxy.in-conn\";\n[VAR]     private static final String HTTP_OUT_CONN = \"http.proxy.out-conn\";\n[VAR]     private static final String HTTP_CONN_KEEPALIVE = \"http.proxy.conn-keepalive\";\n    \n[METH]     public static void main(String[] args) throws Exception {\n        if (args.length < 1) {\n[INVOKE]             System.err.println(\"Please specified target hostname and port\");\n[INVOKE]             System.exit(1);\n        }\n[VAR]         String hostname = args[0];\n[VAR]         int port = 80;\n        if (args.length > 1) {\n[INVOKE]             port = Integer.parseInt(args[1]);\n        }\n[VAR]         HttpHost target = new HttpHost(hostname, port);\n        \n[VAR]         Thread t = new RequestListenerThread(8888, target);\n[INVOKE]         t.setDaemon(false);\n[INVOKE]         t.start();\n    }\n    \n[CLASS]     static class ProxyHandler implements HttpRequestHandler  {\n        \n[VAR]         private final HttpHost target;\n[VAR]         private final HttpProcessor httpproc;\n[VAR]         private final HttpRequestExecutor httpexecutor;\n[VAR]         private final ConnectionReuseStrategy connStrategy;\n        \n[METH]         public ProxyHandler(\n                final HttpHost target,\n                final HttpProcessor httpproc,\n                final HttpRequestExecutor httpexecutor) {\n            super();\n            this.target = target;\n            this.httpproc = httpproc;\n            this.httpexecutor = httpexecutor;\n            this.connStrategy = new DefaultConnectionReuseStrategy();\n        }\n        \n[METH]         public void handle(\n                final HttpRequest request, \n                final HttpResponse response,\n                final HttpContext context) throws HttpException, IOException {\n            \n[INVOKE] [VAR]             HttpClientConnection conn = (HttpClientConnection) context.getAttribute(\n                    HTTP_OUT_CONN);\n\n[INVOKE]             context.setAttribute(ExecutionContext.HTTP_CONNECTION, conn);\n[INVOKE]             context.setAttribute(ExecutionContext.HTTP_TARGET_HOST, this.target);\n\n[INVOKE]             System.out.println(\">> Request URI: \" + request.getRequestLine().getUri());\n\n            \n[INVOKE]             request.removeHeaders(HTTP.CONTENT_LEN);\n[INVOKE]             request.removeHeaders(HTTP.TRANSFER_ENCODING);\n[INVOKE]             request.removeHeaders(HTTP.CONN_DIRECTIVE);\n[INVOKE]             request.removeHeaders(\"Keep-Alive\");\n[INVOKE]             request.removeHeaders(\"Proxy-Authenticate\");\n[INVOKE]             request.removeHeaders(\"TE\");\n[INVOKE]             request.removeHeaders(\"Trailers\");\n[INVOKE]             request.removeHeaders(\"Upgrade\");\n            \n[INVOKE]             this.httpexecutor.preProcess(request, this.httpproc, context);\n[INVOKE] [VAR]             HttpResponse targetResponse = this.httpexecutor.execute(request, conn, context);\n[INVOKE]             this.httpexecutor.postProcess(response, this.httpproc, context);\n            \n            \n[INVOKE]             targetResponse.removeHeaders(HTTP.CONTENT_LEN);\n[INVOKE]             targetResponse.removeHeaders(HTTP.TRANSFER_ENCODING);\n[INVOKE]             targetResponse.removeHeaders(HTTP.CONN_DIRECTIVE);\n[INVOKE]             targetResponse.removeHeaders(\"Keep-Alive\");\n[INVOKE]             targetResponse.removeHeaders(\"TE\");\n[INVOKE]             targetResponse.removeHeaders(\"Trailers\");\n[INVOKE]             targetResponse.removeHeaders(\"Upgrade\");\n            \n[INVOKE]             response.setStatusLine(targetResponse.getStatusLine());\n[INVOKE]             response.setHeaders(targetResponse.getAllHeaders());\n[INVOKE]             response.setEntity(targetResponse.getEntity());\n            \n[INVOKE]             System.out.println(\"<< Response: \" + response.getStatusLine());\n\n[INVOKE] [VAR]             boolean keepalive = this.connStrategy.keepAlive(response, context);\n[INVOKE]             context.setAttribute(HTTP_CONN_KEEPALIVE, new Boolean(keepalive));\n        }\n        \n    }\n    \n[CLASS]     static class RequestListenerThread extends Thread {\n\n[VAR]         private final HttpHost target;\n[VAR]         private final ServerSocket serversocket;\n[VAR]         private final HttpParams params; \n[VAR]         private final HttpService httpService;\n        \n[METH]         public RequestListenerThread(int port, final HttpHost target) throws IOException {\n            this.target = target;\n            this.serversocket = new ServerSocket(port);\n            this.params = new BasicHttpParams();\n            this.params\n[INVOKE]                 .setIntParameter(CoreConnectionPNames.SO_TIMEOUT, 5000)\n[INVOKE]                 .setIntParameter(CoreConnectionPNames.SOCKET_BUFFER_SIZE, 8 * 1024)\n[INVOKE]                 .setBooleanParameter(CoreConnectionPNames.STALE_CONNECTION_CHECK, false)\n[INVOKE]                 .setBooleanParameter(CoreConnectionPNames.TCP_NODELAY, true)\n[INVOKE]                 .setParameter(CoreProtocolPNames.ORIGIN_SERVER, \"HttpComponents/1.1\");\n\n            \n[VAR]             BasicHttpProcessor inhttpproc = new BasicHttpProcessor();\n[INVOKE]             inhttpproc.addInterceptor(new ResponseDate());\n[INVOKE]             inhttpproc.addInterceptor(new ResponseServer());\n[INVOKE]             inhttpproc.addInterceptor(new ResponseContent());\n[INVOKE]             inhttpproc.addInterceptor(new ResponseConnControl());\n\n            \n[VAR]             BasicHttpProcessor outhttpproc = new BasicHttpProcessor();\n[INVOKE]             outhttpproc.addInterceptor(new RequestContent());\n[INVOKE]             outhttpproc.addInterceptor(new RequestTargetHost());\n[INVOKE]             outhttpproc.addInterceptor(new RequestConnControl());\n[INVOKE]             outhttpproc.addInterceptor(new RequestUserAgent());\n[INVOKE]             outhttpproc.addInterceptor(new RequestExpectContinue());\n\n            \n[VAR]             HttpRequestExecutor httpexecutor = new HttpRequestExecutor();\n            \n            \n[VAR]             HttpRequestHandlerRegistry reqistry = new HttpRequestHandlerRegistry();\n[INVOKE]             reqistry.register(\"*\", new ProxyHandler(\n                    this.target, \n                    outhttpproc, \n                    httpexecutor));\n            \n            \n            this.httpService = new HttpService(\n                    inhttpproc, \n                    new DefaultConnectionReuseStrategy(), \n                    new DefaultHttpResponseFactory());\n[INVOKE]             this.httpService.setParams(this.params);\n[INVOKE]             this.httpService.setHandlerResolver(reqistry);\n        }\n        \n[METH]         public void run() {\n[INVOKE]             System.out.println(\"Listening on port \" + this.serversocket.getLocalPort());\n[INVOKE]             while (!Thread.interrupted()) {\n                try {\n                    \n[INVOKE] [VAR]                     Socket insocket = this.serversocket.accept();\n[VAR]                     DefaultHttpServerConnection inconn = new DefaultHttpServerConnection();\n[INVOKE]                     System.out.println(\"Incoming connection from \" + insocket.getInetAddress());\n[INVOKE]                     inconn.bind(insocket, this.params);\n\n                    \n[INVOKE] [VAR]                     Socket outsocket = new Socket(this.target.getHostName(), this.target.getPort());\n[VAR]                     DefaultHttpClientConnection outconn = new DefaultHttpClientConnection();\n[INVOKE]                     outconn.bind(outsocket, this.params);\n[INVOKE]                     System.out.println(\"Outgoing connection to \" + outsocket.getInetAddress());\n                    \n                    \n[VAR]                     Thread t = new ProxyThread(this.httpService, inconn, outconn);\n[INVOKE]                     t.setDaemon(true);\n[INVOKE]                     t.start();\n                } catch (InterruptedIOException ex) {\n                    break;\n                } catch (IOException e) {\n[INVOKE]                     System.err.println(\"I/O error initialising connection thread: \" \n[INVOKE]                             + e.getMessage());\n                    break;\n                }\n            }\n        }\n    }\n    \n[CLASS]     static class ProxyThread extends Thread {\n\n[VAR]         private final HttpService httpservice;\n[VAR]         private final HttpServerConnection inconn;\n[VAR]         private final HttpClientConnection outconn;\n        \n[METH]         public ProxyThread(\n                final HttpService httpservice, \n                final HttpServerConnection inconn,\n                final HttpClientConnection outconn) {\n            super();\n            this.httpservice = httpservice;\n            this.inconn = inconn;\n            this.outconn = outconn;\n        }\n        \n[METH]         public void run() {\n[INVOKE]             System.out.println(\"New connection thread\");\n[VAR]             HttpContext context = new BasicHttpContext(null);\n            \n            \n[INVOKE]             context.setAttribute(HTTP_IN_CONN, this.inconn);\n[INVOKE]             context.setAttribute(HTTP_OUT_CONN, this.outconn);\n            \n            try {\n[INVOKE]                 while (!Thread.interrupted()) {\n[INVOKE]                     if (!this.inconn.isOpen()) {\n[INVOKE]                         this.outconn.close();\n                        break;\n                    }\n                    \n[INVOKE]                     this.httpservice.handleRequest(this.inconn, context);\n                    \n[INVOKE] [VAR]                     Boolean keepalive = (Boolean) context.getAttribute(HTTP_CONN_KEEPALIVE);\n[INVOKE]                     if (!Boolean.TRUE.equals(keepalive)) {\n[INVOKE]                         this.outconn.close();\n[INVOKE]                         this.inconn.close();\n                        break;\n                    }\n                }\n            } catch (ConnectionClosedException ex) {\n[INVOKE]                 System.err.println(\"Client closed connection\");\n            } catch (IOException ex) {\n[INVOKE]                 System.err.println(\"I/O error: \" + ex.getMessage());\n            } catch (HttpException ex) {\n[INVOKE]                 System.err.println(\"Unrecoverable HTTP protocol violation: \" + ex.getMessage());\n            } finally {\n                try {\n[INVOKE]                     this.inconn.shutdown();\n                } catch (IOException ignore) {}\n                try {\n[INVOKE]                     this.outconn.shutdown();\n                } catch (IOException ignore) {}\n            }\n        }\n\n    }\n    \n}",
+    "variant": "marked",
+    "timestamp": "2025-12-30T04:11:46.784895"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.37896156311035156,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.10202699899673462,
+      "Adapter": 0.012872664257884026,
+      "Builder": 0.07893941551446915,
+      "Decorator": 0.006250924896448851,
+      "Facade": 0.37896156311035156,
+      "FactoryMethod": 0.030771510675549507,
+      "Memento": 0.010929862037301064,
+      "None": 0.15955936908721924,
+      "Observer": 0.0031242005061358213,
+      "Prototype": 0.00580208282917738,
+      "Proxy": 0.19220323860645294,
+      "Singleton": 0.006044176407158375,
+      "Visitor": 0.012514029629528522
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "http",
+      "ex",
+      "amples",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Inter",
+      "rupted",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Server",
+      "Socket",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "Socket",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Connection",
+      "Cl",
+      "osed",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Connection",
+      "Re",
+      "use",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Client",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Host",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Response",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "Http",
+      "Server",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Connection",
+      "Re",
+      "use",
+      "Str",
+      "ategy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Http",
+      "Client",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Http",
+      "Response",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "impl",
+      "Default",
+      "Http",
+      "Server",
+      "Connection",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Basic",
+      "Http",
+      "Par",
+      "ams",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Core",
+      "Connection",
+      "PN",
+      "ames",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Core",
+      "Prot",
+      "ocol",
+      "PN",
+      "ames",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "params",
+      "Http",
+      "Par",
+      "ams",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Basic",
+      "Http",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Basic",
+      "Http",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Exec",
+      "ution",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "HTTP",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Http",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Http",
+      "Process",
+      "or",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Http",
+      "Request",
+      "Exec",
+      "utor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Http",
+      "Request",
+      "Handler",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Http",
+      "Request",
+      "Handler",
+      "Reg",
+      "istry",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Http",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Request",
+      "Conn",
+      "Control",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Request",
+      "Content",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Request",
+      "Ex",
+      "pect",
+      "Continue",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Request",
+      "Target",
+      "Host",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Request",
+      "User",
+      "Agent",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "http",
+      "prot",
+      "ocol",
+      "Response",
+      "Conn",
+      "Control",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachehttpexamples",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioInterruptedIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javanetServerSocket",
+        "type": "syntax",
+        "shap_value": 0.020727315601004548
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javanetSocket",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgapachehttpConnectionClosedException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapachehttpConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": -0.033706633263022714
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapachehttpHttpClientConnection",
+        "type": "identifier",
+        "shap_value": 0.25266035929069375
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapachehttpHttpException",
+        "type": "identifier",
+        "shap_value": -0.12489311841216609
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachehttpHttpHost",
+        "type": "identifier",
+        "shap_value": 0.021049608591910147
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachehttpHttpRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachehttpHttpResponse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachehttpHttpServerConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "type": "identifier",
+        "shap_value": -0.1571642601218516
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachehttpimplDefaultHttpClientConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgapachehttpimplDefaultHttpResponseFactory",
+        "type": "identifier",
+        "shap_value": 0.01929923793227415
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapachehttpimplDefaultHttpServerConnection",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachehttpparamsBasicHttpParams",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapachehttpparamsCoreConnectionPNames",
+        "type": "identifier",
+        "shap_value": 0.14657358993821168
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachehttpparamsCoreProtocolPNames",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachehttpparamsHttpParams",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachehttpprotocolBasicHttpContext",
+        "type": "identifier",
+        "shap_value": 0.03977659048368073
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgapachehttpprotocolBasicHttpProcessor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgapachehttpprotocolExecutionContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgapachehttpprotocolHTTP",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgapachehttpprotocolHttpContext",
+        "type": "identifier",
+        "shap_value": 0.023998171265089525
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgapachehttpprotocolHttpProcessor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgapachehttpprotocolHttpRequestExecutor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgapachehttpprotocolHttpRequestHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgapachehttpprotocolHttpRequestHandlerRegistry",
+        "type": "identifier",
+        "shap_value": 0.0342240959040236
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgapachehttpprotocolHttpService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgapachehttpprotocolRequestConnControl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgapachehttpprotocolRequestContent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgapachehttpprotocolRequestExpectContinue",
+        "type": "identifier",
+        "shap_value": 0.11234949403418815
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgapachehttpprotocolRequestTargetHost",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "orgapachehttpprotocolRequestUserAgent",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "orgapachehttpprotocolResponseConnControl",
+        "type": "identifier",
+        "shap_value": 0.06391689578881143
+      },
+      {
+        "index": 74,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "orgapache",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpexamples",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioInterruptedIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetServerSocket",
+        "syntax",
+        0.020727315601004548
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetSocket",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpConnectionClosedException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpConnectionReuseStrategy",
+        "identifier",
+        -0.033706633263022714
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpClientConnection",
+        "identifier",
+        0.25266035929069375
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpException",
+        "identifier",
+        -0.12489311841216609
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpHost",
+        "identifier",
+        0.021049608591910147
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpResponse",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpHttpServerConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultConnectionReuseStrategy",
+        "identifier",
+        -0.1571642601218516
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultHttpClientConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultHttpResponseFactory",
+        "identifier",
+        0.01929923793227415
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpimplDefaultHttpServerConnection",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsBasicHttpParams",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsCoreConnectionPNames",
+        "identifier",
+        0.14657358993821168
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsCoreProtocolPNames",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpparamsHttpParams",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolBasicHttpContext",
+        "identifier",
+        0.03977659048368073
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolBasicHttpProcessor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolExecutionContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHTTP",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHttpContext",
+        "identifier",
+        0.023998171265089525
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHttpProcessor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHttpRequestExecutor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHttpRequestHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHttpRequestHandlerRegistry",
+        "identifier",
+        0.0342240959040236
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolHttpService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolRequestConnControl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolRequestContent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolRequestExpectContinue",
+        "identifier",
+        0.11234949403418815
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolRequestTargetHost",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolRequestUserAgent",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehttpprotocolResponseConnControl",
+        "identifier",
+        0.06391689578881143
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapache",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.3980840314318428,
+    "syntax_shap_sum": 0.020727315601004548,
+    "identifier_count": 34,
+    "syntax_count": 42,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Proxy",
+    "correct": false,
+    "confidence": 0.37896156311035156
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": false
+  }
+}

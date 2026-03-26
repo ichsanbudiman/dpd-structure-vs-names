@@ -1,0 +1,2700 @@
+{
+  "sample_index": 830,
+  "sample_metadata": {
+    "original_text": "/*\n * Helma License Notice\n *\n * The contents of this file are subject to the Helma License\n * Version 2.0 (the \"License\"). You may not use this file except in\n * compliance with the License. A copy of the License is available at\n * http://adele.helma.org/download/helma/license.txt\n *\n * Copyright 1998-2003 Helma Software. All Rights Reserved.\n *\n * $RCSfile$\n * $Author$\n * $Revision$\n * $Date$\n */\n\npackage helma.framework.core;\n\nimport helma.objectmodel.db.DbMapping;\nimport helma.util.ResourceProperties;\nimport helma.util.WrappedMap;\nimport helma.framework.repository.Resource;\nimport helma.framework.repository.Repository;\nimport helma.framework.repository.ResourceTracker;\nimport helma.framework.repository.FileResource;\nimport helma.scripting.ScriptingEngine;\n\nimport java.io.*;\nimport java.util.*;\n\n/**\n * The Prototype class represents Script prototypes/type defined in a Helma\n * application. This class manages a prototypes templates, functions and actions\n * as well as optional information about the mapping of this type to a\n * relational database table.\n */\npublic final class Prototype {\n    // the app this prototype belongs to\n    Application app;\n\n    // this prototype's name in natural and lower case\n    String name;\n    String lowerCaseName;\n\n    // this prototype's resources\n    Resource[] resources;\n\n    // tells us the checksum of the repositories at the time we last updated them\n    long lastChecksum = -1;\n\n    // the time at which any of the prototype's files were found updated the last time\n    volatile long lastCodeUpdate = 0;\n\n    TreeSet code;\n    TreeSet skins;\n\n    HashMap trackers;\n\n    TreeSet repositories;\n\n    // a map of this prototype's skins as raw strings\n    // used for exposing skins to application (script) code (via app.skinfiles).\n    SkinMap skinMap;\n\n    DbMapping dbmap;\n\n    private Prototype parent;\n\n    ResourceProperties props;\n\n    /**\n     * Creates a new Prototype object.\n     *\n     * @param name the prototype's name\n     * @param repository the first prototype's repository\n     * @param app the application this prototype is a part of\n     * @param typeProps custom type mapping properties\n     */\n    public Prototype(String name, Repository repository, Application app, Map typeProps) {\n        // app.logEvent (\"Constructing Prototype \"+app.getName()+\"/\"+name);\n        this.app = app;\n        this.name = name;\n        repositories = new TreeSet(app.getResourceComparator());\n        if (repository != null) {\n            repositories.add(repository);\n        }\n        lowerCaseName = name.toLowerCase();\n\n        // Create and register type properties file\n        props = new ResourceProperties(app);\n        if (typeProps != null) {\n            props.putAll(typeProps);\n        } else if (repository != null) {\n            props.addResource(repository.getResource(\"type.properties\"));\n            props.addResource(repository.getResource(name + \".properties\"));\n        }\n\n        dbmap = new DbMapping(app, name, props);\n        // we don't need to put the DbMapping into proto.updatables, because\n        // dbmappings are checked separately in TypeManager.checkFiles() for\n        // each request\n\n        code = new TreeSet(app.getResourceComparator());\n        skins = new TreeSet(app.getResourceComparator());\n\n        trackers = new HashMap();\n\n        skinMap = new SkinMap();\n    }\n\n    /**\n     *  Return the application this prototype is a part of\n     */\n    public Application getApplication() {\n        return app;\n    }\n\n    /**\n     * Adds an repository to the list of repositories\n     * @param repository repository to add\n     * @param update indicates whether to immediately update the prototype with the new code\n     * @throws IOException if reading/updating from the repository fails\n     */\n    public void addRepository(Repository repository, boolean update) throws IOException {\n        if (!repositories.contains(repository)) {\n            repositories.add(repository);\n            props.addResource(repository.getResource(\"type.properties\"));\n            props.addResource(repository.getResource(name + \".properties\"));\n            if (update) {\n                RequestEvaluator eval = app.getCurrentRequestEvaluator();\n                ScriptingEngine engine = eval == null ? null : eval.scriptingEngine;\n                Iterator it = repository.getAllResources().iterator();\n                while (it.hasNext()) {\n                    checkResource((Resource) it.next(), engine);\n                }\n            }\n        }\n    }\n\n    /**\n     * Check a prototype for new or updated resources. After this has been\n     * called the code and skins collections of this prototype should be\n     * up-to-date and the lastCodeUpdate be set if there has been any changes.\n     */\n    public synchronized void checkForUpdates() {\n        boolean updatedResources = false;\n\n        // check if any resource the prototype knows about has changed or gone\n        for (Iterator i = trackers.values().iterator(); i.hasNext();) {\n            ResourceTracker tracker = (ResourceTracker) i.next();\n\n            try {\n                if (tracker.hasChanged()) {\n                    updatedResources = true;\n                    // let tracker know we've seen the update\n                    tracker.markClean();\n                    // if resource has gone remove it\n                    if (!tracker.getResource().exists()) {\n                        i.remove();\n                        String name = tracker.getResource().getName();\n                        if (name.endsWith(TypeManager.skinExtension)) {\n                            skins.remove(tracker.getResource());\n                        } else {\n                            code.remove(tracker.getResource());\n                        }\n                    }\n                }\n            } catch (IOException iox) {\n                iox.printStackTrace();\n            }\n        }\n\n        // next we check if resources have been created or removed\n        Resource[] resources = getResources();\n\n        for (int i = 0; i < resources.length; i++) {\n            updatedResources |= checkResource(resources[i], null);\n        }\n\n        if (updatedResources) {\n            // mark prototype as dirty and the code as updated\n            lastCodeUpdate = System.currentTimeMillis();\n            app.typemgr.setLastCodeUpdate(lastCodeUpdate);\n        }\n    }\n\n    private boolean checkResource(Resource res, ScriptingEngine engine) {\n        String name = res.getName();\n        boolean updated = false;\n        if (!trackers.containsKey(name)) {\n            if (name.endsWith(TypeManager.templateExtension) ||\n                    name.endsWith(TypeManager.scriptExtension) ||\n                    name.endsWith(TypeManager.actionExtension) ||\n                    name.endsWith(TypeManager.skinExtension)) {\n                updated = true;\n                if (name.endsWith(TypeManager.skinExtension)) {\n                    skins.add(res);\n                } else {\n                    if (engine != null) {\n                        engine.injectCodeResource(lowerCaseName, res);\n                    }\n                    code.add(res);\n                }\n                trackers.put(res.getName(), new ResourceTracker(res));\n            }\n        }\n        return updated;\n    }\n\n    /**\n     *  Returns the list of resources in this prototype's repositories. Used\n     *  by checkForUpdates() to see whether there is anything new.\n     */\n    public Resource[] getResources() {\n        long checksum = getRepositoryChecksum();\n        // reload resources if the repositories checksum has changed\n        if (checksum != lastChecksum) {\n            ArrayList list = new ArrayList();\n            Iterator iterator = repositories.iterator();\n\n            while (iterator.hasNext()) {\n                try {\n                    list.addAll(((Repository) iterator.next()).getAllResources());\n                } catch (IOException iox) {\n                    iox.printStackTrace();\n                }\n            }\n\n            resources = (Resource[]) list.toArray(new Resource[list.size()]);\n            lastChecksum = checksum;\n        }\n        return resources;\n    }\n\n    /**\n     * Returns an array of repositories containing code for this prototype.\n     */\n    public Repository[] getRepositories() {\n        return (Repository[]) repositories.toArray(new Repository[repositories.size()]);\n    }\n\n    /**\n     *  Get a checksum over this prototype's repositories. This tells us\n     *  if any resources were added or removed.\n     */\n    long getRepositoryChecksum() {\n        long checksum = 0;\n        Iterator iterator = repositories.iterator();\n\n        while (iterator.hasNext()) {\n            try {\n                checksum += ((Repository) iterator.next()).getChecksum();\n            } catch (IOException iox) {\n                iox.printStackTrace();\n            }\n        }\n\n        return checksum;\n    }\n\n    /**\n     *  Set the parent prototype of this prototype, i.e. the prototype this\n     *  prototype inherits from.\n     */\n    public void setParentPrototype(Prototype parent) {\n        // this is not allowed for the hopobject and global prototypes\n        if (\"hopobject\".equals(lowerCaseName) || \"global\".equals(lowerCaseName)) {\n            return;\n        }\n\n        this.parent = parent;\n    }\n\n    /**\n     *  Get the parent prototype from which we inherit, or null\n     *  if we are top of the line.\n     */\n    public Prototype getParentPrototype() {\n        return parent;\n    }\n\n    /**\n     * Check if the given prototype is within this prototype's parent chain.\n     */\n    public final boolean isInstanceOf(String pname) {\n        if (name.equalsIgnoreCase(pname)) {\n            return true;\n        }\n\n        if (parent != null) {\n            return parent.isInstanceOf(pname);\n        }\n\n        return false;\n    }\n\n    /**\n     * Register an object as handler for all our parent prototypes, but only if\n     * a handler by that prototype name isn't registered yet. This is used to\n     * implement direct over indirect prototype precedence and child over parent\n     *  precedence.\n     */\n    public final void registerParents(Map handlers, Object obj) {\n\n        Prototype p = parent;\n\n        while ((p != null) && !\"hopobject\".equals(p.getLowerCaseName())) {\n            Object old = handlers.put(p.name, obj);\n            // if an object was already registered by this name, put it back in again.\n            if (old != null) {\n                handlers.put(p.name, old);\n            }\n            // same with lower case name\n            old = handlers.put(p.lowerCaseName, obj);\n            if (old != null) {\n                handlers.put(p.lowerCaseName, old);\n            }\n\n            p = p.parent;\n        }\n    }\n\n    /**\n     * Get the DbMapping associated with this prototype\n     */\n    public DbMapping getDbMapping() {\n        return dbmap;\n    }\n\n    /**\n     *  Get a skin for this prototype. This only works for skins\n     *  residing in the prototype directory, not for skins files in\n     *  other locations or database stored skins. If parentName and\n     *  subName are defined, the skin may be a subskin of another skin.\n     */\n    public Skin getSkin(Prototype proto, String skinname, String subskin, Object[] skinpath)\n            throws IOException {\n        Resource res = skinMap.getResource(skinname);\n        while (res != null) {\n            Skin skin = Skin.getSkin(res, app);\n            if (subskin == null && skin.hasMainskin()) {\n                return skin;\n            } else if (subskin != null && skin.hasSubskin(subskin)) {\n                return skin.getSubskin(subskin);\n            }\n            String baseskin = skin.getExtends();\n            if (baseskin != null && !baseskin.equalsIgnoreCase(skinname)) {\n                // we need to call SkinManager.getSkin() to fetch overwritten\n                // base skins from skinpath\n                return app.skinmgr.getSkin(proto, baseskin, subskin, skinpath);\n            }\n            res = res.getOverloadedResource();\n        }\n        return null;\n    }\n\n    /**\n     * Return this prototype's name\n     *\n     * @return ...\n     */\n    public String getName() {\n        return name;\n    }\n\n    /**\n     * Return this prototype's name in lower case letters\n     *\n     * @return ...\n     */\n    public String getLowerCaseName() {\n        return lowerCaseName;\n    }\n\n    /**\n     *  Get the last time any script has been re-read for this prototype.\n     */\n    public long lastCodeUpdate() {\n        return lastCodeUpdate;\n    }\n\n    /**\n     *  Signal that some script in this prototype has been\n     *  re-read from disk and needs to be re-compiled by\n     *  the evaluators.\n     */\n    public void markUpdated() {\n        lastCodeUpdate = System.currentTimeMillis();\n    }\n\n    /**\n     * Set the custom type properties for this prototype and update the database mapping.\n     * @param map the custom type mapping properties.\n     */\n    public void setTypeProperties(Map map) {\n        props.clear();\n        props.putAll(map);\n        dbmap.update();\n    }\n\n    /**\n     * Get the prototype's aggregated type.properties\n     *\n     * @return type.properties\n     */\n    public ResourceProperties getTypeProperties() {\n        return props;\n    }\n\n    /**\n     *  Return an iterator over this prototype's code resoruces. Synchronized\n     *  to not return a collection in a transient state where it is just being\n     *  updated by the type manager.\n     *\n     *  @return an iterator of this prototype's code resources\n     */\n    public synchronized Iterator getCodeResources() {\n        // we copy over to a new list, because the underlying set may grow\n        // during compilation through use of app.addRepository()\n        return new ArrayList(code).iterator();\n    }\n\n    /**\n     *  Return an iterator over this prototype's skin resoruces. Synchronized\n     *  to not return a collection in a transient state where it is just being\n     *  updated by the type manager.\n     *\n     *  @return an iterator over this prototype's skin resources\n     */\n    public Iterator getSkinResources() {\n        return skins.iterator();\n    }\n\n    /**\n     *  Return a string representing this prototype.\n     */\n    public String toString() {\n        return \"[Prototype \" + app.getName() + \"/\" + name + \"]\";\n    }\n\n    /**\n     * Get a map containing this prototype's skins as strings\n     *\n     * @return a scriptable skin map\n     */\n    public Map getScriptableSkinMap() {\n        return new ScriptableSkinMap(new SkinMap());\n    }\n\n    /**\n     * Get a map containing this prototype's skins as strings, overloaded by the\n     * skins found in the given skinpath.\n     *\n     * @return a scriptable skin map\n     */\n    public Map getScriptableSkinMap(Object[] skinpath) {\n        return new ScriptableSkinMap(new SkinMap(skinpath));\n    }\n\n    /**\n     * A map of this prototype's skins that acts as a native JavaScript object in\n     * rhino and returns the skins as strings. This is used to expose the skins\n     * to JavaScript in app.skinfiles[prototypeName][skinName].\n     */\n    class ScriptableSkinMap extends WrappedMap {\n\n        public ScriptableSkinMap(Map wrapped) {\n            super(wrapped);\n        }\n\n        public Object get(Object key) {\n            Resource res = (Resource) super.get(key);\n\n            if (res == null || !res.exists()) {\n                return null;\n            }\n\n            try {\n                return res.getContent();\n            } catch (IOException iox) {\n                return null;\n            }\n        }\n    }\n\n    /**\n     * A Map that dynamically expands to all skins in this prototype.\n     */\n    class SkinMap extends HashMap {\n        volatile long lastSkinmapLoad = -1;\n        Object[] skinpath;\n\n        SkinMap() {\n            skinpath = null;\n        }\n\n        SkinMap(Object[] path) {\n            skinpath = path;\n        }\n\n        public boolean containsKey(Object key) {\n            checkForUpdates();\n            return super.containsKey(key);\n        }\n\n        public boolean containsValue(Object value) {\n            checkForUpdates();\n            return super.containsValue(value);\n        }\n\n        public Set entrySet() {\n            checkForUpdates();\n            return super.entrySet();\n        }\n\n        public boolean equals(Object obj) {\n            checkForUpdates();\n            return super.equals(obj);\n        }\n\n        public Skin getSkin(Object key) throws IOException {\n            Resource res = (Resource) get(key);\n\n            if (res != null) {\n                return Skin.getSkin(res, app);\n            } else {\n                return null;\n            }\n        }\n\n        public Resource getResource(Object key) {\n            return (Resource) get(key);\n        }\n\n        public Object get(Object key) {\n            checkForUpdates();\n            return super.get(key);\n        }\n\n        public int hashCode() {\n            checkForUpdates();\n            return super.hashCode();\n        }\n\n        public boolean isEmpty() {\n            checkForUpdates();\n            return super.isEmpty();\n        }\n\n        public Set keySet() {\n            checkForUpdates();\n            return super.keySet();\n        }\n\n        public Object put(Object key, Object value) {\n            // checkForUpdates ();\n            return super.put(key, value);\n        }\n\n        public void putAll(Map t) {\n            // checkForUpdates ();\n            super.putAll(t);\n        }\n\n        public Object remove(Object key) {\n            checkForUpdates();\n            return super.remove(key);\n        }\n\n        public int size() {\n            checkForUpdates();\n            return super.size();\n        }\n\n        public Collection values() {\n            checkForUpdates();\n            return super.values();\n        }\n\n        private void checkForUpdates() {\n            if (lastCodeUpdate > lastSkinmapLoad) {\n                if (lastCodeUpdate == 0) {\n                    // if prototype resources haven't been checked yet, check them now\n                    Prototype.this.checkForUpdates();\n                }\n                loadSkins();\n            }\n        }\n\n        private synchronized void loadSkins() {\n            if (lastCodeUpdate == lastSkinmapLoad) {\n                return;\n            }\n\n            super.clear();\n\n            // load Skins\n            for (Iterator i = skins.iterator(); i.hasNext();) {\n                Resource res = (Resource) i.next();\n                Resource prev = (Resource) super.put(res.getBaseName(), res);\n                res.setOverloadedResource(prev);\n            }\n\n            // if skinpath is not null, overload/add skins from there\n            if (skinpath != null) {\n                for (int i = skinpath.length - 1; i >= 0; i--) {\n                    if ((skinpath[i] != null) && skinpath[i] instanceof String) {\n                        loadSkinFiles((String) skinpath[i]);\n                    }\n                }\n            }\n\n            lastSkinmapLoad = lastCodeUpdate;\n        }\n\n        private void loadSkinFiles(String skinDir) {\n            File dir = new File(skinDir, Prototype.this.getName());\n            // if directory does not exist use lower case property name\n            if (!dir.isDirectory()) {\n                dir = new File(skinDir, Prototype.this.getLowerCaseName());\n                if (!dir.isDirectory()) {\n                    return;\n                }\n            }\n\n            String[] skinNames = dir.list(app.skinmgr);\n\n            if ((skinNames == null) || (skinNames.length == 0)) {\n                return;\n            }\n\n            for (int i = 0; i < skinNames.length; i++) {\n                String name = skinNames[i].substring(0, skinNames[i].length() - 5);\n                File file = new File(dir, skinNames[i]);\n\n                Resource res = new FileResource(file);\n                Resource prev = (Resource) super.put(name, res);\n                res.setOverloadedResource(prev);\n            }\n\n        }\n\n        public String toString() {\n            return \"[SkinMap \" + name + \"]\";\n        }\n    }\n}",
+    "training_variant": "anonymised_marked",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-09T02:32:34.008130"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.5503191351890564,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0017170695355162024,
+      "Adapter": 0.006729599554091692,
+      "Builder": 0.07866612076759338,
+      "Decorator": 0.008413484320044518,
+      "Facade": 0.037510015070438385,
+      "FactoryMethod": 0.003927153069525957,
+      "Memento": 0.004459713120013475,
+      "None": 0.0583067312836647,
+      "Observer": 0.016055002808570862,
+      "Prototype": 0.19574083387851715,
+      "Proxy": 0.5503191351890564,
+      "Singleton": 0.03491783142089844,
+      "Visitor": 0.003237390425056219
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠHel",
+      "ma",
+      "ĠLicense",
+      "ĠNotice",
+      "Ċ",
+      "Ċ",
+      "ĠThe",
+      "Ġcontents",
+      "Ġof",
+      "Ġthis",
+      "Ġfile",
+      "Ġare",
+      "Ġsubject",
+      "Ġto",
+      "Ġthe",
+      "ĠHel",
+      "ma",
+      "ĠLicense",
+      "Ċ",
+      "ĠVersion",
+      "Ġ2",
+      "0",
+      "the",
+      "License",
+      "ĠYou",
+      "Ġmay",
+      "Ġnot",
+      "Ġuse",
+      "Ġthis",
+      "Ġfile",
+      "Ġexcept",
+      "Ġin",
+      "Ċ",
+      "Ġcompliance",
+      "Ġwith",
+      "Ġthe",
+      "ĠLicense",
+      "ĠA",
+      "Ġcopy",
+      "Ġof",
+      "Ġthe",
+      "ĠLicense",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "ade",
+      "le",
+      "hel",
+      "ma",
+      "org",
+      "download",
+      "hel",
+      "ma",
+      "license",
+      "txt",
+      "Ċ",
+      "Ċ",
+      "ĠCopyright",
+      "Ġ199",
+      "8",
+      "2003",
+      "ĠHel",
+      "ma",
+      "ĠSoftware",
+      "ĠAll",
+      "ĠR",
+      "ights",
+      "ĠReserved",
+      "Ċ",
+      "Ċ",
+      "R",
+      "CS",
+      "file",
+      "Ċ",
+      "Author",
+      "Ċ",
+      "Revision",
+      "Ċ",
+      "Date",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġhe",
+      "l",
+      "ma",
+      "framework",
+      "core",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "object",
+      "model",
+      "db",
+      "Db",
+      "Mapping",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "util",
+      "Resource",
+      "Properties",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "util",
+      "Wrapped",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "framework",
+      "repository",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "framework",
+      "repository",
+      "Repository",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "framework",
+      "repository",
+      "Resource",
+      "Tracker",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "framework",
+      "repository",
+      "File",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġhe",
+      "l",
+      "ma",
+      "script",
+      "ing",
+      "Script",
+      "ing",
+      "Engine",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠThe",
+      "ĠPro",
+      "t",
+      "otype",
+      "Ġclass",
+      "Ġrepresents",
+      "ĠScript",
+      "Ġprototype",
+      "s",
+      "type",
+      "Ġdefined",
+      "Ġin",
+      "Ġa",
+      "ĠHel",
+      "ma",
+      "Ċ",
+      "Ġapplication",
+      "ĠThis",
+      "Ġclass",
+      "Ġmanages",
+      "Ġa",
+      "Ġprototype",
+      "s",
+      "Ġtemplates",
+      "Ġfunctions",
+      "Ġand",
+      "Ġactions",
+      "Ċ",
+      "Ġas",
+      "Ġwell",
+      "Ġas",
+      "Ġoptional",
+      "Ġinformation",
+      "Ġabout",
+      "Ġthe",
+      "Ġmapping",
+      "Ġof",
+      "Ġthis",
+      "Ġtype",
+      "Ġto",
+      "Ġa",
+      "Ċ",
+      "Ġrelation",
+      "al",
+      "Ġdatabase",
+      "Ġtable",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġfinal",
+      "Ġclass",
+      "ĠPro",
+      "t",
+      "otype",
+      "Ċ",
+      "Ġthe",
+      "Ġapp",
+      "Ġthis",
+      "Ġprototype",
+      "Ġbelongs",
+      "Ġto",
+      "Ċ",
+      "ĠApplication",
+      "Ġapp",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "Ġprototype",
+      "'s",
+      "Ġname",
+      "Ġin",
+      "Ġnatural",
+      "Ġand",
+      "Ġlower",
+      "Ġcase",
+      "Ċ",
+      "ĠString",
+      "Ġname",
+      "Ċ",
+      "ĠString",
+      "Ġlower",
+      "Case",
+      "Name",
+      "Ċ",
+      "Ċ",
+      "Ġthis",
+      "Ġprototype",
+      "'s",
+      "Ġresources",
+      "Ċ",
+      "ĠResource",
+      "Ġresources",
+      "Ċ",
+      "Ċ",
+      "Ġtells",
+      "Ġus",
+      "Ġthe",
+      "Ġchecksum",
+      "Ġof",
+      "Ġthe",
+      "Ġrepositories",
+      "Ġat",
+      "Ġthe",
+      "Ġtime",
+      "Ġwe",
+      "Ġlast",
+      "Ġupdated",
+      "Ġthem",
+      "Ċ",
+      "Ġlong",
+      "Ġlast",
+      "Checksum",
+      "1",
+      "Ċ",
+      "Ċ",
+      "Ġthe",
+      "Ġtime",
+      "Ġat",
+      "Ġwhich",
+      "Ġany",
+      "Ġof",
+      "Ġthe",
+      "Ġprototype",
+      "'s",
+      "Ġfiles",
+      "Ġwere",
+      "Ġfound",
+      "Ġupdated",
+      "Ġthe",
+      "Ġlast",
+      "Ġtime",
+      "Ċ",
+      "Ġvolatile",
+      "Ġlong",
+      "Ġlast",
+      "Code",
+      "Update",
+      "Ġ0",
+      "Ċ",
+      "Ċ",
+      "ĠTree",
+      "Set",
+      "Ġcode",
+      "Ċ",
+      "ĠTree",
+      "Set",
+      "Ġsk",
+      "ins",
+      "Ċ",
+      "Ċ",
+      "ĠHash",
+      "Map",
+      "Ġtrack",
+      "ers",
+      "Ċ",
+      "Ċ",
+      "ĠTree",
+      "Set",
+      "Ġrepositories",
+      "Ċ",
+      "Ċ",
+      "Ġa",
+      "Ġmap",
+      "Ġof",
+      "Ġthis",
+      "Ġprototype",
+      "'s",
+      "Ġsk",
+      "ins",
+      "Ġas",
+      "Ġraw",
+      "Ġstrings",
+      "Ċ",
+      "Ġused",
+      "Ġfor",
+      "Ġex",
+      "posing",
+      "Ġsk"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Helma",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "Notice",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "contents",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "subject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "Helma",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 13,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "Version",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "20theLicense",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "You",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "may",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "not",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "use",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "except",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "compliance",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 28,
+        "token": "A",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "copy",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 30,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "httpadelehelmaorgdownloadhelmalicensetxt",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "Copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "19982003",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "Helma",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "Software",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 41,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "Rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "Reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "RCSfile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "Author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "Revision",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "Date",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 48,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 49,
+        "token": "helmaframeworkcore",
+        "type": "identifier",
+        "shap_value": 0.32445786202498433
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "helmaobjectmodeldbDbMapping",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "helmautilResourceProperties",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "helmautilWrappedMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "helmaframeworkrepositoryResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "helmaframeworkrepositoryRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "helmaframeworkrepositoryResourceTracker",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "helmaframeworkrepositoryFileResource",
+        "type": "identifier",
+        "shap_value": 0.7456363083159372
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "helmascriptingScriptingEngine",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "javaio",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "javautil",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "The",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "Prototype",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 72,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "represents",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "Script",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "prototypestype",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 76,
+        "token": "defined",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "Helma",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "application",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "manages",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "prototypes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "templates",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "functions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "actions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "well",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "optional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "about",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "mapping",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "type",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "relational",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "database",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "table",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "Prototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "app",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "prototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "belongs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 116,
+        "token": "Application",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "app",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "prototype's",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "natural",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 123,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "lower",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "case",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 126,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "lowerCaseName",
+        "type": "identifier",
+        "shap_value": 0.15824182182002333
+      },
+      {
+        "index": 130,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "prototype's",
+        "type": "identifier",
+        "shap_value": 0.007908785999976353
+      },
+      {
+        "index": 132,
+        "token": "resources",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "Resource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 134,
+        "token": "resources",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "tells",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "us",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 138,
+        "token": "checksum",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 139,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "repositories",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "time",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "we",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 146,
+        "token": "last",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "updated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "them",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 150,
+        "token": "lastChecksum1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 151,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 152,
+        "token": "time",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 153,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 154,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 155,
+        "token": "any",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 156,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 157,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 158,
+        "token": "prototype's",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 159,
+        "token": "files",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 160,
+        "token": "were",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 161,
+        "token": "found",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 162,
+        "token": "updated",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 163,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 164,
+        "token": "last",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 165,
+        "token": "time",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 166,
+        "token": "volatile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 167,
+        "token": "long",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 168,
+        "token": "lastCodeUpdate",
+        "type": "identifier",
+        "shap_value": 0.05965671137563909
+      },
+      {
+        "index": 169,
+        "token": "0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 170,
+        "token": "TreeSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 171,
+        "token": "code",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 172,
+        "token": "TreeSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 173,
+        "token": "skins",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 174,
+        "token": "HashMap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 175,
+        "token": "trackers",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 176,
+        "token": "TreeSet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 177,
+        "token": "repositories",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 178,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 179,
+        "token": "map",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 180,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 181,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 182,
+        "token": "prototype's",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 183,
+        "token": "skins",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 184,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 185,
+        "token": "raw",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 186,
+        "token": "strings",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 187,
+        "token": "used",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 188,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 189,
+        "token": "exposing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 190,
+        "token": "sk",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Helma",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Notice",
+        "identifier",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "contents",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "subject",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Helma",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "Version",
+        "identifier",
+        0.0
+      ],
+      [
+        "20theLicense",
+        "identifier",
+        0.0
+      ],
+      [
+        "You",
+        "identifier",
+        0.0
+      ],
+      [
+        "may",
+        "identifier",
+        0.0
+      ],
+      [
+        "not",
+        "identifier",
+        0.0
+      ],
+      [
+        "use",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "except",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "compliance",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "A",
+        "identifier",
+        0.0
+      ],
+      [
+        "copy",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpadelehelmaorgdownloadhelmalicensetxt",
+        "identifier",
+        0.0
+      ],
+      [
+        "Copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "19982003",
+        "identifier",
+        0.0
+      ],
+      [
+        "Helma",
+        "identifier",
+        0.0
+      ],
+      [
+        "Software",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "Rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "Reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "RCSfile",
+        "identifier",
+        0.0
+      ],
+      [
+        "Author",
+        "identifier",
+        0.0
+      ],
+      [
+        "Revision",
+        "identifier",
+        0.0
+      ],
+      [
+        "Date",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "package",
+        "syntax",
+        0.05965671137563909
+      ],
+      [
+        "helmaframeworkcore",
+        "identifier",
+        0.32445786202498433
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaobjectmodeldbDbMapping",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmautilResourceProperties",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmautilWrappedMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryResourceTracker",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmaframeworkrepositoryFileResource",
+        "identifier",
+        0.7456363083159372
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "helmascriptingScriptingEngine",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaio",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautil",
+        "syntax",
+        0.0
+      ],
+      [
+        "The",
+        "identifier",
+        0.0
+      ],
+      [
+        "Prototype",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "represents",
+        "identifier",
+        0.0
+      ],
+      [
+        "Script",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototypestype",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "defined",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "Helma",
+        "identifier",
+        0.0
+      ],
+      [
+        "application",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "manages",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototypes",
+        "identifier",
+        0.0
+      ],
+      [
+        "templates",
+        "identifier",
+        0.0
+      ],
+      [
+        "functions",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "actions",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "well",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "optional",
+        "identifier",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "about",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "mapping",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "type",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "relational",
+        "identifier",
+        0.0
+      ],
+      [
+        "database",
+        "identifier",
+        0.0
+      ],
+      [
+        "table",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "Prototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "app",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "belongs",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "Application",
+        "identifier",
+        0.0
+      ],
+      [
+        "app",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototype's",
+        "identifier",
+        0.0
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "natural",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "lower",
+        "identifier",
+        0.0
+      ],
+      [
+        "case",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "lowerCaseName",
+        "identifier",
+        0.15824182182002333
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototype's",
+        "identifier",
+        0.007908785999976353
+      ],
+      [
+        "resources",
+        "identifier",
+        0.0
+      ],
+      [
+        "Resource",
+        "identifier",
+        0.0
+      ],
+      [
+        "resources",
+        "identifier",
+        0.0
+      ],
+      [
+        "tells",
+        "identifier",
+        0.0
+      ],
+      [
+        "us",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "checksum",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "repositories",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "time",
+        "identifier",
+        0.0
+      ],
+      [
+        "we",
+        "identifier",
+        0.0
+      ],
+      [
+        "last",
+        "identifier",
+        0.0
+      ],
+      [
+        "updated",
+        "identifier",
+        0.0
+      ],
+      [
+        "them",
+        "identifier",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastChecksum1",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "time",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "any",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototype's",
+        "identifier",
+        0.0
+      ],
+      [
+        "files",
+        "identifier",
+        0.0
+      ],
+      [
+        "were",
+        "identifier",
+        0.0
+      ],
+      [
+        "found",
+        "identifier",
+        0.0
+      ],
+      [
+        "updated",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "last",
+        "identifier",
+        0.0
+      ],
+      [
+        "time",
+        "identifier",
+        0.0
+      ],
+      [
+        "volatile",
+        "identifier",
+        0.0
+      ],
+      [
+        "long",
+        "syntax",
+        0.0
+      ],
+      [
+        "lastCodeUpdate",
+        "identifier",
+        0.05965671137563909
+      ],
+      [
+        "0",
+        "identifier",
+        0.0
+      ],
+      [
+        "TreeSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "code",
+        "identifier",
+        0.0
+      ],
+      [
+        "TreeSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "skins",
+        "identifier",
+        0.0
+      ],
+      [
+        "HashMap",
+        "identifier",
+        0.0
+      ],
+      [
+        "trackers",
+        "identifier",
+        0.0
+      ],
+      [
+        "TreeSet",
+        "identifier",
+        0.0
+      ],
+      [
+        "repositories",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "map",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "prototype's",
+        "identifier",
+        0.0
+      ],
+      [
+        "skins",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "raw",
+        "identifier",
+        0.0
+      ],
+      [
+        "strings",
+        "identifier",
+        0.0
+      ],
+      [
+        "used",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "exposing",
+        "identifier",
+        0.0
+      ],
+      [
+        "sk",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.8924686032929512,
+    "syntax_shap_sum": 0.05965671137563909,
+    "identifier_count": 167,
+    "syntax_count": 24,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      70,
+      71,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      127,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184,
+      185,
+      186,
+      187,
+      189,
+      190
+    ],
+    "syntax_indices": [
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      67,
+      68,
+      69,
+      72,
+      82,
+      106,
+      107,
+      108,
+      125,
+      126,
+      128,
+      149,
+      167,
+      188
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Prototype",
+    "correct": false,
+    "confidence": 0.5503191351890564
+  },
+  "ground_truth": {
+    "true_pattern": "Prototype",
+    "correct": false
+  }
+}

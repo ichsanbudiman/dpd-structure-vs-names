@@ -1,0 +1,1575 @@
+{
+  "sample_index": 940,
+  "sample_metadata": {
+    "original_text": "package org.red5.server.net.proxy;\n\n\n\nimport java.io.File;\nimport java.io.FileOutputStream;\nimport java.net.InetSocketAddress;\nimport java.nio.channels.WritableByteChannel;\n\nimport org.apache.mina.common.ByteBuffer;\nimport org.apache.mina.common.ConnectFuture;\nimport org.apache.mina.common.IoHandlerAdapter;\nimport org.apache.mina.common.IoSession;\nimport org.apache.mina.filter.codec.ProtocolCodecFactory;\nimport org.apache.mina.filter.codec.ProtocolCodecFilter;\nimport org.apache.mina.transport.socket.nio.SocketConnector;\nimport org.apache.mina.transport.socket.nio.SocketSessionConfig;\nimport org.red5.server.net.protocol.ProtocolState;\nimport org.red5.server.net.rtmp.codec.RTMP;\nimport org.red5.server.net.rtmp.message.Header;\nimport org.red5.server.net.rtmp.message.Packet;\nimport org.slf4j.Logger;\nimport org.slf4j.LoggerFactory;\nimport org.springframework.context.ResourceLoaderAware;\nimport org.springframework.core.io.ResourceLoader;\n\npublic class DebugProxyHandler extends IoHandlerAdapter implements\n\t\tResourceLoaderAware {\n\n\tprotected static Logger log = LoggerFactory.getLogger(DebugProxyHandler.class\n\t\t\t.getName());\n\n\tprivate ResourceLoader loader;\n\n\tprivate ProtocolCodecFactory codecFactory;\n\n\tprivate InetSocketAddress forward;\n\n\tprivate String dumpTo = \"./dumps/\";\n\n\t\n    public void setResourceLoader(ResourceLoader loader) {\n\t\tthis.loader = loader;\n\t}\n\n\t\n    public void setCodecFactory(ProtocolCodecFactory codecFactory) {\n\t\tthis.codecFactory = codecFactory;\n\t}\n\n\t\n    public void setForward(String forward) {\n\t\tint split = forward.indexOf(':');\n\t\tString host = forward.substring(0, split);\n\t\tint port = Integer.parseInt(forward.substring(split + 1, forward\n\t\t\t\t.length()));\n\t\tthis.forward = new InetSocketAddress(host, port);\n\t}\n\n\t\n    public void setDumpTo(String dumpTo) {\n\t\tthis.dumpTo = dumpTo;\n\t}\n\n\t\n    @Override\n\tpublic void sessionOpened(IoSession session) throws Exception {\n\t\t\n\n\t\tSocketSessionConfig ssc = (SocketSessionConfig) session.getConfig();\n\t\tssc.setTcpNoDelay(true);\n\t\t\n\t\t\n\n\t\tsuper.sessionOpened(session);\n\n\t}\n\n\t\n    @Override\n\tpublic void sessionCreated(IoSession session) throws Exception {\n\n\t\tboolean isClient = session.getRemoteAddress().equals(forward);\n\t\t\n\n\t\tif (log.isDebugEnabled()) {\n\t\t\tlog.debug(\"Is downstream: \" + isClient);\n\n\t\t\tsession.setAttribute(ProtocolState.SESSION_KEY, new RTMP(isClient));\n\n\t\t\tsession.getFilterChain().addFirst(\"protocol\",\n\t\t\t\t\tnew ProtocolCodecFilter(codecFactory));\n\t\t}\n\n\t\tsession.getFilterChain().addFirst(\"proxy\",\n\t\t\t\tnew ProxyFilter(isClient ? \"client\" : \"server\"));\n\n\t\tif (true) {\n\n\t\t\tString fileName = System.currentTimeMillis() + '_'\n\t\t\t\t\t+ forward.getHostName() + '_' + forward.getPort() + '_'\n\t\t\t\t\t+ (isClient ? \"DOWNSTREAM\" : \"UPSTREAM\");\n\n\t\t\tFile headersFile = loader.getResource(dumpTo + fileName + \".cap\")\n\t\t\t\t\t.getFile();\n\t\t\theadersFile.createNewFile();\n\n\t\t\tFile rawFile = loader.getResource(dumpTo + fileName + \".raw\")\n\t\t\t\t\t.getFile();\n\t\t\trawFile.createNewFile();\n\n\t\t\tFileOutputStream headersFos = new FileOutputStream(headersFile);\n\t\t\tWritableByteChannel headers = headersFos.getChannel();\n\n\t\t\tFileOutputStream rawFos = new FileOutputStream(rawFile);\n\t\t\tWritableByteChannel raw = rawFos.getChannel();\n\n\t\t\tByteBuffer header = ByteBuffer.allocate(1);\n\t\t\theader.put((byte) (isClient ? 0x00 : 0x01));\n\t\t\theader.flip();\n\t\t\theaders.write(header.buf());\n\n\t\t\tsession.getFilterChain().addFirst(\"dump\",\n\t\t\t\t\tnew NetworkDumpFilter(headers, raw));\n\t\t}\n\n\t\t\n\t\t\n\n\t\tif (!isClient) {\n\t\t\tlog.debug(\"Connecting..\");\n\t\t\tSocketConnector connector = new SocketConnector();\n\t\t\tConnectFuture future = connector.connect(forward, this);\n\t\t\tfuture.join(); \n\t\t\tif (future.isConnected()) {\n\t\t\t\tif (log.isDebugEnabled()) {\n\t\t\t\t\tlog.debug(\"Connected: \" + forward);\n\t\t\t\t}\n\t\t\t\tIoSession client = future.getSession();\n\t\t\t\tclient.setAttribute(ProxyFilter.FORWARD_KEY, session);\n\t\t\t\tsession.setAttribute(ProxyFilter.FORWARD_KEY, client);\n\t\t\t}\n\t\t}\n\t\tsuper.sessionCreated(session);\n\t}\n\n\t\n    @Override\n\tpublic void messageReceived(IoSession session, Object in) {\n\n\t\tif (!log.isDebugEnabled()) {\n\t\t\treturn;\n\t\t}\n\n\t\tif (in instanceof ByteBuffer) {\n\t\t\tlog.debug(\"Handskake\");\n\t\t\treturn;\n\t\t}\n\n\t\ttry {\n\n\t\t\tfinal Packet packet = (Packet) in;\n\t\t\tfinal Object message = packet.getMessage();\n\t\t\tfinal Header source = packet.getHeader();\n\n\t\t\tlog.debug(\"{}\", source);\n\t\t\tlog.debug(\"{}\", message);\n\n\t\t} catch (RuntimeException e) {\n\t\t\tlog.error(\"Exception\", e);\n\t\t}\n\t}\n\n\t\n    @Override\n\tpublic void exceptionCaught(IoSession session, Throwable cause)\n\t\t\tthrows Exception {\n    \tif (log.isDebugEnabled()) {\n    \t\tlog.debug(\"Exception caught\", cause);\n    \t}\n\t}\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T03:49:46.745466"
+  },
+  "prediction": {
+    "predicted_pattern": "Proxy",
+    "confidence": 0.9989473223686218,
+    "all_class_probabilities": {
+      "AbstractFactory": 6.935876444913447e-05,
+      "Adapter": 8.133606752380729e-05,
+      "Builder": 1.5738554793642834e-05,
+      "Decorator": 0.0002315003366675228,
+      "Facade": 0.00019068850087933242,
+      "FactoryMethod": 7.540233491454273e-05,
+      "Memento": 5.1489849283825606e-05,
+      "None": 2.4292367015732452e-05,
+      "Observer": 0.00010846147779375315,
+      "Prototype": 9.972776024369523e-05,
+      "Proxy": 0.9989473223686218,
+      "Singleton": 3.468257636995986e-05,
+      "Visitor": 7.005505176493898e-05
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "red",
+      "5",
+      "server",
+      "net",
+      "proxy",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "OutputStream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "In",
+      "et",
+      "SocketAddress",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "n",
+      "io",
+      "channels",
+      "Writable",
+      "Byte",
+      "Channel",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "common",
+      "ByteBuffer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "common",
+      "Connect",
+      "Future",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "common",
+      "Io",
+      "Handler",
+      "Adapter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "common",
+      "Io",
+      "Session",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "filter",
+      "codec",
+      "Protocol",
+      "Codec",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "filter",
+      "codec",
+      "Protocol",
+      "Codec",
+      "Filter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "transport",
+      "socket",
+      "n",
+      "io",
+      "Socket",
+      "Connector",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "min",
+      "a",
+      "transport",
+      "socket",
+      "n",
+      "io",
+      "Socket",
+      "Session",
+      "Config",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "red",
+      "5",
+      "server",
+      "net",
+      "protocol",
+      "Protocol",
+      "State",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "red",
+      "5",
+      "server",
+      "net",
+      "rt",
+      "mp",
+      "codec",
+      "RT",
+      "MP",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "red",
+      "5",
+      "server",
+      "net",
+      "rt",
+      "mp",
+      "message",
+      "Header",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "red",
+      "5",
+      "server",
+      "net",
+      "rt",
+      "mp",
+      "message",
+      "Packet",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "sl",
+      "f",
+      "4",
+      "j",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "sl",
+      "f",
+      "4",
+      "j",
+      "Logger",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "s",
+      "pring",
+      "framework",
+      "context",
+      "Resource",
+      "Loader",
+      "Aware",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "s",
+      "pring",
+      "framework",
+      "core",
+      "io",
+      "Resource",
+      "Loader",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠDebug",
+      "Proxy",
+      "Handler",
+      "Ġextends",
+      "ĠIo",
+      "Handler",
+      "Adapter",
+      "Ġimplements",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Resource",
+      "Loader",
+      "Aware",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "protected",
+      "Ġstatic",
+      "ĠLogger",
+      "Ġlog",
+      "ĠLogger",
+      "Factory",
+      "get",
+      "Logger",
+      "Debug",
+      "Proxy",
+      "Handler",
+      "class",
+      "Ċ",
+      "ĉĉ",
+      "ĉ",
+      "getName",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠResource",
+      "Loader",
+      "Ġloader",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠProtocol",
+      "Codec",
+      "Factory",
+      "Ġcodec",
+      "Factory",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠInetSocketAddress",
+      "Ġforward",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "private",
+      "ĠString",
+      "Ġdump",
+      "To",
+      "dum",
+      "ps",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "ĠsetResource",
+      "Loader",
+      "Resource",
+      "Loader",
+      "Ġloader",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "loader",
+      "Ġloader",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "Codec",
+      "Factory",
+      "Protocol",
+      "Codec",
+      "Factory",
+      "Ġcodec",
+      "Factory",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "codec",
+      "Factory",
+      "Ġcodec",
+      "Factory",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ġpublic",
+      "Ġvoid",
+      "Ġset",
+      "Forward",
+      "String",
+      "Ġforward",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "int",
+      "Ġsplit",
+      "Ġforward",
+      "indexOf",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "String",
+      "Ġhost",
+      "Ġforward",
+      "substring",
+      "0",
+      "Ġsplit",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "int",
+      "Ġport",
+      "ĠInteger",
+      "parse",
+      "Int",
+      "forward",
+      "substring",
+      "split",
+      "Ġ1",
+      "Ġforward",
+      "Ċ",
+      "ĉĉĉ",
+      "ĉ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgred5servernetproxy",
+        "type": "identifier",
+        "shap_value": 3.1610100099549543
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 1.3994188479762713
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioFileOutputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.16664623472380796
+      },
+      {
+        "index": 7,
+        "token": "javanetInetSocketAddress",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javaniochannelsWritableByteChannel",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgapacheminacommonByteBuffer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapacheminacommonConnectFuture",
+        "type": "identifier",
+        "shap_value": 0.2871343266621377
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapacheminacommonIoHandlerAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapacheminacommonIoSession",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapacheminafiltercodecProtocolCodecFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapacheminafiltercodecProtocolCodecFilter",
+        "type": "identifier",
+        "shap_value": 1.7375241629490699
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapacheminatransportsocketnioSocketConnector",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapacheminatransportsocketnioSocketSessionConfig",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgred5servernetprotocolProtocolState",
+        "type": "identifier",
+        "shap_value": 0.49121812219769734
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgred5servernetrtmpcodecRTMP",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgred5servernetrtmpmessageHeader",
+        "type": "identifier",
+        "shap_value": 0.29173298629395883
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgred5servernetrtmpmessagePacket",
+        "type": "identifier",
+        "shap_value": 0.40770151409773936
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgslf4jLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgslf4jLoggerFactory",
+        "type": "identifier",
+        "shap_value": -0.17124489435562887
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgspringframeworkcontextResourceLoaderAware",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgspringframeworkcoreioResourceLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "DebugProxyHandler",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "IoHandlerAdapter",
+        "type": "identifier",
+        "shap_value": -0.004598659631821131
+      },
+      {
+        "index": 47,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "ResourceLoaderAware",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "Logger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "log",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "LoggerFactorygetLoggerDebugProxyHandlerclass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "ĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "getName",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "ResourceLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "loader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "ProtocolCodecFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "codecFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "InetSocketAddress",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "forward",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.29173298629395866
+      },
+      {
+        "index": 66,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "dumpTodumps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "setResourceLoaderResourceLoader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "loader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "thisloader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "loader",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "setCodecFactoryProtocolCodecFactory",
+        "type": "identifier",
+        "shap_value": -0.004598659631821131
+      },
+      {
+        "index": 77,
+        "token": "codecFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "thiscodecFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "codecFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "setForwardString",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "forward",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "split",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "forwardindexOf",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "host",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "forwardsubstring0",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "split",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "port",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "IntegerparseIntforwardsubstringsplit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "forward",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "ĉĉĉ",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgred5servernetproxy",
+        "identifier",
+        3.1610100099549543
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        1.3994188479762713
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFileOutputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.16664623472380796
+      ],
+      [
+        "javanetInetSocketAddress",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaniochannelsWritableByteChannel",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminacommonByteBuffer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminacommonConnectFuture",
+        "identifier",
+        0.2871343266621377
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminacommonIoHandlerAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminacommonIoSession",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminafiltercodecProtocolCodecFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminafiltercodecProtocolCodecFilter",
+        "identifier",
+        1.7375241629490699
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminatransportsocketnioSocketConnector",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheminatransportsocketnioSocketSessionConfig",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgred5servernetprotocolProtocolState",
+        "identifier",
+        0.49121812219769734
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgred5servernetrtmpcodecRTMP",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgred5servernetrtmpmessageHeader",
+        "identifier",
+        0.29173298629395883
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgred5servernetrtmpmessagePacket",
+        "identifier",
+        0.40770151409773936
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgslf4jLoggerFactory",
+        "identifier",
+        -0.17124489435562887
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgspringframeworkcontextResourceLoaderAware",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgspringframeworkcoreioResourceLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "DebugProxyHandler",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "IoHandlerAdapter",
+        "identifier",
+        -0.004598659631821131
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "ResourceLoaderAware",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "Logger",
+        "identifier",
+        0.0
+      ],
+      [
+        "log",
+        "identifier",
+        0.0
+      ],
+      [
+        "LoggerFactorygetLoggerDebugProxyHandlerclass",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉ",
+        "identifier",
+        0.0
+      ],
+      [
+        "getName",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ResourceLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "loader",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "ProtocolCodecFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "codecFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "InetSocketAddress",
+        "identifier",
+        0.0
+      ],
+      [
+        "forward",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.29173298629395866
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "dumpTodumps",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setResourceLoaderResourceLoader",
+        "identifier",
+        0.0
+      ],
+      [
+        "loader",
+        "identifier",
+        0.0
+      ],
+      [
+        "thisloader",
+        "identifier",
+        0.0
+      ],
+      [
+        "loader",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setCodecFactoryProtocolCodecFactory",
+        "identifier",
+        -0.004598659631821131
+      ],
+      [
+        "codecFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "thiscodecFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "codecFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.0
+      ],
+      [
+        "setForwardString",
+        "identifier",
+        0.0
+      ],
+      [
+        "forward",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "split",
+        "identifier",
+        0.0
+      ],
+      [
+        "forwardindexOf",
+        "identifier",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "host",
+        "identifier",
+        0.0
+      ],
+      [
+        "forwardsubstring0",
+        "identifier",
+        0.0
+      ],
+      [
+        "split",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "port",
+        "identifier",
+        0.0
+      ],
+      [
+        "IntegerparseIntforwardsubstringsplit",
+        "identifier",
+        0.0
+      ],
+      [
+        "1",
+        "identifier",
+        0.0
+      ],
+      [
+        "forward",
+        "identifier",
+        0.0
+      ],
+      [
+        "ĉĉĉ",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 6.195878908536287,
+    "syntax_shap_sum": 1.5245055995464218,
+    "identifier_count": 52,
+    "syntax_count": 45,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      44,
+      46,
+      48,
+      51,
+      52,
+      53,
+      54,
+      55,
+      57,
+      58,
+      60,
+      61,
+      63,
+      64,
+      67,
+      70,
+      71,
+      72,
+      73,
+      76,
+      77,
+      78,
+      79,
+      82,
+      83,
+      85,
+      86,
+      88,
+      89,
+      90,
+      92,
+      93,
+      94,
+      95,
+      96
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      43,
+      45,
+      47,
+      49,
+      50,
+      56,
+      59,
+      62,
+      65,
+      66,
+      68,
+      69,
+      74,
+      75,
+      80,
+      81,
+      84,
+      87,
+      91
+    ],
+    "predicted_pattern": "Proxy",
+    "true_pattern": "Proxy",
+    "correct": true,
+    "confidence": 0.9989473223686218
+  },
+  "ground_truth": {
+    "true_pattern": "Proxy",
+    "correct": true
+  }
+}

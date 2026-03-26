@@ -1,0 +1,1471 @@
+{
+  "sample_index": 109,
+  "sample_metadata": {
+    "original_text": "/*\n * JBoss, Home of Professional Open Source.\n *\n * See the LEGAL.txt file distributed with this work for information regarding copyright ownership and licensing.\n *\n * See the AUTHORS.txt file distributed with this work for a full listing of individual contributors.\n */\npackage org.teiid.designer.core.search.runtime;\n\nimport java.util.Collection;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\n\nimport org.eclipse.core.runtime.IPath;\nimport org.eclipse.emf.common.notify.AdapterFactory;\nimport org.eclipse.emf.common.util.EList;\nimport org.eclipse.emf.common.util.URI;\nimport org.eclipse.emf.ecore.EClass;\nimport org.eclipse.emf.ecore.EObject;\nimport org.eclipse.emf.ecore.EReference;\nimport org.eclipse.emf.ecore.util.EcoreUtil;\nimport org.eclipse.emf.edit.provider.IItemLabelProvider;\nimport org.eclipse.xsd.XSDSimpleTypeDefinition;\nimport org.teiid.core.id.UUID;\nimport org.teiid.core.util.CoreStringUtil;\nimport org.teiid.designer.core.ModelEditor;\nimport org.teiid.designer.core.ModelerCore;\nimport org.teiid.designer.core.index.IndexConstants;\nimport org.teiid.designer.core.index.WordEntry;\nimport org.teiid.designer.core.metadata.runtime.RuntimeAdapter;\nimport org.teiid.designer.core.metamodel.aspect.AspectManager;\nimport org.teiid.designer.core.metamodel.aspect.ImportsAspect;\nimport org.teiid.designer.core.metamodel.aspect.relationship.RelationshipAspect;\nimport org.teiid.designer.core.metamodel.aspect.relationship.RelationshipMetamodelAspect;\nimport org.teiid.designer.core.metamodel.aspect.relationship.RelationshipTypeAspect;\nimport org.teiid.designer.core.metamodel.aspect.sql.SqlAnnotationAspect;\nimport org.teiid.designer.core.metamodel.aspect.sql.SqlAspect;\nimport org.teiid.designer.core.metamodel.aspect.sql.SqlDatatypeAspect;\nimport org.teiid.designer.core.workspace.ModelResource;\nimport org.teiid.designer.metamodels.core.ModelImport;\n\n\n/**\n * SearchRuntimeAdapter\n *\n * @since 8.0\n */\npublic class SearchRuntimeAdapter extends RuntimeAdapter {\n\n\tpublic static void addObjectSearchWords(final EObject eObject, final String modelPath, final List wordEntries) {\n\n\t    // add eObject search words\n\t    addEObjectSearchWords(eObject, modelPath, wordEntries);\n\n        // add typed eObject search words\n        addTypedObjectSearchWords(eObject, modelPath, wordEntries);\n\n        // add annotated eObject search words\n        addAnnotatedObjectSearchWords(eObject, modelPath, wordEntries);\n\n\t\t// add words for model imports references\n\t\taddModelImportsSearchWords(eObject, modelPath, wordEntries);\n\n\t\t// add words for uni directional references\n\t\taddUniDirectionalReferencesSearchWords(eObject, wordEntries);\n\n\t\t// add any relationship search words\n\t\taddRelationshipIndexWords(eObject, modelPath, wordEntries);\n\t}\n\n    /**\n     * Create a {@link WordEntry}\n     * instance representing a \"typed\" EObject.  A \"typed\" EObject is one\n     * that references a datatype such as a Relational.Column or a\n     * XSDSimpleTypeDefinition (references a basetype).\n     * This resulting WordEntry is of the form:\n     * recordType|objectID|name|fullname|uri|datatypeName|datatypeID|runtimeType|modelPath|metaclassURI|\n     */\n\tpublic static void addTypedObjectSearchWords(final EObject eObject, final String modelPath, final Collection wordEntries) {\n\n        if (eObject == null) {\n            return;\n        }\n        final EClass eClass = eObject.eClass();\n        final ModelEditor editor = ModelerCore.getModelEditor();\n        for (final Iterator iter = eClass.getEReferences().iterator(); iter.hasNext();) {\n            final EReference eRef = (EReference)iter.next();\n\n            // If this is the datatype feature, create a search index for it\n            if (editor.isDatatypeFeature(eObject, eRef)) {\n\n                // Get the referenced datatype ...\n                final Object value = eObject.eGet(eRef);\n                if (value == null) {\n                    continue;\n                }\n                if (value instanceof EObject) {\n                    final EObject datatype = (EObject)value;\n                    final StringBuffer sb  = new StringBuffer(getIniitalBufferSize());\n                    final String objectID  = createTypedObjectSearchWord(eObject, datatype, modelPath, sb);\n\n                    addNewWordEntryToList(objectID, sb, wordEntries);\n\n                } else if (value instanceof List) {\n                    final Object[] values = ((List)value).toArray();\n                    for (int i = 0; i != values.length; ++i) {\n                        Object obj = values[i];\n                        if (obj instanceof EObject) {\n                            final EObject datatype = (EObject)obj;\n                            final StringBuffer sb  = new StringBuffer(getIniitalBufferSize());\n                            final String objectID  = createTypedObjectSearchWord(eObject, datatype, modelPath, sb);\n\n                            addNewWordEntryToList(objectID, sb, wordEntries);\n                        }\n                    }\n                }\n            }\n        }\n\t}\n\n    /**\n     * Create a {@link WordEntry}\n     * instance representing a typed EObject.  This resulting WordEntry is of the form:\n     * recordType|objectID|name|fullname|uri|datatypeName|datatypeID|runtimeType|modelPath|metaclassURI|\n     */\n    private static String createTypedObjectSearchWord(final EObject eObject, final EObject datatype,\n                                                      final String modelPath, final StringBuffer sb) {\n\n        final ModelEditor editor = ModelerCore.getModelEditor();\n\n        sb.append(IndexConstants.SEARCH_RECORD_TYPE.TYPED_OBJECT);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // Append the object UUID\n        String objectID = getObjectIdString(eObject);\n\n        appendID(objectID, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the name of the eObject\n        SqlAspect sqlAspect = AspectManager.getSqlAspect(eObject);\n        String name = (sqlAspect != null ? sqlAspect.getName(eObject) : editor.getName(eObject));\n        appendObject(name, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the fullname of the eObject\n        String fullname = (sqlAspect != null ? sqlAspect.getFullName(eObject) : name);\n        appendObject(fullname, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the uri of the eObject\n        Object uri = editor.getUri(eObject);\n        appendObject(uri, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the referenced datatype name\n        SqlDatatypeAspect dtSqlAspect = (SqlDatatypeAspect) AspectManager.getSqlAspect(datatype);\n        name = (dtSqlAspect != null ? dtSqlAspect.getName(datatype) : editor.getName(datatype));\n        appendObject(name, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the referenced datatype ID\n        objectID = (dtSqlAspect != null ? dtSqlAspect.getUuidString(datatype) : getObjectIdString(datatype));\n\n        appendID(objectID, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the referenced datatype's runtime type\n        String runtimeType = (dtSqlAspect != null ? dtSqlAspect.getRuntimeTypeName(datatype) : null);\n        appendObject(runtimeType, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get path to the model path\n        appendObject(modelPath, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // Append the meta-class URI\n        appendURI(eObject.eClass(), sb, true);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        return objectID;\n    }\n\n    /**\n     * Create a {@link WordEntry}\n     * instance representing an EObject.  This resulting WordEntry is of the form:\n     * recordType|objectID|upperName|name|fullname|uri|modelPath|metaclassURI|\n     */\n    public static void addEObjectSearchWords(final EObject eObject, final String modelPath, final Collection wordEntries) {\n\n        // get objectID\n        String objectID = getObjectIdString(eObject);\n\n        // look up sql aspect\n        SqlAspect sqlAspect = AspectManager.getSqlAspect(eObject);\n\n        // Get the name of the eObject\n        String name = (sqlAspect != null ? sqlAspect.getName(eObject) : ModelerCore.getModelEditor().getName(eObject));\n\n        // Get the fullname of the eObject\n        String fullname = (sqlAspect != null ? sqlAspect.getFullName(eObject) : null);\n\n        // Get the uri of the eObject\n        URI uri = ModelerCore.getModelEditor().getUri(eObject);\n\n        // Get the meta-class URI\n        EClass metaClass = eObject.eClass();\n\n        // Create the search word and add it to the collection of entries\n        addEObjectSearchWords(objectID, name, fullname, uri, modelPath, metaClass, wordEntries);\n\n        // If the EObject represents a XSDSimpleTypeDefinition then we need to be able to\n        // search for it using either a UUID (if one exists) or the URI fragment.  If an\n        // index record has already been added for the UUID then add a second one for the\n        // URI fragment.\n        if (eObject instanceof XSDSimpleTypeDefinition && objectID.startsWith(UUID.PROTOCOL)) {\n            if(eObject.eIsProxy()) {\n                URI proxyURI = EcoreUtil.getURI(eObject);\n                if(proxyURI != null) {\n                    objectID = proxyURI.fragment();\n                }\n            } else {\n                objectID = eObject.eResource().getURIFragment(eObject);\n            }\n            addEObjectSearchWords(objectID, name, fullname, uri, modelPath, metaClass, wordEntries);\n        }\n\n    }\n\n    /**\n     * Create a {@link WordEntry}\n     * instance representing an EObject.  This resulting WordEntry is of the form:\n     * recordType|objectID|upperName|name|fullname|uri|modelPath|metaclassURI|\n     */\n    public static void addEObjectSearchWords(final String objectID, final String name, final String fullname,\n                                             final URI uri, final String modelPath, final EClass metaClass,\n                                             final Collection wordEntries) {\n\n        // Construct a string containing the EObject information\n        final StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n        sb.append(IndexConstants.SEARCH_RECORD_TYPE.OBJECT);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // Append the object UUID\n        appendID(objectID, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the upper name of the eObject\n        String upperName = (name != null ? name.toUpperCase() : null);\n        appendObject(upperName, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the name of the eObject\n        appendObject(name, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the fullname of the eObject\n        appendObject(fullname, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get the uri of the eObject\n        appendObject(uri, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // get path to the model\n        appendObject(modelPath, sb);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        // Append the meta-class URI\n        appendURI(metaClass, sb, true);\n        sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n        addNewWordEntryToList(objectID, sb, wordEntries);\n    }\n\n    /**\n     * Create a {@link WordEntry}\n     * instance representing an annotated EObject.  This resulting WordEntry is of the form:\n     * recordType|objectID|name|fullname|uri|tags|description|modelPath|metaclassURI|\n     */\n    public static void addAnnotatedObjectSearchWords(final EObject eObject, final String modelPath, final Collection wordEntries) {\n\n        final SqlAspect sqlAspect = AspectManager.getSqlAspect(eObject);\n        if (sqlAspect != null && sqlAspect instanceof SqlAnnotationAspect) {\n            SqlAnnotationAspect sqlAnnotationAspect = (SqlAnnotationAspect) sqlAspect;\n\n            // Construct a string containing the EObject information\n            final StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n            sb.append(IndexConstants.SEARCH_RECORD_TYPE.ANNOTATION);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // Append the object UUID\n            String objectID = getObjectIdString(sqlAnnotationAspect.getObjectID(eObject));\n\n            appendID(objectID, sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // get the name of the eObject\n            String name = sqlAnnotationAspect.getName(eObject);\n            appendObject(name, sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // get the fullname of the eObject\n            String fullname = sqlAnnotationAspect.getFullName(eObject);\n            appendObject(fullname, sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // get the uri of the eObject\n            Object uri = sqlAnnotationAspect.getURI(eObject);\n            appendObject(uri, sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // get the tags\n            Map tags = sqlAnnotationAspect.getTags(eObject);\n            appendStrings(tags,IndexConstants.RECORD_STRING.LIST_DELIMITER,sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // Append the upper case form of the description\n            String description = sqlAnnotationAspect.getDescription(eObject);\n            if (description != null) {\n                description = description.toUpperCase();\n            }\n            appendObject(description,sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // get path to the model\n            appendObject(modelPath, sb);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            // Append the meta-class URI (this requires the eClass of the annotated object)\n            appendURI(sqlAnnotationAspect.getMetaclassURI(eObject), sb, false);\n            sb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n            addNewWordEntryToList(objectID, sb, wordEntries);\n        }\n    }\n\n\tpublic static void addUniDirectionalReferencesSearchWords(final EObject eObject, final Collection wordEntries) {\n\n\t\t// Append the meta-class URI\n\t\tfinal EClass eClass = eObject.eClass();\n        final Collection references = eClass.getEAllReferences();\n\t\tfor(final Iterator refIter = references.iterator();refIter.hasNext();) {\n\t\t\t// find the reference feature\n\t\t\tfinal EReference reference = (EReference) refIter.next();\n\n            // Skip containment references ...\n            if ( reference.isContainment() ) {\n                continue;\n            }\n\n            // -----------------------------------------------------------------------------------\n            // Currently (in 4.1) we are only using this information to determine references\n            // for refactoring.  Therefore, we do want NO volatile EReferences and\n            // NO changeable=false EReferences.\n            //\n            // For example, some XSD and UML EReferences are computed/volatile/subsetted, and\n            // thus there are problems performing this indexing.\n            //\n            // RMH 4/21/04\n            // -----------------------------------------------------------------------------------\n            if ( reference.isVolatile() || !reference.isChangeable() ) {\n                continue;\n            }\n\n\t\t\t// Skip bi-directional references (since you can follow the reverse) ...\n\t\t\tif ( reference.getEOpposite() != null ) {\n\t\t\t\tcontinue;\n\t\t\t}\n\n\t\t\t// get the referenced value\n\t\t\tObject value = eObject.eGet(reference);\n            if ( value == null ) {\n                continue;\n            }\n\n\t\t\t// find eObjects in the referenced object\n            if( reference.isMany() ) {\n                for(Iterator valIter = ((EList) value).iterator();valIter.hasNext();) {\n\t\t\t\t\taddUniDirectionalReferenceWord(eObject, (EObject)valIter.next(), wordEntries);\n                }\n            } else {\n\t\t\t\taddUniDirectionalReferenceWord(eObject, (EObject)value, wordEntries);\n\t\t\t}\n\t\t}\n\t}\n\n\tpublic static void addUniDirectionalReferenceWord(final EObject eObject, final EObject referencedObj, final Collection wordEntries) {\n\n        //Added safety check sz\n        if( referencedObj == null || referencedObj.eResource() == null ) return;\n\n\t\t// Construct a string containing the EObject information\n\t\tfinal StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n\t\t// record header\n\t\tsb.append(IndexConstants.SEARCH_RECORD_TYPE.OBJECT_REF);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append the referenced object UUID\n\t\tfinal String objectID = getObjectIdString(referencedObj);\n\t\tappendID(objectID, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append the object UUID\n\t\tappendID(eObject, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\taddNewWordEntryToList(objectID, sb, wordEntries);\n\t}\n\n\tpublic static void addResourceSearchWords(final Object resourceUUID, final IPath resourcePath, final Object resourceURI,\n                                              final String metamodelURI, final String modelType, final Collection wordEntries) {\n\t    if (resourceUUID == null) {\n\t        return;\n        }\n\n\t\t// Construct a string containing the search index info\n\t\tfinal StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n\t\t// record header\n\t\tsb.append(IndexConstants.SEARCH_RECORD_TYPE.RESOURCE);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append uuid\n\t\tappendObject(resourceUUID,sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append path\n\t\tappendObject(resourcePath,sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append the resource URI\n\t\tappendObject(resourceURI,sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append primary metamodel URI\n\t\tappendObject(metamodelURI,sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// Append modelType\n\t\tappendObject(modelType,sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\taddNewWordEntryToList(resourceUUID.toString(), sb, wordEntries);\n\t}\n\n\tpublic static void addModelImportsSearchWords(final EObject eObject, final String modelPath, final Collection wordEntries) {\n\n\t\tImportsAspect importAspect = AspectManager.getModelImportsAspect(eObject);\n\t\tif (importAspect == null) {\n\t\t    return;\n\t\t}\n\t\tIPath path = importAspect.getModelPath(eObject);\n\t\tif(path == null) {\n\t\t\treturn;\n\t\t}\n\n\t\t// Construct a string containing the search index info\n\t\tfinal StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n\t\t// record type\n\t\tsb.append(IndexConstants.SEARCH_RECORD_TYPE.MODEL_IMPORT);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object path of the imported model\n\t\tsb.append(path);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object UUID of the importing model\n\t\tString resourceUUID = importAspect.getModelUuid(eObject);\n\t\t// incase of non-xsds importing xsds\n\t\tif(resourceUUID == null && eObject instanceof ModelImport) {\n\t\t\tModelResource mdlResource = ModelerCore.getModelEditor().findModelResource((ModelImport)eObject);\n\t\t\tif(mdlResource != null) {\n\t\t\t\ttry {\n\t\t\t\t\tresourceUUID = mdlResource.getUuid();\n\t\t\t\t} catch(Exception e) {\n\t\t\t\t\tModelerCore.Util.log(e);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tappendObject(resourceUUID, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object path of the importing model\n\t\tappendObject(modelPath, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\taddNewWordEntryToList(resourceUUID, sb, wordEntries);\n\t}\n\n\t/**\n\t * Create the {@link WordEntry} instance(s)\n\t * to be used as the index file record(s) for this EObject instance.  The word entries\n\t * are added to the list provided by the calling method.\n\t * @param eObject\n\t * @param modelPath Path to the relationship model\n\t * @param wordEntries the list to which WordEntry instances are added\n\t */\n\tpublic static void addRelationshipIndexWords(final Object eObject, final String modelPath, final Collection wordEntries) {\n\t\tRelationshipMetamodelAspect relAspect = AspectManager.getRelationshipAspect((EObject)eObject);\n\t\tif (relAspect == null) {\n\t\t\treturn;\n\t\t}\n\n\t\t// collect word entries for all related objects\n\t\tif (relAspect.isRecordType(IndexConstants.SEARCH_RECORD_TYPE.RELATED_OBJECT)) {\n\t\t\taddRelatedObjectWords((RelationshipAspect)relAspect, (EObject)eObject, wordEntries);\n\t\t}\n\t\t// collect word entries for all relationships\n\t\tif (relAspect.isRecordType(IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP)) {\n\t\t\taddRelationshipWord((RelationshipAspect)relAspect, modelPath, (EObject)eObject, wordEntries);\n\t\t}\n\t\t// collect word entries for all relationship types\n\t\tif (relAspect.isRecordType(IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP_TYPE)) {\n\t\t\taddRelationshipTypeWord((RelationshipTypeAspect)relAspect, (EObject)eObject, wordEntries);\n\t\t}\n\t}\n\n\t/**\n\t * Create {@link WordEntry} instances\n\t * for all related objects in a given relationship.  This resulting <code>WordEntry</code>s\n\t * are of the form:\n\t * ObjectID|relationshipTypeID|relationshipName|relationshipTypeName|relationshipUri|comment\n\t * @param relationAspect The <code>RelationshipAspect</code>\n\t * @param modelPath Path to the relationship model\n\t * @param eObject The <code>EObject</code> of the relationship object\n\t * @param wordEntries The collection of wordEntries to which this word is added\n\t */\n\tpublic static void addRelationshipWord(final RelationshipAspect relationAspect, final String modelPath, final EObject eObject, final Collection wordEntries) {\n\t\t// Construct a string containing the search index info\n\t\tfinal StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n\t\t// record type\n\t\tsb.append(IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object UUID of the relationship\n\t\tObject objectID = relationAspect.getObjectID(eObject);\n\t\tappendID(objectID, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// name of the relationship\n\t\tString name = relationAspect.getName(eObject);\n\t\tString upperName = name != null ? name.toUpperCase() : null;\n\n\t\t// name of the relationship\n\t\tappendID(name, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// upper name\n\t\tappendID(upperName, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object UUID of relationship type\n\t\tappendID(relationAspect.getType(eObject), sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// name of relationship type\n\t\tappendID(relationAspect.getTypeName(eObject), sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// relationship uri\n\t\tURI uri = eObject != null ? EcoreUtil.getURI(eObject) : null;\n\t\tappendObject(uri, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// path to the relationship model\n\t\tappendID(modelPath, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\tString stringID = objectID != null ? objectID.toString() : \"\"+IndexConstants.RECORD_STRING.SPACE; //$NON-NLS-1$\n\t\taddNewWordEntryToList(stringID, sb, wordEntries);\n\t}\n\n\t/**\n\t * Create {@link WordEntry} instances\n\t * for all related objects in a given relationship.  This resulting <code>WordEntry</code>s\n\t * are of the form:\n\t * relationshipTypeName|superTypeID|ObjectID|sourceName|targetRoleName|relationshipUri\n\t * @param relationAspect The <code>RelationshipAspect</code>\n\t * @param eObject The <code>EObject</code> of the relationship object\n\t * @param wordEntries The collection of wordEntries to which this word is added\n\t */\n\tpublic static void addRelationshipTypeWord(final RelationshipTypeAspect relationAspect, final EObject eObject,\n                                               final Collection wordEntries) {\n\n\t\t// Construct a string containing the search index info\n\t\tfinal StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n\t\t// record type\n\t\tsb.append(IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP_TYPE);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// name of the relationship type\n\t\tappendID(relationAspect.getName(eObject), sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object UUID of the relationship super type\n\t\tappendID(relationAspect.getSuperType(eObject), sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object UUID of the relationship type\n\t\tObject objectID = relationAspect.getObjectID(eObject);\n\t\tappendID(objectID, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// name of the relationship source role\n\t\tappendID(relationAspect.getSourceRoleName(eObject), sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// name of the relationship target role\n\t\tappendID(relationAspect.getTargetRoleName(eObject), sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// relationship type uri\n\t\tURI uri = eObject != null ? EcoreUtil.getURI(eObject) : null;\n\t\tappendObject(uri, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\tString relationTypeID = objectID != null ? objectID.toString() : \"\"+IndexConstants.RECORD_STRING.SPACE; //$NON-NLS-1$\n\t\taddNewWordEntryToList(relationTypeID, sb, wordEntries);\n\t}\n\n\t/**\n\t * Create {@link WordEntry} instances\n\t * for all related objects in a given relationship. One entry is made for each of\n\t * the sourceObjects in the relationship to each of its targets and vice versa.\n\t * This resulting <code>WordEntry</code>s are of the form:\n\t * ObjectID|relationshipObjectID|relatedObjID|ObjectMetaclassName|relatedObjmetaclassName|isSource|modelPathofObject|modelPathofRelatedObject\n\t * @param relationAspect The <code>RelationshipAspect</code>\n\t * @param relObject The <code>EObject</code> of the relationship object\n\t * @param wordEntries The collection of wordEntries to which this word is added\n\t */\n\tpublic static void addRelatedObjectWords(final RelationshipAspect relationAspect, final EObject relObject,\n                                             final Collection wordEntries) {\n\n\t\t// iterate over the sources to the relationship\n\t\tIterator srcIter = relationAspect.getSources(relObject).iterator();\n\t\twhile(srcIter.hasNext()) {\n\t\t\tObject srcObj = srcIter.next();\n\t\t\t// iterate over the targets to the relationship\n\t\t\tIterator tgtIter = relationAspect.getTargets(relObject).iterator();\n\t\t\twhile(tgtIter.hasNext()) {\n\t\t\t\tObject tgtObj = tgtIter.next();\n\t\t\t\t// add a word for the relationship of the source to its target\n\t\t\t\taddRelatedObjectWord(srcObj, tgtObj, relationAspect, relObject, true, wordEntries);\n\t\t\t\t// add a word for the relationship of the target to its source\n\t\t\t\taddRelatedObjectWord(tgtObj, srcObj, relationAspect, relObject, false, wordEntries);\n\t\t\t}\n\t\t}\n\t}\n\n\t/**\n\t * Create a {@link WordEntry}\n\t * instance representing a related object.  This resulting WordEntry is of the form:\n\t * ObjectID|relationshipObjectID|relatedObjID|ObjectMetaclassUri|relatedObjmetaclassUri|isSource|uriofObject|uriofRelatedObject\n\t * @param eObject The <code>EObject</code> of the entity involved in the relationship\n\t * @param relatedObj The <code>EObject</code> of the related object\n\t * @param relObject The <code>EObject</code> of the relationship object\n\t * @param isSource boolean indicating if this object is involved as a source in the relationship\n\t * @param wordEntries The collection of wordEntries to which this word is added\n\t */\n\tpublic static void addRelatedObjectWord(Object eObject, Object relatedObj, RelationshipAspect relationAspect,\n                                            EObject relationObj, boolean isSource, final Collection wordEntries) {\n\t\t// Construct a string containing the search index info\n\t\tfinal StringBuffer sb = new StringBuffer(getIniitalBufferSize());\n\n\t\t// record type\n\t\tsb.append(IndexConstants.SEARCH_RECORD_TYPE.RELATED_OBJECT);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object UUID\n\t\tappendID(eObject, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// related object UUID\n\t\tString relatedObjectID = getObjectIdString(relatedObj);\n\t\tappendID(relatedObj, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// relationship UUID\n\t\tappendID(relationObj, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// boolean indicating if the object is involved as a source\n\t\t// in the relationship\n\t\tappendBoolean(isSource, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// related object metaclass URI\n\t\tString metaClassURI = null;\n\t\tif(relatedObj instanceof EObject) {\n\t\t\tmetaClassURI = ModelerCore.getMetamodelRegistry().getMetaClassURI(((EObject) eObject).eClass());\n\t\t}\n\t\tappendObject(metaClassURI, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// related object metaclass URI\n\t\tString relatedClassURI = null;\n\t\tif(relatedObj instanceof EObject) {\n\t\t\trelatedClassURI = ModelerCore.getMetamodelRegistry().getMetaClassURI(((EObject) relatedObj).eClass());\n\t\t}\n\t\tappendObject(relatedClassURI, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\tString sourceRoleName = relationAspect.getSourceRoleName(relationObj);\n\t\tString targetRoleName = relationAspect.getTargetRoleName(relationObj);\n\t\tif(isSource) {\n\t\t\t// get the source role name for this relationship\n\t\t\tappendObject(sourceRoleName, sb);\n\t\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t\t// get the target role name for this relationship\n\t\t\tappendObject(targetRoleName, sb);\n\t\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\t\t} else {\n\t\t\t// get the target role name for this relationship\n\t\t\tappendObject(targetRoleName, sb);\n\t\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t\t// get the source role name for this relationship\n\t\t\tappendObject(sourceRoleName, sb);\n\t\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\t\t}\n\n\t\t// object name\n\t\tString name = eObject instanceof EObject ? getName((EObject)eObject) : null;\n\t\tappendObject(name, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// related object name\n\t\tString relatedName = eObject instanceof EObject ? getName((EObject)relatedObj) : null;\n\t\tappendObject(relatedName, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// object uri\n\t\tURI uri = eObject instanceof EObject ? EcoreUtil.getURI((EObject)eObject) : null;\n\t\tappendObject(uri, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// related object uri\n\t\tURI relatedUri = eObject instanceof EObject ? EcoreUtil.getURI((EObject)relatedObj) : null;\n\t\tappendObject(relatedUri, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// resourcePath\n\t\tModelEditor editor = ModelerCore.getModelEditor();\n\t\tModelResource modelRsc = eObject instanceof EObject ? editor.findModelResource((EObject)eObject) : null;\n\t\tString resourcePath = null;\n\t\tif(modelRsc != null) {\n\t\t\tresourcePath = modelRsc.getPath().toString();\n\t\t}\n\t\tappendObject(resourcePath, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\t// related resourcePath\n\t\tModelResource relatedModelRsc = eObject instanceof EObject ? editor.findModelResource((EObject)relatedObj) : null;\n\t\tString relatedResourcePath = null;\n\t\tif(relatedModelRsc != null) {\n\t\t\trelatedResourcePath = relatedModelRsc.getPath().toString();\n\t\t}\n\t\tappendObject(relatedResourcePath, sb);\n\t\tsb.append(IndexConstants.RECORD_STRING.RECORD_DELIMITER);\n\n\t\taddNewWordEntryToList(relatedObjectID, sb, wordEntries);\n\t}\n\n\tprivate static String getName(EObject eObject) {\n\t\tfinal AdapterFactory adapterFactory = ModelerCore.getMetamodelRegistry().getAdapterFactory();\n\t\tif(adapterFactory != null) {\n\t\t\tfinal IItemLabelProvider provider = (IItemLabelProvider)adapterFactory.adapt(eObject,IItemLabelProvider.class);\n\t\t\tif(provider != null) {\n\t\t\t\treturn provider.getText(eObject);\n\t\t\t}\n\t\t}\n\n\t\treturn null;\n\t}\n\n\t/**\n\t * Return the {@link SearchRecord}\n\t * instances for specified IEntryResult.\n\t * @param record The cgar array that is a search record\n\t * @return The SearchRecord\n\t */\n\tpublic static SearchRecord getSearchRecord(final char[] record) {\n\t\tif (record == null || record.length == 0) {\n\t\t\treturn null;\n\t\t}\n\t\tswitch (record[0]) {\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP: return createRelationshipRecord(record);\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.RELATED_OBJECT: return createRelatedObjectRecord(record);\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP_TYPE: return createRelationshipTypeRecord(record);\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.RELATIONSHIP_ROLE: return null;\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.RESOURCE: return createResourceRecord(record);\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.OBJECT: return createResourceObjectRecord(record);\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.OBJECT_REF: return createResourceObjRefRecord(record);\n\t\t\tcase IndexConstants.SEARCH_RECORD_TYPE.MODEL_IMPORT: return createResourceImportRecord(record);\n            case IndexConstants.SEARCH_RECORD_TYPE.TYPED_OBJECT: return createTypedObjectRecord(record);\n            case IndexConstants.SEARCH_RECORD_TYPE.ANNOTATION: return createAnnotatedObjectRecord(record);\n\t\t\tdefault:\n\t\t\t\tthrow new IllegalArgumentException(ModelerCore.Util.getString(\"RelationshipRuntimeAdapter.Invalid_relationship_search_record_type_{0}_for_creating_RelationshipSearchRecord._1\", record[0])); //$NON-NLS-1$\n\t\t}\n\t}\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.ResourceObjectRecord}\n\t * instances for specified record.  This specified char[] record is of the form:\n     * recordType|objectID|upperName|name|fullname|uri|modelPath|metaclassURI|\n\t * @param record The char array that is a search record\n\t * @return The ResourceImportRecord\n\t */\n\tpublic static ResourceObjectRecord createResourceObjectRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal ResourceObjectRecordImpl objRecord = new ResourceObjectRecordImpl();\n\n\t\t// read each token and set it on the record\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the UUID of the object\n\t\tobjRecord.setUUID((String)tokens.get(tokenIndex++));\n\n        // The next token is the upper name of the object\n        objRecord.setName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name of the object\n\t\tobjRecord.setName((String)tokens.get(tokenIndex++));\n\n        // The next token is the fullname of the object\n        objRecord.setFullname((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the URI of the object\n\t\tobjRecord.setObjectURI((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the resource path\n\t\tobjRecord.setResourcePath((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the URI of the objects metaclass\n\t\tobjRecord.setMetaclassURI((String)tokens.get(tokenIndex++));\n\n\t\treturn objRecord;\n\t}\n\n    /**\n     * Return the {@link org.teiid.designer.core.search.runtime.TypedObjectRecord}\n     * instances for specified record.\n     * This resulting WordEntry is of the form:\n     * recordType|objectID|name|fullname|uri|datatypeName|datatypeID|runtimeType|modelPath|metaclassURI|\n     * @param record The char array that is a search record\n     * @return The TypedObjectRecord\n     */\n    public static TypedObjectRecord createTypedObjectRecord(final char[] record) {\n        final String str = new String(record);\n        final List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n        final TypedObjectRecordImpl objRecord = new TypedObjectRecordImpl();\n\n        // read each token and set it on the record\n        int tokenIndex = 1;\n\n        // The next token is the UUID of the object\n        objRecord.setUUID((String)tokens.get(tokenIndex++));\n\n        // The next token is the name of the object\n        objRecord.setName((String)tokens.get(tokenIndex++));\n\n        // The next token is the fullname of the object\n        objRecord.setFullname((String)tokens.get(tokenIndex++));\n\n        // The next token is the URI of the object\n        objRecord.setObjectURI((String)tokens.get(tokenIndex++));\n\n        // The next token is the name of the referenced datatype\n        objRecord.setDatatypeName((String)tokens.get(tokenIndex++));\n\n        // The next token is the name of the referenced datatype ID\n        objRecord.setDatatypeID((String)tokens.get(tokenIndex++));\n\n        // The next token is the name of the referenced datatype's runtime type\n        objRecord.setRuntimeType((String)tokens.get(tokenIndex++));\n\n        // The next token is the resource path\n        objRecord.setResourcePath((String)tokens.get(tokenIndex++));\n\n        // The next token is the URI of the objects metaclass\n        objRecord.setMetaclassURI((String)tokens.get(tokenIndex++));\n\n        return objRecord;\n    }\n\n    /**\n     * Return the {@link org.teiid.designer.core.search.runtime.AnnotatedObjectRecord}\n     * instances for specified record.\n     * This resulting WordEntry is of the form:\n     * recordType|objectID|name|uri|tags|description|modelPath|metaclassURI|\n     * @param record The char array that is a search record\n     * @return The AnnotatedObjectRecord\n     */\n    public static AnnotatedObjectRecord createAnnotatedObjectRecord(final char[] record) {\n        final String str = new String(record);\n        final List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n        final AnnotatedObjectRecordImpl annotRecord = new AnnotatedObjectRecordImpl();\n\n        // read each token and set it on the record\n        int tokenIndex = 1;\n\n        // The next token is the UUID of the object\n        annotRecord.setUUID((String)tokens.get(tokenIndex++));\n\n        // The next token is the name of the object\n        annotRecord.setName((String)tokens.get(tokenIndex++));\n\n        // The next token is the fullname of the object\n        annotRecord.setFullname((String)tokens.get(tokenIndex++));\n\n        // The next token is the URI of the object\n        annotRecord.setObjectURI((String)tokens.get(tokenIndex++));\n\n        // The next token are the properties\n        annotRecord.setProperties( getProperties((String)tokens.get(tokenIndex++), IndexConstants.RECORD_STRING.LIST_DELIMITER, IndexConstants.RECORD_STRING.PROP_DELIMITER) );\n\n        // The next token is the description\n        annotRecord.setDescription((String)tokens.get(tokenIndex++));\n\n        // The next token is the resource path\n        annotRecord.setResourcePath((String)tokens.get(tokenIndex++));\n\n        // The next token is the URI of the objects metaclass\n        annotRecord.setMetaclassURI((String)tokens.get(tokenIndex++));\n\n        return annotRecord;\n    }\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.ReferencesRecord}\n\t * instances for specified record.\n\t * @param record The char array that is a search record\n\t * @return The ReferencesRecord\n\t */\n\tpublic static ReferencesRecord createResourceObjRefRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal ReferencesRecordImpl refRecord = new ReferencesRecordImpl();\n\n\t\t// read each token and set it on the record\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the UUIDs of referenced object\n\t\trefRecord.setReferencedUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the UUID of the resource obj\n\t\trefRecord.setUUID((String)tokens.get(tokenIndex++));\n\n\t\treturn refRecord;\n\t}\n\n    /**\n     * Obtains the {@link ResourceObjectRecord} for the specified object.\n     * @param theEObject the object whose record is being requested\n     * @return the record\n     * @test PdeTestSearch\n     */\n    public static ResourceObjectRecord createResourceObjectRecord(EObject theEObject) {\n        ResourceObjectRecordImpl objRecord = new ResourceObjectRecordImpl();\n        ModelEditor editor = ModelerCore.getModelEditor();\n\n        objRecord.setUUID(ModelerCore.getObjectIdString(theEObject));\n        objRecord.setObjectURI(editor.getUri(theEObject).toFileString());\n        objRecord.setMetaclassURI(theEObject.eClass().getName());\n\n        // look up info using the sql aspect if possible\n        SqlAspect sqlAspect = AspectManager.getSqlAspect(theEObject);\n\n        // name\n        String name = (sqlAspect == null) ? editor.getName(theEObject)\n                                          : sqlAspect.getName(theEObject);\n        objRecord.setName(name);\n\n        // full name\n        String fullName = (sqlAspect == null ? null : sqlAspect.getFullName(theEObject));\n        objRecord.setFullname(fullName);\n\n        // path\n        String path = (sqlAspect == null) ? editor.getModelRelativePathIncludingModel(theEObject).toString()\n                                          : sqlAspect.getPath(theEObject).toString();\n        objRecord.setResourcePath(path);\n\n        return objRecord;\n    }\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.ResourceRecord}\n\t * instances for specified record.\n\t * @param record The char array that is a search record\n\t * @return The ResourceRecord\n\t */\n\tpublic static ResourceRecord createResourceRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal ResourceRecordImpl resourceRecord = new ResourceRecordImpl();\n\n\t\t// read each token and set it on the record\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the UUID of the resource\n\t\tresourceRecord.setUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the path of the resource\n\t\tresourceRecord.setPath((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the uri of the resource\n\t\tresourceRecord.setURI((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the URI of the resource's metamodel\n\t\tresourceRecord.setMetamodelURI((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the model type of the resource\n\t\tresourceRecord.setModelType((String)tokens.get(tokenIndex++));\n\n\t\treturn resourceRecord;\n\t}\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.ResourceImportRecord}\n\t * instances for specified record.\n\t * @param record The char array that is a search record\n\t * @return The ResourceImportRecord\n\t */\n\tpublic static ResourceImportRecord createResourceImportRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal ResourceImportRecordImpl importRecord = new ResourceImportRecordImpl();\n\n\t\t// read each token and set it on the record\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the path of the imported resource\n\t\timportRecord.setImportedPath((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the UUID of the resource\n\t\timportRecord.setUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the path of the resource\n\t\timportRecord.setPath((String)tokens.get(tokenIndex++));\n\n\t\treturn importRecord;\n\t}\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.RelationshipRecord}\n\t * instances for specified record.\n\t * @param record The char array that is a search record\n\t * @return The RelationshipRecord\n\t */\n\tpublic static RelationshipRecord createRelationshipRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal RelationshipRecordImpl relationRecord = new RelationshipRecordImpl();\n\n\t\t// read each token and set it on the record\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the UUID of the relationship\n\t\trelationRecord.setUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name of the relationship\n\t\trelationRecord.setName((String)tokens.get(tokenIndex++));\n\n\t\t// ignore upper name\n\t\ttokenIndex++;\n\n\t\t// The next token is the UUID for the relationship type\n\t\trelationRecord.setTypeUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name the relationship type\n\t\trelationRecord.setTypeName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name the relationship uri\n\t\trelationRecord.setUri((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name the relationship resource path\n\t\trelationRecord.setResourcePath((String)tokens.get(tokenIndex++));\n\n\t\treturn relationRecord;\n\t}\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.RelationshipTypeRecord}\n\t * instances for specified record.\n\t * @param record The char array that is a search record\n\t * @return The RelationshipTypeRecord\n\t */\n\tpublic static RelationshipTypeRecord createRelationshipTypeRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal RelationshipTypeRecordImpl relationTypeRecord = new RelationshipTypeRecordImpl();\n\n\t\t// read each token and set it on the record\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the name of the relationship type\n\t\trelationTypeRecord.setName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the UUID for the relationship super type\n\t\trelationTypeRecord.setSuperTypeUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the UUID of the relationship type\n\t\trelationTypeRecord.setUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name the relationship source role name\n\t\trelationTypeRecord.setSourceRoleName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name the relationship target role name\n\t\trelationTypeRecord.setTargetRoleName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name the relationship uri\n\t\trelationTypeRecord.setUri((String)tokens.get(tokenIndex++));\n\n\t\treturn relationTypeRecord;\n\t}\n\n\t/**\n\t * Return the {@link org.teiid.designer.core.search.runtime.RelatedObjectRecord}\n\t * instances for specified IEntryResult.\n\t * @param record The char array that is a search record\n\t * @return The RelatedObjectRecord\n\t */\n\tpublic static RelatedObjectRecord createRelatedObjectRecord(final char[] record) {\n\t\tfinal String str = new String(record);\n\t\tfinal List tokens = CoreStringUtil.split(str,String.valueOf(IndexConstants.RECORD_STRING.RECORD_DELIMITER));\n\t\tfinal RelatedObjectRecordImpl relatedRecord = new RelatedObjectRecordImpl();\n\n\t\t// The tokens are the standard header values\n\t\tint tokenIndex = 1;\n\n\t\t// The next token is the UUID of the object whose related object is looked up\n\t\trelatedRecord.setUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the UUIDs for the related object\n\t\trelatedRecord.setRelatedObjectUUID((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the UUID for the relationship\n\t\trelatedRecord.setRelationshipUUID((String)tokens.get(tokenIndex++));\n\n\t\t// Set the boolean flags\n\t\tchar[] booleanValues = ((String)tokens.get(tokenIndex++)).toCharArray();\n\t\t// flag indicating if this is a sourceObject\n\t\trelatedRecord.setSourceObject(getBooleanValue(booleanValues[0]));\n\n\t\t// The next token is the object metaclass URI\n\t\trelatedRecord.setMetaClassUri((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the related object metaclass URI\n\t\trelatedRecord.setRelatedMetaClassUri((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the object role name\n\t\trelatedRecord.setRoleName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the related object role name\n\t\trelatedRecord.setRelatedRoleName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name of this obj\n\t\trelatedRecord.setName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the name of related object\n\t\trelatedRecord.setRelatedObjectName((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the uri of this obj\n\t\trelatedRecord.setUri((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the uri of related object\n\t\trelatedRecord.setRelatedObjectUri((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the path to this obj's resource\n\t\trelatedRecord.setResourcePath((String)tokens.get(tokenIndex++));\n\n\t\t// The next token is the path to related object's resource\n\t\trelatedRecord.setRelatedResourcePath((String)tokens.get(tokenIndex++));\n\n\t\treturn relatedRecord;\n\t}\n\n}\n",
+    "training_variant": "anonymised",
+    "eval_variant": "raw",
+    "is_cross_variant": true,
+    "timestamp": "2026-01-04T06:08:48.811559"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.8898529410362244,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.011211048811674118,
+      "Adapter": 0.0006836288957856596,
+      "Builder": 0.06277301162481308,
+      "Decorator": 0.0004886472597718239,
+      "Facade": 0.8898529410362244,
+      "FactoryMethod": 0.006648803595453501,
+      "Memento": 0.004565319046378136,
+      "None": 0.0012082012835890055,
+      "Observer": 0.002013149671256542,
+      "Prototype": 0.0010128666181117296,
+      "Proxy": 0.010419459082186222,
+      "Singleton": 0.005255434196442366,
+      "Visitor": 0.003867466701194644
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠJ",
+      "Boss",
+      "ĠHome",
+      "Ġof",
+      "ĠProfessional",
+      "ĠOpen",
+      "ĠSource",
+      "Ċ",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠLEG",
+      "AL",
+      "txt",
+      "Ġfile",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġinformation",
+      "Ġregarding",
+      "Ġcopyright",
+      "Ġownership",
+      "Ġand",
+      "Ġlicensing",
+      "Ċ",
+      "Ċ",
+      "ĠSee",
+      "Ġthe",
+      "ĠAUTH",
+      "ORS",
+      "txt",
+      "Ġfile",
+      "Ġdistributed",
+      "Ġwith",
+      "Ġthis",
+      "Ġwork",
+      "Ġfor",
+      "Ġa",
+      "Ġfull",
+      "Ġlisting",
+      "Ġof",
+      "Ġindividual",
+      "Ġcontributors",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "search",
+      "runtime",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Collection",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "core",
+      "runtime",
+      "IP",
+      "ath",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "not",
+      "ify",
+      "Adapter",
+      "Factory",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "util",
+      "EL",
+      "ist",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "common",
+      "util",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "E",
+      "Class",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "EO",
+      "b",
+      "ject",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "ER",
+      "ef",
+      "erence",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "ec",
+      "ore",
+      "util",
+      "E",
+      "core",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "em",
+      "f",
+      "edit",
+      "prov",
+      "ider",
+      "I",
+      "Item",
+      "Label",
+      "Provider",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "e",
+      "clipse",
+      "x",
+      "sd",
+      "X",
+      "S",
+      "DS",
+      "im",
+      "ple",
+      "Type",
+      "Definition",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "core",
+      "id",
+      "U",
+      "UID",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "core",
+      "util",
+      "Core",
+      "String",
+      "Ut",
+      "il",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "Model",
+      "Editor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "Model",
+      "er",
+      "Core",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "index",
+      "Index",
+      "Const",
+      "ants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "index",
+      "Word",
+      "Entry",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "metadata",
+      "runtime",
+      "Runtime",
+      "Adapter",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "met",
+      "am",
+      "od",
+      "el",
+      "as",
+      "pect",
+      "As",
+      "pect",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "met",
+      "am",
+      "od",
+      "el",
+      "as",
+      "pect",
+      "Im",
+      "ports",
+      "As",
+      "pect",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "met",
+      "am",
+      "od",
+      "el",
+      "as",
+      "pect",
+      "relations",
+      "hip",
+      "Relations",
+      "hip",
+      "As",
+      "pect",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "te",
+      "i",
+      "id",
+      "design",
+      "er",
+      "core",
+      "met",
+      "am",
+      "od",
+      "el",
+      "as",
+      "pect",
+      "relations",
+      "hip",
+      "Relations",
+      "hip"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "JBoss",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "Home",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "Professional",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Open",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "Source",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.6524988810861482
+      },
+      {
+        "index": 8,
+        "token": "LEGALtxt",
+        "type": "identifier",
+        "shap_value": 0.37718108814221896
+      },
+      {
+        "index": 9,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "information",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "regarding",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "copyright",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "ownership",
+        "type": "identifier",
+        "shap_value": 0.514082137886276
+      },
+      {
+        "index": 19,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "licensing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "See",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "AUTHORStxt",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "distributed",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": -0.5149641411913477
+      },
+      {
+        "index": 28,
+        "token": "work",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "full",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "listing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "individual",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgteiiddesignercoresearchruntime",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.008983665337143946
+      },
+      {
+        "index": 39,
+        "token": "javautilCollection",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsecoreruntimeIPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipseemfcommonnotifyAdapterFactory",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipseemfcommonutilEList",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "orgeclipseemfcommonutilURI",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "orgeclipseemfecoreEClass",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "orgeclipseemfecoreEObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgeclipseemfecoreEReference",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgeclipseemfecoreutilEcoreUtil",
+        "type": "identifier",
+        "shap_value": -0.6877478591309184
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgeclipseemfeditproviderIItemLabelProvider",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgeclipsexsdXSDSimpleTypeDefinition",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgteiidcoreidUUID",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgteiidcoreutilCoreStringUtil",
+        "type": "identifier",
+        "shap_value": 0.02950491700725441
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "orgteiiddesignercoreModelEditor",
+        "type": "identifier",
+        "shap_value": -0.339217968848746
+      },
+      {
+        "index": 72,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "orgteiiddesignercoreModelerCore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "orgteiiddesignercoreindexIndexConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "orgteiiddesignercoreindexWordEntry",
+        "type": "identifier",
+        "shap_value": -0.10713347494253628
+      },
+      {
+        "index": 78,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "orgteiiddesignercoremetadataruntimeRuntimeAdapter",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "orgteiiddesignercoremetamodelaspectAspectManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "orgteiiddesignercoremetamodelaspectImportsAspect",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "orgteiiddesignercoremetamodelaspectrelationshipRelationshipAspect",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "orgteiiddesignercoremetamodelaspectrelationshipRelationship",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "JBoss",
+        "identifier",
+        0.0
+      ],
+      [
+        "Home",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "Professional",
+        "identifier",
+        0.0
+      ],
+      [
+        "Open",
+        "identifier",
+        0.0
+      ],
+      [
+        "Source",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.6524988810861482
+      ],
+      [
+        "LEGALtxt",
+        "identifier",
+        0.37718108814221896
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "information",
+        "identifier",
+        0.0
+      ],
+      [
+        "regarding",
+        "identifier",
+        0.0
+      ],
+      [
+        "copyright",
+        "identifier",
+        0.0
+      ],
+      [
+        "ownership",
+        "identifier",
+        0.514082137886276
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "licensing",
+        "identifier",
+        0.0
+      ],
+      [
+        "See",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "AUTHORStxt",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "distributed",
+        "identifier",
+        0.0
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        -0.5149641411913477
+      ],
+      [
+        "work",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "full",
+        "identifier",
+        0.0
+      ],
+      [
+        "listing",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "individual",
+        "identifier",
+        0.0
+      ],
+      [
+        "contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoresearchruntime",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.008983665337143946
+      ],
+      [
+        "javautilCollection",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonnotifyAdapterFactory",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonutilEList",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfcommonutilURI",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEClass",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreEReference",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfecoreutilEcoreUtil",
+        "identifier",
+        -0.6877478591309184
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseemfeditproviderIItemLabelProvider",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsexsdXSDSimpleTypeDefinition",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiidcoreidUUID",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiidcoreutilCoreStringUtil",
+        "identifier",
+        0.02950491700725441
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreModelEditor",
+        "identifier",
+        -0.339217968848746
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreModelerCore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreindexIndexConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoreindexWordEntry",
+        "identifier",
+        -0.10713347494253628
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoremetadataruntimeRuntimeAdapter",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoremetamodelaspectAspectManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoremetamodelaspectImportsAspect",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoremetamodelaspectrelationshipRelationshipAspect",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgteiiddesignercoremetamodelaspectrelationshipRelationship",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": -0.07579641999165099,
+    "syntax_shap_sum": 0.008983665337143946,
+    "identifier_count": 56,
+    "syntax_count": 32,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      37,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      87
+    ],
+    "syntax_indices": [
+      14,
+      29,
+      36,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      86
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Adapter",
+    "correct": false,
+    "confidence": 0.8898529410362244
+  },
+  "ground_truth": {
+    "true_pattern": "Adapter",
+    "correct": false
+  }
+}

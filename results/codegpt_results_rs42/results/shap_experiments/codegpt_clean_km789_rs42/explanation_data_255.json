@@ -1,0 +1,1289 @@
+{
+  "sample_index": 255,
+  "sample_metadata": {
+    "original_text": "package org.eclipse.cdt.internal.autotools.core;\n\nimport java.io.IOException;\nimport java.io.OutputStream;\nimport java.util.Map;\n\nimport org.eclipse.cdt.autotools.core.AutotoolsPlugin;\nimport org.eclipse.cdt.core.CCorePlugin;\nimport org.eclipse.cdt.core.model.CoreModel;\nimport org.eclipse.cdt.core.resources.ACBuilder;\nimport org.eclipse.cdt.core.resources.IConsole;\nimport org.eclipse.cdt.core.settings.model.ICProjectDescription;\nimport org.eclipse.cdt.internal.autotools.core.configure.AutotoolsConfigurationManager;\nimport org.eclipse.cdt.internal.autotools.core.configure.IAConfiguration;\nimport org.eclipse.cdt.managedbuilder.core.IBuilder;\nimport org.eclipse.cdt.managedbuilder.core.IConfiguration;\nimport org.eclipse.cdt.managedbuilder.core.IManagedBuildInfo;\nimport org.eclipse.cdt.managedbuilder.core.IMultiConfiguration;\nimport org.eclipse.cdt.managedbuilder.core.ManagedBuildManager;\nimport org.eclipse.core.resources.IProject;\nimport org.eclipse.core.resources.IResource;\nimport org.eclipse.core.resources.IResourceDelta;\nimport org.eclipse.core.resources.IncrementalProjectBuilder;\nimport org.eclipse.core.runtime.CoreException;\nimport org.eclipse.core.runtime.IProgressMonitor;\nimport org.eclipse.core.runtime.IStatus;\nimport org.eclipse.core.runtime.MultiStatus;\nimport org.eclipse.core.runtime.OperationCanceledException;\n\npublic class AutotoolsConfigurationBuilder extends ACBuilder {\n\n\tpublic static final String BUILDER_NAME = \"genmakebuilderV2\"; \n\tpublic static final String BUILDER_ID = AutotoolsPlugin.getPluginId() + \".\" + BUILDER_NAME; \n\tpublic static final String OLD_BUILDER_ID = \"org.eclipse.linuxtools.cdt.autotools.core.genmakebuilderV2\"; \n\n\tprivate static final String BUILD_STOPPED=\"AutotoolsMakefileBuilder.message.stopped\"; \n\tprivate AutotoolsNewMakeGenerator generator;\n\n\tpublic AutotoolsConfigurationBuilder() {\n\t\tsuper();\n\t\tgenerator = new AutotoolsNewMakeGenerator();\n\t}\n\t\n\tprotected boolean isCdtProjectCreated(IProject project){\n\t\tICProjectDescription des = CoreModel.getDefault().getProjectDescription(project, false);\n\t\treturn des != null && !des.isCdtProjectCreating();\n\t}\n\n\t@Override\n\tprotected IProject[] build(int kind, @SuppressWarnings(\"rawtypes\") Map args, IProgressMonitor monitor)\n\tthrows CoreException {\n\t\tIProject project = getProject();\n\t\tif(!isCdtProjectCreated(project))\n\t\t\treturn project.getReferencedProjects();\n\n\t\tboolean bPerformBuild = true;\n\t\tIManagedBuildInfo info = ManagedBuildManager.getBuildInfo(project);\n\t\tif (!shouldBuild(kind, info)) {\n\t\t\treturn new IProject[0];\n\t\t}\n\t\tif (kind == IncrementalProjectBuilder.AUTO_BUILD) {\n\t\t\tIResourceDelta delta = getDelta(getProject());\n\t\t\tif (delta != null) {\n\t\t\t\tIResource res = delta.getResource();\n\t\t\t\tif (res != null) {\n\t\t\t\t\tbPerformBuild = res.getProject().equals(getProject());\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\tbPerformBuild = false;\n\t\t\t}\n\t\t\tIConfiguration cfg = info.getDefaultConfiguration();\n\t\t\tif (cfg != null) {\n\t\t\t\tIAConfiguration acfg = AutotoolsConfigurationManager.getInstance().findCfg(project, cfg.getName());\n\t\t\t\tif (acfg == null || acfg.isDirty())\n\t\t\t\t\tbPerformBuild = true;\n\t\t\t}\n\t\t}\n\t\tif (bPerformBuild) {\n\t\t\tMultiStatus result = performMakefileGeneration(project, info, monitor);\n\t\t\tif (result.getSeverity() == IStatus.ERROR) {\n\t\t\t\t\n\t\t\t\tIConsole console = CCorePlugin.getDefault().getConsole();\n\t\t\t\tconsole.start(project);\n\n\t\t\t\tOutputStream cos = console.getOutputStream();\n\t\t\t\tString errormsg = AutotoolsPlugin.getResourceString(BUILD_STOPPED);\n\t\t\t\tStringBuffer buf = new StringBuffer(errormsg);\n\t\t\t\tbuf.append(System.getProperty(\"line.separator\", \"\\n\")); \n\t\t\t\tbuf.append(\"(\").append(result.getMessage()).append(\")\"); \n\n\t\t\t\ttry {\n\t\t\t\t\tcos.write(buf.toString().getBytes());\n\t\t\t\t\tcos.flush();\n\t\t\t\t\tcos.close();\n\t\t\t\t} catch (IOException e) {\n\t\t\t\t\t\n\t\t\t\t\tAutotoolsPlugin.log(e);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tcheckCancel(monitor);\n\t\treturn getProject().getReferencedProjects();\n\t}\n\t\n\t@Override\n\tprotected void clean(IProgressMonitor monitor) throws CoreException {\n\t\tIProject project = getProject();\n\t\tfinal IManagedBuildInfo info = ManagedBuildManager.getBuildInfo(getProject());\n\t\tif (shouldBuild(CLEAN_BUILD, info)) {\n\t\t\tIConfiguration icfg = info.getDefaultConfiguration();\n\t\t\tif (icfg instanceof IMultiConfiguration) {\n\t\t\t\tIMultiConfiguration mcfg = (IMultiConfiguration)icfg;\n\t\t\t\tIConfiguration[] cfgs = (IConfiguration[])mcfg.getItems();\n\t\t\t\tfor (int i = 0; i < cfgs.length; ++i) {\n\t\t\t\t\tIAConfiguration cfg = AutotoolsConfigurationManager.getInstance().getConfiguration(project, icfg.getName());\n\t\t\t\t\tcfg.setDirty(true);\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\tIAConfiguration cfg = AutotoolsConfigurationManager.getInstance().getConfiguration(project, icfg.getName());\n\t\t\t\tcfg.setDirty(true);  \n\t\t\t}\n\t\t}\n\t}\n\n\tprotected MultiStatus performMakefileGeneration(IProject project, IManagedBuildInfo info,\n\t\t\tIProgressMonitor monitor) throws CoreException {\n\t\tMultiStatus result;\n\t\t\n\t\ttry {\n\t\t\tgenerator.initialize(project, info, monitor);\n\t\t\tresult = generator.regenerateMakefiles(false);\n\t\t} catch (CoreException e) {\n\t\t\tString errMsg = AutotoolsPlugin.getResourceString(\"MakeGenerator.didnt.generate\"); \n\t\t\tresult = new MultiStatus(AutotoolsPlugin.getUniqueIdentifier(), IStatus.ERROR,\n\t\t\t\t\terrMsg, e);\n\t\t}\n\t\t\n\t\treturn result;\n\t}\n\n\t\n\tpublic void checkCancel(IProgressMonitor monitor) {\n\t\tif (monitor != null && monitor.isCanceled())\n\t\t\tthrow new OperationCanceledException();\n\t}\n\n\tprotected boolean shouldBuild(int kind, IManagedBuildInfo info) {\n\t\tIConfiguration cfg = info.getDefaultConfiguration();\n\t\tIBuilder builder = null;\n\t\tif (cfg != null) {\n\t\t\tbuilder = cfg.getEditableBuilder();\n\t\tswitch (kind) {\n\t\tcase IncrementalProjectBuilder.AUTO_BUILD :\n\t\t\treturn builder.isAutoBuildEnable();\n\t\tcase IncrementalProjectBuilder.INCREMENTAL_BUILD : \n\t\tcase IncrementalProjectBuilder.FULL_BUILD :\n\t\t\treturn builder.isFullBuildEnabled() | builder.isIncrementalBuildEnabled() ;\n\t\tcase IncrementalProjectBuilder.CLEAN_BUILD :\n\t\t\treturn builder.isCleanBuildEnabled();\n\t\t}\n\t\t}\n\t\treturn true;\n\t}\n\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T02:08:46.646749"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.19975464046001434,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.008548680692911148,
+      "Adapter": 0.04959370940923691,
+      "Builder": 0.15872536599636078,
+      "Decorator": 0.008149458095431328,
+      "Facade": 0.19975464046001434,
+      "FactoryMethod": 0.034320294857025146,
+      "Memento": 0.017192242667078972,
+      "None": 0.12213529646396637,
+      "Observer": 0.008017847314476967,
+      "Prototype": 0.04603669047355652,
+      "Proxy": 0.09251885861158371,
+      "Singleton": 0.09295009076595306,
+      "Visitor": 0.1620568186044693
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "internal",
+      "aut",
+      "otools",
+      "core",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "Output",
+      "Stream",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "aut",
+      "otools",
+      "core",
+      "Aut",
+      "otools",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "C",
+      "Core",
+      "Plugin",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "model",
+      "Core",
+      "Model",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "resources",
+      "AC",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "resources",
+      "I",
+      "Console",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "core",
+      "settings",
+      "model",
+      "IC",
+      "Project",
+      "Description",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "internal",
+      "aut",
+      "otools",
+      "core",
+      "configure",
+      "Aut",
+      "otools",
+      "Configuration",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "internal",
+      "aut",
+      "otools",
+      "core",
+      "configure",
+      "IA",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "managed",
+      "builder",
+      "core",
+      "I",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "managed",
+      "builder",
+      "core",
+      "I",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "managed",
+      "builder",
+      "core",
+      "I",
+      "Managed",
+      "Build",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "managed",
+      "builder",
+      "core",
+      "IM",
+      "ulti",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "c",
+      "dt",
+      "managed",
+      "builder",
+      "core",
+      "Managed",
+      "Build",
+      "Manager",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "resources",
+      "I",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "resources",
+      "I",
+      "Resource",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "resources",
+      "I",
+      "Resource",
+      "Delta",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "resources",
+      "Increment",
+      "al",
+      "Project",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "Core",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "I",
+      "Progress",
+      "Monitor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "I",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "Multi",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "Operation",
+      "Cance",
+      "led",
+      "Exception",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠAut",
+      "otools",
+      "Configuration",
+      "Builder",
+      "Ġextends",
+      "ĠAC",
+      "Builder",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠBUILD",
+      "ER",
+      "NAME",
+      "gen",
+      "make",
+      "builder",
+      "V",
+      "2",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠBUILD",
+      "ER",
+      "ID",
+      "ĠAut",
+      "otools",
+      "Plugin",
+      "get",
+      "Plugin",
+      "Id",
+      "ĠBUILD",
+      "ER",
+      "NAME",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġstatic",
+      "Ġfinal",
+      "ĠString",
+      "ĠOLD",
+      "BUILD",
+      "ER",
+      "ID",
+      "org",
+      "ec",
+      "lipse",
+      "lin",
+      "u",
+      "xt",
+      "ools",
+      "c",
+      "dt",
+      "aut",
+      "otools"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgeclipsecdtinternalautotoolscore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javaioOutputStream",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgeclipsecdtautotoolscoreAutotoolsPlugin",
+        "type": "identifier",
+        "shap_value": -0.05636323654239964
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgeclipsecdtcoreCCorePlugin",
+        "type": "identifier",
+        "shap_value": 0.17440656604719157
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgeclipsecdtcoremodelCoreModel",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgeclipsecdtcoreresourcesACBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgeclipsecdtcoreresourcesIConsole",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgeclipsecdtcoresettingsmodelICProjectDescription",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgeclipsecdtinternalautotoolscoreconfigureAutotoolsConfigurationManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.03877912738138278
+      },
+      {
+        "index": 23,
+        "token": "orgeclipsecdtinternalautotoolscoreconfigureIAConfiguration",
+        "type": "identifier",
+        "shap_value": 0.33038782764333285
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgeclipsecdtmanagedbuildercoreIBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.012194292098745403
+      },
+      {
+        "index": 27,
+        "token": "orgeclipsecdtmanagedbuildercoreIConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgeclipsecdtmanagedbuildercoreIManagedBuildInfo",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgeclipsecdtmanagedbuildercoreIMultiConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgeclipsecdtmanagedbuildercoreManagedBuildManager",
+        "type": "identifier",
+        "shap_value": 0.09042395493577368
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgeclipsecoreresourcesIProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgeclipsecoreresourcesIResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgeclipsecoreresourcesIResourceDelta",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgeclipsecoreruntimeCoreException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipsecoreruntimeIProgressMonitor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "orgeclipsecoreruntimeIStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "orgeclipsecoreruntimeMultiStatus",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "orgeclipsecoreruntimeOperationCanceledException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "AutotoolsConfigurationBuilder",
+        "type": "identifier",
+        "shap_value": 0.14815645599886412
+      },
+      {
+        "index": 55,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "ACBuilder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "BUILDERNAMEgenmakebuilderV2",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "BUILDERID",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "AutotoolsPlugingetPluginId",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "BUILDERNAME",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "String",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "OLDBUILDERIDorgeclipselinuxtoolscdtautotools",
+        "type": "identifier",
+        "shap_value": 0.12499307290393272
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalautotoolscore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioOutputStream",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtautotoolscoreAutotoolsPlugin",
+        "identifier",
+        -0.05636323654239964
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreCCorePlugin",
+        "identifier",
+        0.17440656604719157
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoremodelCoreModel",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreresourcesACBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoreresourcesIConsole",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtcoresettingsmodelICProjectDescription",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtinternalautotoolscoreconfigureAutotoolsConfigurationManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.03877912738138278
+      ],
+      [
+        "orgeclipsecdtinternalautotoolscoreconfigureIAConfiguration",
+        "identifier",
+        0.33038782764333285
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtmanagedbuildercoreIBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.012194292098745403
+      ],
+      [
+        "orgeclipsecdtmanagedbuildercoreIConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtmanagedbuildercoreIManagedBuildInfo",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtmanagedbuildercoreIMultiConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecdtmanagedbuildercoreManagedBuildManager",
+        "identifier",
+        0.09042395493577368
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResource",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIResourceDelta",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreresourcesIncrementalProjectBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeCoreException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIProgressMonitor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeIStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeMultiStatus",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntimeOperationCanceledException",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "AutotoolsConfigurationBuilder",
+        "identifier",
+        0.14815645599886412
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "ACBuilder",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BUILDERNAMEgenmakebuilderV2",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "BUILDERID",
+        "identifier",
+        0.0
+      ],
+      [
+        "AutotoolsPlugingetPluginId",
+        "identifier",
+        0.0
+      ],
+      [
+        "BUILDERNAME",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "String",
+        "syntax",
+        0.0
+      ],
+      [
+        "OLDBUILDERIDorgeclipselinuxtoolscdtautotools",
+        "identifier",
+        0.12499307290393272
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.8120046409866952,
+    "syntax_shap_sum": -0.02658483528263738,
+    "identifier_count": 30,
+    "syntax_count": 44,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      54,
+      56,
+      61,
+      66,
+      67,
+      68,
+      73
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      53,
+      55,
+      57,
+      58,
+      59,
+      60,
+      62,
+      63,
+      64,
+      65,
+      69,
+      70,
+      71,
+      72
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Builder",
+    "correct": false,
+    "confidence": 0.19975464046001434
+  },
+  "ground_truth": {
+    "true_pattern": "Builder",
+    "correct": false
+  }
+}

@@ -1,0 +1,1363 @@
+{
+  "sample_index": 849,
+  "sample_metadata": {
+    "original_text": "package org.apache.crunch.impl.mr.plan;\n\nimport java.io.IOException;\nimport java.util.Iterator;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.Set;\n\nimport org.apache.hadoop.conf.Configuration;\nimport org.apache.hadoop.fs.Path;\nimport org.apache.hadoop.mapreduce.Job;\n\nimport org.apache.crunch.Pipeline;\nimport org.apache.crunch.Target;\nimport org.apache.crunch.impl.mr.collect.DoTableImpl;\nimport org.apache.crunch.impl.mr.collect.PCollectionImpl;\nimport org.apache.crunch.impl.mr.collect.PGroupedTableImpl;\nimport org.apache.crunch.impl.mr.exec.CrunchJob;\nimport org.apache.crunch.impl.mr.run.CrunchCombiner;\nimport org.apache.crunch.impl.mr.run.CrunchInputFormat;\nimport org.apache.crunch.impl.mr.run.CrunchMapper;\nimport org.apache.crunch.impl.mr.run.CrunchReducer;\nimport org.apache.crunch.impl.mr.run.NodeContext;\nimport org.apache.crunch.impl.mr.run.RTNode;\nimport org.apache.crunch.util.DistCache;\nimport com.google.common.collect.HashMultimap;\nimport com.google.common.collect.ImmutableList;\nimport com.google.common.collect.ImmutableSet;\nimport com.google.common.collect.Lists;\nimport com.google.common.collect.Maps;\nimport com.google.common.collect.Sets;\n\n[CLASS] public class JobPrototype {\n\n[METH]   public static JobPrototype createMapReduceJob(PGroupedTableImpl<?,?> group,\n      Set<NodePath> inputs, Path workingPath) {\n    return new JobPrototype(inputs, group, workingPath);\n  }\n\n[METH]   public static JobPrototype createMapOnlyJob(\n      HashMultimap<Target, NodePath> mapNodePaths, Path workingPath) {\n    return new JobPrototype(mapNodePaths, workingPath);\n  }\n\n[VAR]   private final Set<NodePath> mapNodePaths;\n[VAR]   private final PGroupedTableImpl<?,?> group;\n[INVOKE] [VAR]   private final Set<JobPrototype> dependencies = Sets.newHashSet();\n[INVOKE] [VAR]   private final Map<PCollectionImpl<?>, DoNode> nodes = Maps.newHashMap();\n[VAR]   private final Path workingPath;\n  \n[VAR]   private HashMultimap<Target, NodePath> targetsToNodePaths;\n[VAR]   private DoTableImpl<?,?> combineFnTable;\n\n[VAR]   private CrunchJob job;\n\n[METH]   private JobPrototype(Set<NodePath> inputs, PGroupedTableImpl<?,?> group,\n      Path workingPath) {\n[INVOKE]     this.mapNodePaths = ImmutableSet.copyOf(inputs);\n    this.group = group;\n    this.workingPath = workingPath;\n    this.targetsToNodePaths = null;\n  }\n\n[METH]   private JobPrototype(HashMultimap<Target, NodePath> outputPaths, Path workingPath) {\n    this.group = null;\n    this.mapNodePaths = null;\n    this.workingPath = workingPath;\n    this.targetsToNodePaths = outputPaths;\n  }\n\n[METH]   public void addReducePaths(HashMultimap<Target, NodePath> outputPaths) {\n    if (group == null) {\n      throw new IllegalStateException(\n          \"Cannot add a reduce phase to a map-only job\");\n    }\n    this.targetsToNodePaths = outputPaths;\n  }\n\n[METH]   public void addDependency(JobPrototype dependency) {\n[INVOKE]     this.dependencies.add(dependency);\n  }\n\n[METH]   public CrunchJob getCrunchJob(Class<?> jarClass, Configuration conf, Pipeline pipeline) throws IOException {\n    if (job == null) {\n[INVOKE]       job = build(jarClass, conf, pipeline);\n      for (JobPrototype proto : dependencies) {\n[INVOKE]         job.addDependingJob(proto.getCrunchJob(jarClass, conf, pipeline));\n      }\n    }\n    return job;\n  }\n\n[METH]   private CrunchJob build(Class<?> jarClass, Configuration conf, Pipeline pipeline) throws IOException {\n[VAR]     Job job = new Job(conf);\n[INVOKE]     conf = job.getConfiguration();\n[INVOKE]     conf.set(PlanningParameters.CRUNCH_WORKING_DIRECTORY, workingPath.toString());\n[INVOKE]     job.setJarByClass(jarClass);\n    \n[INVOKE] [VAR]     Set<DoNode> outputNodes = Sets.newHashSet();\n[INVOKE] [VAR]     Set<Target> targets = targetsToNodePaths.keySet();\n[VAR]     Path outputPath = new Path(workingPath, \"output\");\n[VAR]     MSCROutputHandler outputHandler = new MSCROutputHandler(job, outputPath,\n        group == null);\n    for (Target target : targets) {\n[VAR]       DoNode node = null;\n[INVOKE]       for (NodePath nodePath : targetsToNodePaths.get(target)) {\n        if (node == null) {\n[INVOKE] [VAR]           PCollectionImpl<?> collect = nodePath.tail();\n[INVOKE]           node = DoNode.createOutputNode(target.toString(), collect.getPType());\n[INVOKE]           outputHandler.configureNode(node, target);\n        }\n[INVOKE]         outputNodes.add(walkPath(nodePath.descendingIterator(), node));\n      }\n    }\n\n[INVOKE]     job.setMapperClass(CrunchMapper.class);\n[VAR]     List<DoNode> inputNodes;\n[VAR]     DoNode reduceNode = null;\n    if (group != null) {\n[INVOKE]       job.setReducerClass(CrunchReducer.class);\n[INVOKE] [VAR]       List<DoNode> reduceNodes = Lists.newArrayList(outputNodes);\n[INVOKE]       serialize(reduceNodes, conf, workingPath, NodeContext.REDUCE);\n[INVOKE]       reduceNode = reduceNodes.get(0);\n\n      if (combineFnTable != null) {\n[INVOKE]         job.setCombinerClass(CrunchCombiner.class);\n[INVOKE] [VAR]         DoNode combinerInputNode = group.createDoNode();\n[INVOKE] [VAR]         DoNode combineNode = combineFnTable.createDoNode();\n[INVOKE]         combineNode.addChild(group.getGroupingNode());\n[INVOKE]         combinerInputNode.addChild(combineNode);\n[INVOKE]         serialize(ImmutableList.of(combinerInputNode), conf, workingPath,\n            NodeContext.COMBINE);\n      }\n\n[INVOKE]       group.configureShuffle(job);\n\n[INVOKE] [VAR]       DoNode mapOutputNode = group.getGroupingNode();      \n[INVOKE] [VAR]       Set<DoNode> mapNodes = Sets.newHashSet();\n      for (NodePath nodePath : mapNodePaths) {\n        \n        \n        \n[INVOKE] [VAR]         Iterator<PCollectionImpl<?>> iter = nodePath.descendingIterator();\n[INVOKE]         iter.next();\n[INVOKE]         mapNodes.add(walkPath(iter, mapOutputNode));\n      }\n[INVOKE]       inputNodes = Lists.newArrayList(mapNodes);\n    } else { \n[INVOKE]       job.setNumReduceTasks(0);\n[INVOKE]       inputNodes = Lists.newArrayList(outputNodes);\n    }\n[INVOKE]     serialize(inputNodes, conf, workingPath, NodeContext.MAP);\n\n[INVOKE]     if (inputNodes.size() == 1) {\n[INVOKE] [VAR]       DoNode inputNode = inputNodes.get(0);\n[INVOKE]       inputNode.getSource().configureSource(job, -1);\n    } else {\n[INVOKE]       for (int i = 0; i < inputNodes.size(); i++) {\n[INVOKE] [VAR]         DoNode inputNode = inputNodes.get(i);\n[INVOKE]         inputNode.getSource().configureSource(job, i);\n      }\n[INVOKE]       job.setInputFormatClass(CrunchInputFormat.class);\n    }\n[INVOKE]     job.setJobName(createJobName(pipeline.getName(), inputNodes, reduceNode));\n    \n    return new CrunchJob(job, outputPath, outputHandler);\n  }\n\n[METH]   private void serialize(List<DoNode> nodes, Configuration conf, Path workingPath,\n      NodeContext context) throws IOException {\n[INVOKE] [VAR]     List<RTNode> rtNodes = Lists.newArrayList();\n    for (DoNode node : nodes) {\n[INVOKE]       rtNodes.add(node.toRTNode(true, conf, context));\n    }\n[INVOKE] [VAR]     Path path = new Path(workingPath, context.toString());\n[INVOKE]     DistCache.write(conf, path, rtNodes);\n  }\n\n[METH]   private String createJobName(String pipelineName, List<DoNode> mapNodes, DoNode reduceNode) {\n[VAR]     JobNameBuilder builder = new JobNameBuilder(pipelineName);\n[INVOKE]     builder.visit(mapNodes);\n    if (reduceNode != null) {\n[INVOKE]       builder.visit(reduceNode);\n    }\n[INVOKE]     return builder.build();\n  }\n  \n[METH]   private DoNode walkPath(Iterator<PCollectionImpl<?>> iter, DoNode working) {\n[INVOKE]     while (iter.hasNext()) {\n[INVOKE] [VAR]       PCollectionImpl<?> collect = iter.next();\n      if (combineFnTable != null &&\n          !(collect instanceof PGroupedTableImpl)) {\n        combineFnTable = null;\n      } else if (collect instanceof DoTableImpl &&\n          ((DoTableImpl<?,?>) collect).hasCombineFn()) {\n        combineFnTable = (DoTableImpl<?,?>) collect;\n      }\n[INVOKE]       if (!nodes.containsKey(collect)) {\n[INVOKE]         nodes.put(collect, collect.createDoNode());\n      }\n[INVOKE] [VAR]       DoNode parent = nodes.get(collect);\n[INVOKE]       parent.addChild(working);\n      working = parent;\n    }\n    return working;\n  }\n}",
+    "variant": "marked",
+    "timestamp": "2025-12-31T17:13:39.356058"
+  },
+  "prediction": {
+    "predicted_pattern": "Facade",
+    "confidence": 0.25500813126564026,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.20642675459384918,
+      "Adapter": 0.01235757302492857,
+      "Builder": 0.19040222465991974,
+      "Decorator": 0.0050222743302583694,
+      "Facade": 0.25500813126564026,
+      "FactoryMethod": 0.00411924859508872,
+      "Memento": 0.013099919073283672,
+      "None": 0.01489739865064621,
+      "Observer": 0.004630958195775747,
+      "Prototype": 0.14384235441684723,
+      "Proxy": 0.04868292063474655,
+      "Singleton": 0.006512465886771679,
+      "Visitor": 0.0949978455901146
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "plan",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Iterator",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Set",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "ado",
+      "op",
+      "conf",
+      "Configuration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "ado",
+      "op",
+      "fs",
+      "Path",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "h",
+      "ado",
+      "op",
+      "map",
+      "red",
+      "uce",
+      "Job",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "P",
+      "ip",
+      "eline",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "Target",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "collect",
+      "Do",
+      "Table",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "collect",
+      "P",
+      "Collection",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "collect",
+      "PG",
+      "roup",
+      "ed",
+      "Table",
+      "Impl",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "exec",
+      "Crunch",
+      "Job",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "run",
+      "Crunch",
+      "Comb",
+      "iner",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "run",
+      "Crunch",
+      "Input",
+      "Format",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "run",
+      "Crunch",
+      "M",
+      "apper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "run",
+      "Crunch",
+      "Red",
+      "ucer",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "run",
+      "Node",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "impl",
+      "mr",
+      "run",
+      "RT",
+      "Node",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "cr",
+      "unch",
+      "util",
+      "Dist",
+      "Cache",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "collect",
+      "Hash",
+      "Mult",
+      "im",
+      "ap",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "collect",
+      "Imm",
+      "utable",
+      "List",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "collect",
+      "Imm",
+      "utable",
+      "Set",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "collect",
+      "L",
+      "ists",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "collect",
+      "Maps",
+      "Ċ",
+      "import",
+      "Ġcom",
+      "google",
+      "common",
+      "collect",
+      "S",
+      "ets",
+      "ĊĊ",
+      "[CLASS]",
+      "Ġpublic",
+      "Ġclass",
+      "ĠJob",
+      "Prot",
+      "otype",
+      "ĊĊ",
+      "[METH]",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠJob",
+      "Prot",
+      "otype",
+      "Ġcreate",
+      "Map",
+      "Red",
+      "uce",
+      "Job",
+      "PG",
+      "roup",
+      "ed",
+      "Table",
+      "Impl",
+      "Ġgroup",
+      "Ċ",
+      "ĠSet",
+      "Node",
+      "Path",
+      "Ġinputs",
+      "ĠPath",
+      "Ġworking",
+      "Path",
+      "Ċ",
+      "Ġreturn",
+      "Ġnew",
+      "ĠJob",
+      "Prot",
+      "otype",
+      "input",
+      "s",
+      "Ġgroup",
+      "Ġworking",
+      "Path",
+      "Ċ",
+      "ĊĊ",
+      "[METH]",
+      "Ġpublic",
+      "Ġstatic",
+      "ĠJob",
+      "Prot",
+      "otype",
+      "Ġcreate",
+      "Map",
+      "Only",
+      "Job",
+      "Ċ",
+      "ĠHash",
+      "Mult",
+      "im",
+      "ap",
+      "Target",
+      "ĠNode",
+      "Path"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapachecrunchimplmrplan",
+        "type": "identifier",
+        "shap_value": 0.13091217462207777
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "javautilIterator",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": -0.16623225438057265
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "javautilSet",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "orgapachehadoopconfConfiguration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapachehadoopfsPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapachehadoopmapreduceJob",
+        "type": "identifier",
+        "shap_value": -0.04217054178988566
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapachecrunchPipeline",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapachecrunchTarget",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachecrunchimplmrcollectDoTableImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapachecrunchimplmrcollectPCollectionImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgapachecrunchimplmrcollectPGroupedTableImpl",
+        "type": "identifier",
+        "shap_value": 0.09789087113830558
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapachecrunchimplmrexecCrunchJob",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgapachecrunchimplmrrunCrunchCombiner",
+        "type": "identifier",
+        "shap_value": -0.034151104141862634
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapachecrunchimplmrrunCrunchInputFormat",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapachecrunchimplmrrunCrunchMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.01776701440887306
+      },
+      {
+        "index": 37,
+        "token": "orgapachecrunchimplmrrunCrunchReducer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapachecrunchimplmrrunNodeContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapachecrunchimplmrrunRTNode",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachecrunchutilDistCache",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "comgooglecommoncollectHashMultimap",
+        "type": "identifier",
+        "shap_value": 0.05141754484927334
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "comgooglecommoncollectImmutableList",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "comgooglecommoncollectImmutableSet",
+        "type": "identifier",
+        "shap_value": 0.022115637764065853
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "comgooglecommoncollectLists",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "comgooglecommoncollectMaps",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "comgooglecommoncollectSets",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "[CLASS]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "JobPrototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "JobPrototype",
+        "type": "identifier",
+        "shap_value": 0.022115637764065915
+      },
+      {
+        "index": 64,
+        "token": "createMapReduceJobPGroupedTableImpl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "group",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "SetNodePath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "inputs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "Path",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "workingPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "return",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "new",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "JobPrototypeinputs",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "group",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "workingPath",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "[METH]",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "JobPrototype",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "createMapOnlyJob",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "HashMultimapTarget",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "NodePath",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrplan",
+        "identifier",
+        0.13091217462207777
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilIterator",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        -0.16623225438057265
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilSet",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopconfConfiguration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopfsPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachehadoopmapreduceJob",
+        "identifier",
+        -0.04217054178988566
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchPipeline",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchTarget",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrcollectDoTableImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrcollectPCollectionImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrcollectPGroupedTableImpl",
+        "identifier",
+        0.09789087113830558
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrexecCrunchJob",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrrunCrunchCombiner",
+        "identifier",
+        -0.034151104141862634
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrrunCrunchInputFormat",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrrunCrunchMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.01776701440887306
+      ],
+      [
+        "orgapachecrunchimplmrrunCrunchReducer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrrunNodeContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchimplmrrunRTNode",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecrunchutilDistCache",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommoncollectHashMultimap",
+        "identifier",
+        0.05141754484927334
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommoncollectImmutableList",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommoncollectImmutableSet",
+        "identifier",
+        0.022115637764065853
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommoncollectLists",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommoncollectMaps",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "comgooglecommoncollectSets",
+        "identifier",
+        0.0
+      ],
+      [
+        "[CLASS]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "JobPrototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "JobPrototype",
+        "identifier",
+        0.022115637764065915
+      ],
+      [
+        "createMapReduceJobPGroupedTableImpl",
+        "identifier",
+        0.0
+      ],
+      [
+        "group",
+        "identifier",
+        0.0
+      ],
+      [
+        "SetNodePath",
+        "identifier",
+        0.0
+      ],
+      [
+        "inputs",
+        "identifier",
+        0.0
+      ],
+      [
+        "Path",
+        "identifier",
+        0.0
+      ],
+      [
+        "workingPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "return",
+        "syntax",
+        0.0
+      ],
+      [
+        "new",
+        "syntax",
+        0.0
+      ],
+      [
+        "JobPrototypeinputs",
+        "identifier",
+        0.0
+      ],
+      [
+        "group",
+        "identifier",
+        0.0
+      ],
+      [
+        "workingPath",
+        "identifier",
+        0.0
+      ],
+      [
+        "[METH]",
+        "syntax",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "JobPrototype",
+        "identifier",
+        0.0
+      ],
+      [
+        "createMapOnlyJob",
+        "identifier",
+        0.0
+      ],
+      [
+        "HashMultimapTarget",
+        "identifier",
+        0.0
+      ],
+      [
+        "NodePath",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.24813022020604014,
+    "syntax_shap_sum": -0.14846523997169958,
+    "identifier_count": 38,
+    "syntax_count": 44,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      59,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      72,
+      73,
+      74,
+      78,
+      79,
+      80,
+      81
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      57,
+      58,
+      60,
+      61,
+      62,
+      70,
+      71,
+      75,
+      76,
+      77
+    ],
+    "predicted_pattern": "Facade",
+    "true_pattern": "Prototype",
+    "correct": false,
+    "confidence": 0.25500813126564026
+  },
+  "ground_truth": {
+    "true_pattern": "Prototype",
+    "correct": false
+  }
+}

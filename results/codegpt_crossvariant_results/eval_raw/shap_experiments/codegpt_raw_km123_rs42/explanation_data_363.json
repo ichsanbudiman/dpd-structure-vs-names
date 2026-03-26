@@ -1,0 +1,1704 @@
+{
+  "sample_index": 363,
+  "sample_metadata": {
+    "original_text": "/*******************************************************************************\n * Copyright (c) 2011, 2012 IBM Corporation and others.\n * All rights reserved. This program and the accompanying materials\n * are made available under the terms of the Eclipse Public License v1.0\n * which accompanies this distribution, and is available at\n * http://www.eclipse.org/legal/epl-v10.html\n * \n * Contributors:\n *     IBM Corporation - initial API and implementation\n *******************************************************************************/\npackage org.eclipse.orion.server.git;\n\nimport java.io.File;\nimport java.io.IOException;\nimport java.net.URI;\nimport java.net.URISyntaxException;\nimport javax.servlet.http.HttpServletRequest;\nimport org.eclipse.core.filesystem.EFS;\nimport org.eclipse.core.filesystem.IFileStore;\nimport org.eclipse.core.runtime.*;\nimport org.eclipse.jgit.api.Git;\nimport org.eclipse.jgit.lib.Constants;\nimport org.eclipse.jgit.lib.Repository;\nimport org.eclipse.jgit.storage.file.FileRepository;\nimport org.eclipse.jgit.storage.file.FileRepositoryBuilder;\nimport org.eclipse.orion.internal.server.core.IWebResourceDecorator;\nimport org.eclipse.orion.internal.server.servlets.ProtocolConstants;\nimport org.eclipse.orion.internal.server.servlets.ServletResourceHandler.Method;\nimport org.eclipse.orion.internal.server.servlets.workspace.WebProject;\nimport org.eclipse.orion.server.core.*;\nimport org.eclipse.orion.server.git.objects.*;\nimport org.eclipse.orion.server.git.objects.Status;\nimport org.eclipse.orion.server.git.servlets.GitServlet;\nimport org.eclipse.orion.server.git.servlets.GitUtils;\nimport org.json.*;\n\n/**\n * Adds links to workspace and file resources referring to related git resources.\n */\npublic class GitFileDecorator implements IWebResourceDecorator {\n\n\t@Override\n\tpublic void addAtributesFor(HttpServletRequest request, URI resource, JSONObject representation) {\n\t\tString requestPath = request.getServletPath() + (request.getPathInfo() == null ? \"\" : request.getPathInfo());\n\t\tIPath targetPath = new Path(requestPath);\n\t\tif (targetPath.segmentCount() <= 1)\n\t\t\treturn;\n\t\tString servlet = request.getServletPath();\n\t\tif (!\"/file\".equals(servlet) && !\"/workspace\".equals(servlet)) //$NON-NLS-1$ //$NON-NLS-2$\n\t\t\treturn;\n\n\t\tboolean isWorkspace = (\"/workspace\".equals(servlet)); //$NON-NLS-1$\n\n\t\ttry {\n\t\t\tif (isWorkspace && Method.POST.equals(Method.fromString(request.getMethod()))) {\n\t\t\t\tString contentLocation = representation.getString(ProtocolConstants.KEY_CONTENT_LOCATION);\n\n\t\t\t\t// initialize a new git repository on project creation if specified by configuration\n\t\t\t\tinitGitRepository(request, targetPath, representation);\n\t\t\t\taddGitLinks(request, new URI(contentLocation), representation);\n\t\t\t\treturn;\n\t\t\t}\n\n\t\t\tif (isWorkspace && Method.GET.equals(Method.fromString(request.getMethod()))) {\n\t\t\t\tJSONArray children = representation.optJSONArray(ProtocolConstants.KEY_CHILDREN);\n\t\t\t\tif (children != null) {\n\t\t\t\t\tfor (int i = 0; i < children.length(); i++) {\n\t\t\t\t\t\tJSONObject child = children.getJSONObject(i);\n\t\t\t\t\t\tString location = child.getString(ProtocolConstants.KEY_LOCATION);\n\t\t\t\t\t\taddGitLinks(request, new URI(location), child);\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\treturn;\n\t\t\t}\n\n\t\t\tif (!isWorkspace && Method.GET.equals(Method.fromString(request.getMethod()))) {\n\t\t\t\t//compute all git properties in advance because it will be same for all children\n\t\t\t\tRepository db = repositoryForPath(request, new Path(resource.getPath()));\n\t\t\t\tURI cloneLocation = BaseToCloneConverter.getCloneLocation(resource, BaseToCloneConverter.FILE);\n\t\t\t\tString branch = db == null ? null : db.getBranch();\n\t\t\t\tRemote defaultRemote = db == null ? null : new Remote(cloneLocation, db, Constants.DEFAULT_REMOTE_NAME);\n\t\t\t\tRemoteBranch defaultRemoteBranch = db == null ? null : new RemoteBranch(cloneLocation, db, defaultRemote, branch);\n\t\t\t\taddGitLinks(request, resource, representation, cloneLocation, db, defaultRemoteBranch, branch);\n\n\t\t\t\tJSONArray children = representation.optJSONArray(ProtocolConstants.KEY_CHILDREN);\n\t\t\t\tif (children != null) {\n\t\t\t\t\tfor (int i = 0; i < children.length(); i++) {\n\t\t\t\t\t\tJSONObject child = children.getJSONObject(i);\n\t\t\t\t\t\tString location = child.getString(ProtocolConstants.KEY_LOCATION);\n\t\t\t\t\t\tif (db != null) {\n\t\t\t\t\t\t\t// if parent was a git repository we can reuse information computed above\n\t\t\t\t\t\t\taddGitLinks(request, new URI(location), child, cloneLocation, db, defaultRemoteBranch, branch);\n\t\t\t\t\t\t} else {\n\t\t\t\t\t\t\t//maybe the child is the root of a git repository\n\t\t\t\t\t\t\taddGitLinks(request, new URI(location), child);\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t} catch (Exception e) {\n\t\t\t// log and continue\n\t\t\tLogHelper.log(e);\n\t\t}\n\t}\n\n\tprivate void addGitLinks(HttpServletRequest request, URI location, JSONObject representation) throws URISyntaxException, JSONException, CoreException, IOException {\n\t\tRepository db = repositoryForPath(request, new Path(location.getPath()));\n\t\tif (db == null)\n\t\t\treturn;\n\t\tURI cloneLocation = BaseToCloneConverter.getCloneLocation(location, BaseToCloneConverter.FILE);\n\t\tString branch = db.getBranch();\n\t\tRemote defaultRemote = new Remote(cloneLocation, db, Constants.DEFAULT_REMOTE_NAME);\n\t\tRemoteBranch defaultRemoteBranch = new RemoteBranch(cloneLocation, db, defaultRemote, branch);\n\t\taddGitLinks(request, location, representation, cloneLocation, db, defaultRemoteBranch, branch);\n\t}\n\n\tprivate void addGitLinks(HttpServletRequest request, URI location, JSONObject representation, URI cloneLocation, Repository db, RemoteBranch defaultRemoteBranch, String branchName) throws URISyntaxException, JSONException {\n\t\tif (db == null)\n\t\t\treturn;\n\t\tIPath targetPath = new Path(location.getPath());\n\n\t\tJSONObject gitSection = new JSONObject();\n\n\t\t// add Git Diff URI\n\t\tIPath path = new Path(GitServlet.GIT_URI + '/' + Diff.RESOURCE + '/' + GitConstants.KEY_DIFF_DEFAULT).append(targetPath);\n\t\tString contextPath = request.getContextPath();\n\t\tURI link = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_DIFF, link);\n\n\t\t// add Git Status URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Status.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_STATUS, link);\n\n\t\t// add Git Index URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Index.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_INDEX, link);\n\n\t\t// add Git HEAD URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Commit.RESOURCE).append(Constants.HEAD).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_HEAD, link);\n\n\t\t// add Git Commit URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Commit.RESOURCE).append(branchName).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_COMMIT, link);\n\n\t\t// add Git Remote URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Remote.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_REMOTE, link);\n\n\t\t// add Git Clone Config URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + ConfigOption.RESOURCE + '/' + Clone.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_CONFIG, link);\n\n\t\t// add Git Default Remote Branch URI \n\t\tgitSection.put(GitConstants.KEY_DEFAULT_REMOTE_BRANCH, defaultRemoteBranch.getLocation());\n\n\t\t// add Git Tag URI\n\t\tpath = new Path(GitServlet.GIT_URI + '/' + Tag.RESOURCE).append(targetPath);\n\t\tlink = new URI(location.getScheme(), location.getAuthority(), contextPath + path.toString(), null, null);\n\t\tgitSection.put(GitConstants.KEY_TAG, link);\n\n\t\t// add Git Clone URI\n\t\tgitSection.put(GitConstants.KEY_CLONE, cloneLocation);\n\n\t\trepresentation.put(GitConstants.KEY_GIT, gitSection);\n\t}\n\n\tprivate Repository repositoryForPath(HttpServletRequest request, IPath targetPath) throws CoreException, IOException {\n\t\tIPath requestPath = targetPath;\n\n\t\tif (request.getContextPath().length() != 0) {\n\t\t\tIPath contextPath = new Path(request.getContextPath());\n\t\t\tif (contextPath.isPrefixOf(targetPath)) {\n\t\t\t\trequestPath = targetPath.removeFirstSegments(contextPath.segmentCount());\n\t\t\t}\n\t\t}\n\n\t\tFile gitDir = GitUtils.getGitDir(requestPath);\n\t\tif (gitDir == null)\n\t\t\treturn null;\n\n\t\tRepository db = new FileRepository(gitDir);\n\t\treturn db;\n\t}\n\n\t/**\n\t * If this  server is configured to use git by default, then each project creation that is not\n\t * already in a repository needs to have a git -init performed to initialize the repository.\n\t */\n\tprivate void initGitRepository(HttpServletRequest request, IPath targetPath, JSONObject representation) {\n\t\t//project creation URL is of the form POST /workspace/<id>\n\t\tif (!(targetPath.segmentCount() == 2 && \"workspace\".equals(targetPath.segment(0)) && Method.POST.equals(Method.fromString(request.getMethod())))) //$NON-NLS-1$\n\t\t\treturn;\n\t\tString scm = PreferenceHelper.getString(ServerConstants.CONFIG_FILE_DEFAULT_SCM, \"\").toLowerCase(); //$NON-NLS-1$\n\t\tif (!\"git\".equals(scm)) //$NON-NLS-1$\n\t\t\treturn;\n\t\ttry {\n\t\t\tIFileStore store = WebProject.fromId(representation.optString(ProtocolConstants.KEY_ID)).getProjectStore();\n\t\t\t//create repository in each project if it doesn't already exist\n\t\t\tFile localFile = store.toLocalFile(EFS.NONE, null);\n\t\t\tFile gitDir = GitUtils.getGitDir(localFile);\n\t\t\tif (gitDir == null) {\n\t\t\t\tgitDir = new File(localFile, Constants.DOT_GIT);\n\t\t\t\tFileRepository repo = new FileRepositoryBuilder().setGitDir(gitDir).build();\n\t\t\t\trepo.create();\n\t\t\t\t//we need to perform an initial commit to workaround JGit bug 339610.\n\t\t\t\tGit git = new Git(repo);\n\t\t\t\tgit.add().addFilepattern(\".\").call(); //$NON-NLS-1$\n\t\t\t\tgit.commit().setMessage(\"Initial commit\").call();\n\t\t\t}\n\t\t} catch (Exception e) {\n\t\t\t//just log it - this is not the purpose of the file decorator\n\t\t\tLogHelper.log(e);\n\t\t}\n\t}\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-08T14:52:09.389495"
+  },
+  "prediction": {
+    "predicted_pattern": "Decorator",
+    "confidence": 0.8794955015182495,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.0006238986388780177,
+      "Adapter": 0.0022949071135371923,
+      "Builder": 0.006616770755499601,
+      "Decorator": 0.8794955015182495,
+      "Facade": 0.0014805614482611418,
+      "FactoryMethod": 0.009780279360711575,
+      "Memento": 0.0008244657074101269,
+      "None": 0.004270045552402735,
+      "Observer": 0.000853549805469811,
+      "Prototype": 0.004710143897682428,
+      "Proxy": 0.06815802305936813,
+      "Singleton": 0.02065146155655384,
+      "Visitor": 0.00024038596893660724
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "Ċ",
+      "ĠCopyright",
+      "c",
+      "Ġ2011",
+      "Ġ2012",
+      "ĠIBM",
+      "ĠCor",
+      "por",
+      "ation",
+      "Ġand",
+      "Ġothers",
+      "Ċ",
+      "ĠAll",
+      "Ġrights",
+      "Ġreserved",
+      "ĠThis",
+      "Ġprogram",
+      "Ġand",
+      "Ġthe",
+      "Ġac",
+      "company",
+      "ing",
+      "Ġmaterials",
+      "Ċ",
+      "Ġare",
+      "Ġmade",
+      "Ġavailable",
+      "Ġunder",
+      "Ġthe",
+      "Ġterms",
+      "Ġof",
+      "Ġthe",
+      "ĠE",
+      "clipse",
+      "ĠPublic",
+      "ĠLicense",
+      "Ġv",
+      "1",
+      "0",
+      "Ċ",
+      "Ġwhich",
+      "Ġaccomp",
+      "anies",
+      "Ġthis",
+      "Ġdistribution",
+      "Ġand",
+      "Ġis",
+      "Ġavailable",
+      "Ġat",
+      "Ċ",
+      "Ġhttp",
+      "www",
+      "ec",
+      "lipse",
+      "org",
+      "legal",
+      "ep",
+      "l",
+      "v",
+      "10",
+      "html",
+      "Ċ",
+      "Ċ",
+      "ĠCon",
+      "trib",
+      "utors",
+      "Ċ",
+      "ĠIBM",
+      "ĠCor",
+      "por",
+      "ation",
+      "Ġinitial",
+      "ĠAPI",
+      "Ġand",
+      "Ġimplementation",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "IO",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "net",
+      "URI",
+      "Syntax",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjav",
+      "ax",
+      "serv",
+      "let",
+      "http",
+      "Http",
+      "Serv",
+      "let",
+      "Request",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "filesystem",
+      "E",
+      "FS",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "filesystem",
+      "I",
+      "File",
+      "Store",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "core",
+      "runtime",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "git",
+      "api",
+      "Git",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "git",
+      "lib",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "git",
+      "lib",
+      "Repository",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "git",
+      "storage",
+      "file",
+      "File",
+      "Repository",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "j",
+      "git",
+      "storage",
+      "file",
+      "File",
+      "Repository",
+      "Builder",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "core",
+      "I",
+      "Web",
+      "Resource",
+      "Decorator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "serv",
+      "lets",
+      "Protocol",
+      "Constants",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "serv",
+      "lets",
+      "Serv",
+      "let",
+      "Resource",
+      "Handler",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "internal",
+      "server",
+      "serv",
+      "lets",
+      "workspace",
+      "Web",
+      "Project",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "server",
+      "core",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "objects",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "objects",
+      "Status",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "serv",
+      "lets",
+      "Git",
+      "Serv",
+      "let",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "ec",
+      "lipse",
+      "or",
+      "ion",
+      "server",
+      "git",
+      "serv",
+      "lets",
+      "Git",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "json",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠAdds",
+      "Ġlinks",
+      "Ġto",
+      "Ġworkspace",
+      "Ġand",
+      "Ġfile",
+      "Ġresources",
+      "Ġreferring",
+      "Ġto",
+      "Ġrelated",
+      "Ġgit",
+      "Ġresources",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠGit",
+      "File",
+      "Decorator",
+      "Ġimplements",
+      "ĠI",
+      "Web",
+      "Resource"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Copyrightc",
+        "type": "identifier",
+        "shap_value": -0.759928286350105
+      },
+      {
+        "index": 1,
+        "token": "2011",
+        "type": "identifier",
+        "shap_value": -0.759928286350105
+      },
+      {
+        "index": 2,
+        "token": "2012",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "IBM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Corporation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "others",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "All",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "rights",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "reserved",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "program",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "accompanying",
+        "type": "identifier",
+        "shap_value": -0.8811798861769804
+      },
+      {
+        "index": 15,
+        "token": "materials",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "made",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "under",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "terms",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "Eclipse",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "Public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "License",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "v10",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "which",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "accompanies",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "this",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "distribution",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "available",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "httpwwweclipseorglegaleplv10html",
+        "type": "identifier",
+        "shap_value": 0.10909951543369331
+      },
+      {
+        "index": 37,
+        "token": "Contributors",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "IBM",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "Corporation",
+        "type": "identifier",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 40,
+        "token": "initial",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "API",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "implementation",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgeclipseorionservergit",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "javaioIOException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "javanetURI",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "javanetURISyntaxException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "javaxservlethttpHttpServletRequest",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 57,
+        "token": "orgeclipsecorefilesystemEFS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "orgeclipsecorefilesystemIFileStore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "orgeclipsecoreruntime",
+        "type": "identifier",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "orgeclipsejgitapiGit",
+        "type": "identifier",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "orgeclipsejgitlibConstants",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "orgeclipsejgitlibRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "orgeclipsejgitstoragefileFileRepository",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "orgeclipsejgitstoragefileFileRepositoryBuilder",
+        "type": "identifier",
+        "shap_value": 0.10909951543369314
+      },
+      {
+        "index": 72,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "orgeclipseorioninternalservercoreIWebResourceDecorator",
+        "type": "identifier",
+        "shap_value": 3.4453320785874175
+      },
+      {
+        "index": 74,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "orgeclipseorioninternalserverservletsProtocolConstants",
+        "type": "identifier",
+        "shap_value": -1.142614203091325
+      },
+      {
+        "index": 76,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "orgeclipseorioninternalserverservletsServletResourceHandlerMethod",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "orgeclipseorioninternalserverservletsworkspaceWebProject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 81,
+        "token": "orgeclipseorionservercore",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "orgeclipseorionservergitobjects",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "orgeclipseorionservergitobjectsStatus",
+        "type": "identifier",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 86,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "orgeclipseorionservergitservletsGitServlet",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "orgeclipseorionservergitservletsGitUtils",
+        "type": "identifier",
+        "shap_value": 0.33187805938372206
+      },
+      {
+        "index": 90,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.05454975771684657
+      },
+      {
+        "index": 91,
+        "token": "orgjson",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "Adds",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "links",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "workspace",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "resources",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "referring",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "related",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "git",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "resources",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.05454975771684646
+      },
+      {
+        "index": 105,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "GitFileDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "IWebResource",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Copyrightc",
+        "identifier",
+        -0.759928286350105
+      ],
+      [
+        "2011",
+        "identifier",
+        -0.759928286350105
+      ],
+      [
+        "2012",
+        "identifier",
+        0.0
+      ],
+      [
+        "IBM",
+        "identifier",
+        0.0
+      ],
+      [
+        "Corporation",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "others",
+        "identifier",
+        0.0
+      ],
+      [
+        "All",
+        "identifier",
+        0.0
+      ],
+      [
+        "rights",
+        "identifier",
+        0.0
+      ],
+      [
+        "reserved",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "program",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanying",
+        "identifier",
+        -0.8811798861769804
+      ],
+      [
+        "materials",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "made",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "under",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "terms",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "Eclipse",
+        "identifier",
+        0.0
+      ],
+      [
+        "Public",
+        "syntax",
+        0.0
+      ],
+      [
+        "License",
+        "identifier",
+        0.0
+      ],
+      [
+        "v10",
+        "identifier",
+        0.0
+      ],
+      [
+        "which",
+        "identifier",
+        0.0
+      ],
+      [
+        "accompanies",
+        "identifier",
+        0.0
+      ],
+      [
+        "this",
+        "identifier",
+        0.0
+      ],
+      [
+        "distribution",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "available",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "httpwwweclipseorglegaleplv10html",
+        "identifier",
+        0.10909951543369331
+      ],
+      [
+        "Contributors",
+        "identifier",
+        0.0
+      ],
+      [
+        "IBM",
+        "identifier",
+        0.0
+      ],
+      [
+        "Corporation",
+        "identifier",
+        0.05454975771684657
+      ],
+      [
+        "initial",
+        "identifier",
+        0.0
+      ],
+      [
+        "API",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "implementation",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergit",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioIOException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURI",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javanetURISyntaxException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxservlethttpHttpServletRequest",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.05454975771684657
+      ],
+      [
+        "orgeclipsecorefilesystemEFS",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecorefilesystemIFileStore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsecoreruntime",
+        "identifier",
+        0.05454975771684657
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitapiGit",
+        "identifier",
+        0.05454975771684657
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitlibConstants",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitlibRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitstoragefileFileRepository",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipsejgitstoragefileFileRepositoryBuilder",
+        "identifier",
+        0.10909951543369314
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalservercoreIWebResourceDecorator",
+        "identifier",
+        3.4453320785874175
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalserverservletsProtocolConstants",
+        "identifier",
+        -1.142614203091325
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalserverservletsServletResourceHandlerMethod",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorioninternalserverservletsworkspaceWebProject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.05454975771684657
+      ],
+      [
+        "orgeclipseorionservercore",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitobjects",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitobjectsStatus",
+        "identifier",
+        0.05454975771684657
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitservletsGitServlet",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgeclipseorionservergitservletsGitUtils",
+        "identifier",
+        0.33187805938372206
+      ],
+      [
+        "import",
+        "syntax",
+        0.05454975771684657
+      ],
+      [
+        "orgjson",
+        "identifier",
+        0.0
+      ],
+      [
+        "Adds",
+        "identifier",
+        0.0
+      ],
+      [
+        "links",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "workspace",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.0
+      ],
+      [
+        "resources",
+        "identifier",
+        0.0
+      ],
+      [
+        "referring",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "related",
+        "identifier",
+        0.0
+      ],
+      [
+        "git",
+        "identifier",
+        0.0
+      ],
+      [
+        "resources",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.05454975771684646
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "GitFileDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "IWebResource",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 0.6699575377373967,
+    "syntax_shap_sum": 0.21819903086738618,
+    "identifier_count": 77,
+    "syntax_count": 32,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      45,
+      55,
+      57,
+      59,
+      61,
+      63,
+      65,
+      67,
+      69,
+      71,
+      73,
+      75,
+      77,
+      79,
+      81,
+      83,
+      85,
+      87,
+      89,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      106,
+      108
+    ],
+    "syntax_indices": [
+      25,
+      44,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      56,
+      58,
+      60,
+      62,
+      64,
+      66,
+      68,
+      70,
+      72,
+      74,
+      76,
+      78,
+      80,
+      82,
+      84,
+      86,
+      88,
+      90,
+      104,
+      105,
+      107
+    ],
+    "predicted_pattern": "Decorator",
+    "true_pattern": "Decorator",
+    "correct": true,
+    "confidence": 0.8794955015182495
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": true
+  }
+}

@@ -1,0 +1,2228 @@
+{
+  "sample_index": 391,
+  "sample_metadata": {
+    "original_text": "/* Date:        November 1, 2010\n * Template:\tMapperDecoratorGen.java.ftl\n * generator:   org.molgenis.generators.db.MapperDecoratorGen 3.3.3\n *\n * THIS FILE IS A TEMPLATE. PLEASE EDIT :-)\n */\n\npackage org.molgenis.omicsconnect.decorators;\n\nimport java.io.File;\nimport java.io.FileNotFoundException;\nimport java.util.ArrayList;\nimport java.util.List;\n\nimport org.molgenis.core.MolgenisFile;\nimport org.molgenis.framework.db.DatabaseException;\nimport org.molgenis.framework.db.Mapper;\nimport org.molgenis.framework.db.MapperDecorator;\nimport org.molgenis.framework.db.QueryRule;\nimport org.molgenis.framework.db.QueryRule.Operator;\n\n/**\n * Generic decorator for MOLGENIS files. These files are coupled to entities and\n * stored in a user defined, verified place. The 'FileType' denotes the final\n * placement folder. So for example, the storage location has been set to\n * '/data/xgap', the deploy name is 'tomatodb', and an image is uploaded; it is\n * stored as /data/xgap/tomatodb/myImg'. Note that the extension is stripped off\n * the filename. This is stored as part of the MolgenisFile object, and used to\n * serve out the file with the correct MIME type, obtained at runtime.\n * \n * @author joerivandervelde\n * \n * @param <E>\n */\npublic class MolgenisFileDecorator<E extends MolgenisFile> extends MapperDecorator<E>\n{\n\n\tprotected boolean strict = false;\n\t\n\t//TODO: Danny Parameterize the JDBCMapper object <Object> ??\n\tpublic MolgenisFileDecorator(Mapper<E> generatedMapper)\n\t{\n\t\tsuper(generatedMapper);\n\t}\n\n\tpublic void genericAddUpdateChecks(List<E> entities) throws DatabaseException\n\t{\n\n\t\t// default check for every entity in XGAP\n\t\t// this means e.g. that file names are not allowed to start with\n\t\t// numbers.\n\t\t// later on we will escape the entity name to filename and do uniqueness\n\t\t// checks. this means file can have 'pretty' names in the database but\n\t\t// are simple on the filesystem\n\t\tif(strict){\n\t\t\tNameConvention.validateEntityNamesStrict(entities);\n\t\t}else{\n\t\t\tNameConvention.validateEntityNames(entities);\n\t\t}\n\n\t\t// Check file extensions according to regular filename rules\n\t\tfor (MolgenisFile mf : entities)\n\t\t{\n\t\t\ttry\n\t\t\t{\n\t\t\t\t// treat extension as filename and do checks\n\t\t\t\t// the char limit of 50 is pointless because in datamodel we\n\t\t\t\t// define 8 as max for extensions\n\t\t\t\t// remember extensions are allowed to start with a number\n\t\t\t\t// but contain no capital letters\n\t\t\t\tNameConvention.validateFileName(mf.getExtension());\n\t\t\t}\n\t\t\tcatch (DatabaseException e)\n\t\t\t{\n\t\t\t\t// customize the error\n\t\t\t\tthrow new DatabaseException(\n\t\t\t\t\t\t\"While treating file extension as a file name, the following error occured: \" + e.getMessage());\n\t\t\t}\n\t\t}\n\n\t\t// make sure the would-be file names within the imported list are\n\t\t// allowed in respect to eachother\n\t\t// we leave out extensions because this is a separate thing, and not\n\t\t// part of download protocol (using just name)\n\t\tList<String> newEscapedNames = new ArrayList<String>();\n\t\tfor (MolgenisFile mf : entities)\n\t\t{\n\t\t\tString escapedName = NameConvention.escapeFileName(mf.getName());\n\t\t\tif (newEscapedNames.contains(escapedName))\n\t\t\t{\n\t\t\t\tthrow new DatabaseException(\"File name '\" + mf.getName()\n\t\t\t\t\t\t+ \"' within list of adds exists twice when escaped to filesafe format. ('\" + escapedName + \"')\");\n\t\t\t}\n\t\t\tnewEscapedNames.add(escapedName);\n\t\t}\n\t}\n\n\t@Override\n\tpublic int add(List<E> entities) throws DatabaseException\n\t{\n\n\t\tgenericAddUpdateChecks(entities);\n\n\t\t// make sure the names within the imported list are allowed in respect\n\t\t// to the existing names in the database\n\t\tList<MolgenisFile> existingMFList = this.getDatabase().find(MolgenisFile.class);\n\t\tList<String> existingEscapedNames = new ArrayList<String>();\n\t\tfor (MolgenisFile mf : existingMFList)\n\t\t{\n\t\t\texistingEscapedNames.add(NameConvention.escapeFileName(mf.getName()));\n\t\t}\n\t\tfor (MolgenisFile mf : entities)\n\t\t{\n\t\t\tString newEscapedName = NameConvention.escapeFileName(mf.getName());\n\t\t\tif (existingEscapedNames.contains(newEscapedName))\n\t\t\t{\n\t\t\t\tthrow new DatabaseException(\"File name '\" + mf.getName()\n\t\t\t\t\t\t+ \"' already exists in database when escaped to filesafe format. ('\" + newEscapedName + \"')\");\n\t\t\t}\n\t\t}\n\n\t\t// here we call the standard 'add'\n\t\tint count = super.add(entities);\n\n\t\t// add your post-processing here\n\t\t// if you throw and exception the previous add will be rolled back\n\n\t\treturn count;\n\t}\n\n\t@Override\n\tpublic int update(List<E> entities) throws DatabaseException\n\t{\n\t\tboolean dbAlreadyInTx = this.getDatabase().inTx();\n\t\t\n\t\tgenericAddUpdateChecks(entities);\n\n\t\t// make sure the names within the imported list are allowed in\n\t\t// respect to the existing entities in the database, MINUS the entities\n\t\t// to be updated\n\t\tList<MolgenisFile> existingMFList = this.getDatabase().find(MolgenisFile.class);\n\t\tList<MolgenisFile> existingMFListMinusUpdates = new ArrayList<MolgenisFile>();\n\t\t// get existing minus update entities\n\t\tfor (MolgenisFile existingMF : existingMFList)\n\t\t{\n\t\t\tboolean isUpdatedMF = false;\n\t\t\tfor (MolgenisFile updatedMF : entities)\n\t\t\t{\n\t\t\t\tif (updatedMF.getId().intValue() == existingMF.getId().intValue())\n\t\t\t\t{\n\t\t\t\t\tisUpdatedMF = true;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (!isUpdatedMF)\n\t\t\t{\n\t\t\t\texistingMFListMinusUpdates.add(existingMF);\n\t\t\t}\n\t\t}\n\t\t// make list of the escaped names\n\t\tList<String> existingEscapedNames = new ArrayList<String>();\n\t\tfor (MolgenisFile existingMF : existingMFListMinusUpdates)\n\t\t{\n\t\t\texistingEscapedNames.add(NameConvention.escapeFileName(existingMF.getName()));\n\t\t}\n\t\t// compare this list vs. each to be updated entity\n\t\tfor (MolgenisFile mf : entities)\n\t\t{\n\t\t\tString newEscapedName = NameConvention.escapeFileName(mf.getName());\n\t\t\tif (existingEscapedNames.contains(newEscapedName))\n\t\t\t{\n\t\t\t\tthrow new DatabaseException(\"File name '\" + mf.getName()\n\t\t\t\t\t\t+ \"' already exists or exists when escaped to filesafe format. ('\" + newEscapedName + \"')\");\n\t\t\t}\n\t\t}\n\n\t\t// also update the filenames so mapping stays correct\n\t\tint count = 0;\n\t\tfor (MolgenisFile mf : entities)\n\t\t{\n\t\t\tMolgenisFile oldMF = this.getDatabase().find(MolgenisFile.class,\n\t\t\t\t\tnew QueryRule(\"id\", Operator.EQUALS, mf.getId())).get(0);\n\n\t\t\tString oldFileName = NameConvention.escapeFileName(oldMF.getName());\n\t\t\tString newFileName = NameConvention.escapeFileName(mf.getName());\n\n\t\t\tString oldExtension = oldMF.getExtension();\n\t\t\tString newExtension = mf.getExtension();\n\n\t\t\tif (!oldFileName.equals(newFileName) || !oldExtension.equals(newExtension))\n\t\t\t{\n\t\t\t\ttry\n\t\t\t\t{\n\t\t\t\t\tMolgenisFileHandler mfh = new MolgenisFileHandler(this.getDatabase());\n\t\t\t\t\tFile oldFile = null;\n\n\t\t\t\t\ttry\n\t\t\t\t\t{\n\t\t\t\t\t\toldFile = mfh.getFile(oldMF, this.getDatabase());\n\t\t\t\t\t}\n\t\t\t\t\tcatch (FileNotFoundException fnfe)\n\t\t\t\t\t{\n\t\t\t\t\t\t// no file was uploaded for the record yet!\n\t\t\t\t\t\t// skip rest of the function\n\t\t\t\t\t}\n\n\t\t\t\t\tif(!dbAlreadyInTx){\n\t\t\t\t\t\tthis.getDatabase().beginTx();\n\t\t\t\t\t}\n\t\t\t\t\t\n\t\t\t\t\tif (oldFile != null)\n\t\t\t\t\t{\n\n\t\t\t\t\t\tint fileNameLength = oldFileName.length() + 1 + oldMF.getExtension().length();\n\t\t\t\t\t\tString oldFileMinusName = oldFile.getAbsolutePath().substring(0,\n\t\t\t\t\t\t\t\t(oldFile.getAbsolutePath().length() - fileNameLength));\n\t\t\t\t\t\tString newFilePathName = oldFileMinusName + newFileName + \".\" + newExtension;\n\t\t\t\t\t\tFile newFile = new File(newFilePathName);\n\t\t\t\t\t\tSystem.gc(); // HACK FOR MS WINDOWS\n\t\t\t\t\t\tboolean success = oldFile.renameTo(newFile);\n\n\t\t\t\t\t\tif (!success)\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\tThread.sleep(100);\n\t\t\t\t\t\t\tSystem.gc();\n\n\t\t\t\t\t\t\t// try again\n\t\t\t\t\t\t\tsuccess = oldFile.renameTo(newFile);\n\t\t\t\t\t\t\tif (!success)\n\t\t\t\t\t\t\t{\n\t\t\t\t\t\t\t\tthrow new DatabaseException(\"SEVERE: Rename of \" + oldFile.getAbsolutePath() + \" to \"\n\t\t\t\t\t\t\t\t\t\t+ newFile.getAbsolutePath() + \" failed. Please check database consistency!\");\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t\t\n\t\t\t\t\t// update record for just this file\n\t\t\t\t\tsuper.update(entities.subList(count, count + 1));\n\n\t\t\t\t\t// commit and count\n\t\t\t\t\tif(!dbAlreadyInTx){\n\t\t\t\t\t\tthis.getDatabase().commitTx();\n\t\t\t\t\t}\n\t\t\t\t\t\n\t\t\t\t\tcount++;\n\t\t\t\t\t\n\t\t\t\t}\n\t\t\t\tcatch (Exception e)\n\t\t\t\t{\n\t\t\t\t\tif(!dbAlreadyInTx){\n\t\t\t\t\t\tthis.getDatabase().rollbackTx();\n\t\t\t\t\t}\n\t\t\t\t\tthrow new DatabaseException(e.getMessage());\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n\t\treturn count;\n\t}\n\n\t@Override\n\tpublic int remove(List<E> entities) throws DatabaseException\n\t{\n\t\tboolean dbAlreadyInTx = this.getDatabase().inTx();\n\t\t\n\t\t// find backend file, and if exists, delete\n\t\tint count = 0;\n\t\tfor (MolgenisFile mf : entities)\n\t\t{\n\t\t\t\n\t\t\tif(!dbAlreadyInTx){\n\t\t\t\tthis.getDatabase().beginTx();\n\t\t\t}\n\t\t\t\t\t\n\t\t\ttry\n\t\t\t{\n\t\t\t\ttry\n\t\t\t\t{\n\t\t\t\t\t// attempt delete, only catch FileNotFound (this is okay)\n\t\t\t\t\tMolgenisFileHandler mfh = new MolgenisFileHandler(this.getDatabase());\n\t\t\t\t\tmfh.deleteFile(mf, this.getDatabase());\n\t\t\t\t\t//System.out.println(\"Deleted MolgenisFile: \" + mf.toString());\n\t\t\t\t}\n\t\t\t\tcatch (FileNotFoundException fnfe)\n\t\t\t\t{\n\t\t\t\t\t// apparently the file is not there. maybe deleted already,\n\t\t\t\t\t// or never there in the first place. just continue to\n\t\t\t\t\t// delete database record. all other exceptions are not\n\t\t\t\t\t// caught here ofcourse (eg. DatabaseException,\n\t\t\t\t\t// InterruptedException, TypeUnknownException,\n\t\t\t\t\t// XGAPStorageException, IOException)\n\t\t\t\t\t\n\t\t\t\t\t//System.out.println(\"Trying to delete '\" + mf.getName()\n\t\t\t\t\t//\t\t+ \"', but file not found. Exception caught: \" + fnfe.getMessage());\n\t\t\t\t}\n\n\t\t\t\t// update record for just this file\n\t\t\t\tsuper.remove(entities.subList(count, count + 1));\n\n\t\t\t\t// commit and count\n\t\t\t\tif(!dbAlreadyInTx){\n\t\t\t\t\tthis.getDatabase().commitTx();\n\t\t\t\t}\n\t\t\t\t\n\t\t\t\tcount++;\n\n\t\t\t}\n\t\t\tcatch (Exception e)\n\t\t\t{\n\t\t\t\tif(!dbAlreadyInTx){\n\t\t\t\t\tthis.getDatabase().rollbackTx();\n\t\t\t\t}\n\t\t\t\tthrow new DatabaseException(e.getMessage());\n\t\t\t}\n\t\t}\n\n\t\treturn count;\n\t}\n}\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-02T02:54:12.604072"
+  },
+  "prediction": {
+    "predicted_pattern": "Decorator",
+    "confidence": 0.7247151136398315,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.011415843851864338,
+      "Adapter": 0.0035790158435702324,
+      "Builder": 0.04171572998166084,
+      "Decorator": 0.7247151136398315,
+      "Facade": 0.00826266873627901,
+      "FactoryMethod": 0.0018210656708106399,
+      "Memento": 0.00543304393067956,
+      "None": 0.1622660905122757,
+      "Observer": 0.0016222781268879771,
+      "Prototype": 0.02135920710861683,
+      "Proxy": 0.007281293626874685,
+      "Singleton": 0.0019620307721197605,
+      "Visitor": 0.008566535077989101
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "ĠDate",
+      "ĠNovember",
+      "Ġ1",
+      "Ġ2010",
+      "Ċ",
+      "ĠTemplate",
+      "ĉ",
+      "M",
+      "apper",
+      "Dec",
+      "or",
+      "ator",
+      "Gen",
+      "java",
+      "ft",
+      "l",
+      "Ċ",
+      "Ġgenerator",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "gener",
+      "ators",
+      "db",
+      "M",
+      "apper",
+      "Dec",
+      "or",
+      "ator",
+      "Gen",
+      "Ġ3",
+      "3",
+      "3",
+      "Ċ",
+      "Ċ",
+      "ĠTHIS",
+      "ĠFILE",
+      "ĠIS",
+      "ĠA",
+      "ĠT",
+      "EM",
+      "PL",
+      "ATE",
+      "ĠPLEASE",
+      "ĠEDIT",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "omics",
+      "connect",
+      "dec",
+      "or",
+      "ators",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "io",
+      "File",
+      "Not",
+      "Found",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Array",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "core",
+      "M",
+      "ol",
+      "gen",
+      "is",
+      "File",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Database",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "M",
+      "apper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "M",
+      "apper",
+      "Dec",
+      "or",
+      "ator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Query",
+      "Rule",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Query",
+      "Rule",
+      "Oper",
+      "ator",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "ĠGeneric",
+      "Ġdecor",
+      "ator",
+      "Ġfor",
+      "ĠM",
+      "OL",
+      "GEN",
+      "IS",
+      "Ġfiles",
+      "ĠThese",
+      "Ġfiles",
+      "Ġare",
+      "Ġcoupled",
+      "Ġto",
+      "Ġentities",
+      "Ġand",
+      "Ċ",
+      "Ġstored",
+      "Ġin",
+      "Ġa",
+      "Ġuser",
+      "Ġdefined",
+      "Ġverified",
+      "Ġplace",
+      "ĠThe",
+      "File",
+      "Type",
+      "Ġdenotes",
+      "Ġthe",
+      "Ġfinal",
+      "Ċ",
+      "Ġplacement",
+      "Ġfolder",
+      "ĠSo",
+      "Ġfor",
+      "Ġexample",
+      "Ġthe",
+      "Ġstorage",
+      "Ġlocation",
+      "Ġhas",
+      "Ġbeen",
+      "Ġset",
+      "Ġto",
+      "Ċ",
+      "data",
+      "x",
+      "gap",
+      "Ġthe",
+      "Ġdeploy",
+      "Ġname",
+      "Ġis",
+      "tom",
+      "at",
+      "od",
+      "b",
+      "Ġand",
+      "Ġan",
+      "Ġimage",
+      "Ġis",
+      "Ġuploaded",
+      "Ġit",
+      "Ġis",
+      "Ċ",
+      "Ġstored",
+      "Ġas",
+      "data",
+      "x",
+      "gap",
+      "tom",
+      "at",
+      "od",
+      "b",
+      "my",
+      "Im",
+      "g",
+      "ĠNote",
+      "Ġthat",
+      "Ġthe",
+      "Ġextension",
+      "Ġis",
+      "Ġstripped",
+      "Ġoff",
+      "Ċ",
+      "Ġthe",
+      "Ġfilename",
+      "ĠThis",
+      "Ġis",
+      "Ġstored",
+      "Ġas",
+      "Ġpart",
+      "Ġof",
+      "Ġthe",
+      "ĠMol",
+      "gen",
+      "is",
+      "File",
+      "Ġobject",
+      "Ġand",
+      "Ġused",
+      "Ġto",
+      "Ċ",
+      "Ġserve",
+      "Ġout",
+      "Ġthe",
+      "Ġfile",
+      "Ġwith",
+      "Ġthe",
+      "Ġcorrect",
+      "ĠM",
+      "IME",
+      "Ġtype",
+      "Ġobtained",
+      "Ġat",
+      "Ġruntime",
+      "Ċ",
+      "Ċ",
+      "author",
+      "Ġjo",
+      "er",
+      "iv",
+      "and",
+      "erve",
+      "lde",
+      "Ċ",
+      "Ċ",
+      "param",
+      "E",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠMol",
+      "gen",
+      "is",
+      "File",
+      "Dec",
+      "or",
+      "ator",
+      "E",
+      "Ġextends",
+      "ĠMol",
+      "gen",
+      "is",
+      "File",
+      "Ġextends",
+      "ĠM",
+      "apper",
+      "Dec",
+      "or",
+      "ator",
+      "E",
+      "Ċ",
+      "ĊĊ",
+      "ĉ",
+      "protected",
+      "Ġboolean",
+      "Ġstrict",
+      "Ġfalse",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "T",
+      "OD",
+      "O",
+      "ĠDanny",
+      "ĠParam",
+      "eter",
+      "ize",
+      "Ġthe",
+      "ĠJD",
+      "BC",
+      "M",
+      "apper",
+      "Ġobject",
+      "Object",
+      "Ċ",
+      "ĉ",
+      "public",
+      "ĠMol",
+      "gen",
+      "is",
+      "File",
+      "Dec",
+      "or",
+      "ator",
+      "M",
+      "apper",
+      "E",
+      "Ġgenerated",
+      "M",
+      "apper",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "super",
+      "generated",
+      "M",
+      "apper",
+      "Ċ",
+      "ĉ",
+      "ĊĊ",
+      "ĉ",
+      "public",
+      "Ġvoid",
+      "Ġgeneric",
+      "Add",
+      "Update",
+      "Che",
+      "cks",
+      "List",
+      "E",
+      "Ġentities",
+      "Ġthrows",
+      "ĠDatabase"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Date",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "November",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "2010",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Template",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "MapperDecoratorGenjavaftl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "generator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgmolgenisgeneratorsdbMapperDecoratorGen",
+        "type": "identifier",
+        "shap_value": 0.35799596685920854
+      },
+      {
+        "index": 8,
+        "token": "333",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "THIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "FILE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "A",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "TEMPLATE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "PLEASE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "EDIT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.4681822005262042
+      },
+      {
+        "index": 17,
+        "token": "orgmolgenisomicsconnectdecorators",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javaioFile",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.29427559975762485
+      },
+      {
+        "index": 21,
+        "token": "javaioFileNotFoundException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.8377346717640637
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgmolgeniscoreMolgenisFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgmolgenisframeworkdbDatabaseException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgmolgenisframeworkdbMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgmolgenisframeworkdbMapperDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.5309763515322524
+      },
+      {
+        "index": 35,
+        "token": "orgmolgenisframeworkdbQueryRule",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgmolgenisframeworkdbQueryRuleOperator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "Generic",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "decorator",
+        "type": "identifier",
+        "shap_value": 1.5325725648293
+      },
+      {
+        "index": 40,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "MOLGENIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "files",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "These",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "files",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "are",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "coupled",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "entities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.11051618610923608
+      },
+      {
+        "index": 50,
+        "token": "stored",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "in",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "a",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "user",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "defined",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "verified",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "place",
+        "type": "identifier",
+        "shap_value": -0.07336184527450666
+      },
+      {
+        "index": 57,
+        "token": "TheFileType",
+        "type": "identifier",
+        "shap_value": -0.0893005166629623
+      },
+      {
+        "index": 58,
+        "token": "denotes",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "final",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "placement",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "folder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "So",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "for",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "example",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "storage",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "location",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "has",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "been",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "set",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "dataxgap",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "deploy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "name",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "istomatodb",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "an",
+        "type": "identifier",
+        "shap_value": 0.11051618610923608
+      },
+      {
+        "index": 80,
+        "token": "image",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "uploaded",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "it",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "stored",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "asdataxgaptomatodbmyImg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "Note",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "extension",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "stripped",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "off",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "filename",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "This",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "stored",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "as",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "part",
+        "type": "identifier",
+        "shap_value": 0.16306556606476577
+      },
+      {
+        "index": 101,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "MolgenisFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "object",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "used",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "to",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "serve",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "out",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "file",
+        "type": "identifier",
+        "shap_value": 0.04899983422760355
+      },
+      {
+        "index": 112,
+        "token": "with",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 114,
+        "token": "correct",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "MIME",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "type",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "obtained",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "at",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 119,
+        "token": "runtime",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 120,
+        "token": "author",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 121,
+        "token": "joerivandervelde",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 122,
+        "token": "paramE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 123,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 124,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 125,
+        "token": "MolgenisFileDecoratorE",
+        "type": "identifier",
+        "shap_value": 0.11051618610923608
+      },
+      {
+        "index": 126,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 127,
+        "token": "MolgenisFile",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 128,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 129,
+        "token": "MapperDecoratorE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 130,
+        "token": "protected",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 131,
+        "token": "boolean",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 132,
+        "token": "strict",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 133,
+        "token": "false",
+        "type": "identifier",
+        "shap_value": -0.0893005166629623
+      },
+      {
+        "index": 134,
+        "token": "TODO",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 135,
+        "token": "Danny",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 136,
+        "token": "Parameterize",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 137,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": -0.0237485743435153
+      },
+      {
+        "index": 138,
+        "token": "JDBCMapper",
+        "type": "identifier",
+        "shap_value": -0.0893005166629623
+      },
+      {
+        "index": 139,
+        "token": "objectObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 140,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 141,
+        "token": "MolgenisFileDecoratorMapperE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 142,
+        "token": "generatedMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 143,
+        "token": "supergeneratedMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 144,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 145,
+        "token": "void",
+        "type": "syntax",
+        "shap_value": 0.1105161861092361
+      },
+      {
+        "index": 146,
+        "token": "genericAddUpdateChecksListE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 147,
+        "token": "entities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 148,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 149,
+        "token": "Database",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Date",
+        "identifier",
+        0.0
+      ],
+      [
+        "November",
+        "identifier",
+        0.0
+      ],
+      [
+        "1",
+        "identifier",
+        0.0
+      ],
+      [
+        "2010",
+        "identifier",
+        0.0
+      ],
+      [
+        "Template",
+        "identifier",
+        0.0
+      ],
+      [
+        "MapperDecoratorGenjavaftl",
+        "identifier",
+        0.0
+      ],
+      [
+        "generator",
+        "identifier",
+        0.0
+      ],
+      [
+        "orgmolgenisgeneratorsdbMapperDecoratorGen",
+        "identifier",
+        0.35799596685920854
+      ],
+      [
+        "333",
+        "identifier",
+        0.0
+      ],
+      [
+        "THIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "FILE",
+        "identifier",
+        0.0
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "A",
+        "identifier",
+        0.0
+      ],
+      [
+        "TEMPLATE",
+        "identifier",
+        0.0
+      ],
+      [
+        "PLEASE",
+        "identifier",
+        0.0
+      ],
+      [
+        "EDIT",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.4681822005262042
+      ],
+      [
+        "orgmolgenisomicsconnectdecorators",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaioFile",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.29427559975762485
+      ],
+      [
+        "javaioFileNotFoundException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.8377346717640637
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgeniscoreMolgenisFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbDatabaseException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbMapperDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.5309763515322524
+      ],
+      [
+        "orgmolgenisframeworkdbQueryRule",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbQueryRuleOperator",
+        "identifier",
+        0.0
+      ],
+      [
+        "Generic",
+        "identifier",
+        0.0
+      ],
+      [
+        "decorator",
+        "identifier",
+        1.5325725648293
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "MOLGENIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "files",
+        "identifier",
+        0.0
+      ],
+      [
+        "These",
+        "identifier",
+        0.0
+      ],
+      [
+        "files",
+        "identifier",
+        0.0
+      ],
+      [
+        "are",
+        "identifier",
+        0.0
+      ],
+      [
+        "coupled",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "entities",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.11051618610923608
+      ],
+      [
+        "stored",
+        "identifier",
+        0.0
+      ],
+      [
+        "in",
+        "identifier",
+        0.0
+      ],
+      [
+        "a",
+        "identifier",
+        0.0
+      ],
+      [
+        "user",
+        "identifier",
+        0.0
+      ],
+      [
+        "defined",
+        "identifier",
+        0.0
+      ],
+      [
+        "verified",
+        "identifier",
+        0.0
+      ],
+      [
+        "place",
+        "identifier",
+        -0.07336184527450666
+      ],
+      [
+        "TheFileType",
+        "identifier",
+        -0.0893005166629623
+      ],
+      [
+        "denotes",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "final",
+        "syntax",
+        0.0
+      ],
+      [
+        "placement",
+        "identifier",
+        0.0
+      ],
+      [
+        "folder",
+        "identifier",
+        0.0
+      ],
+      [
+        "So",
+        "identifier",
+        0.0
+      ],
+      [
+        "for",
+        "syntax",
+        0.0
+      ],
+      [
+        "example",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "storage",
+        "identifier",
+        0.0
+      ],
+      [
+        "location",
+        "identifier",
+        0.0
+      ],
+      [
+        "has",
+        "identifier",
+        0.0
+      ],
+      [
+        "been",
+        "identifier",
+        0.0
+      ],
+      [
+        "set",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "dataxgap",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "deploy",
+        "identifier",
+        0.0
+      ],
+      [
+        "name",
+        "identifier",
+        0.0
+      ],
+      [
+        "istomatodb",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "an",
+        "identifier",
+        0.11051618610923608
+      ],
+      [
+        "image",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "uploaded",
+        "identifier",
+        0.0
+      ],
+      [
+        "it",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "stored",
+        "identifier",
+        0.0
+      ],
+      [
+        "asdataxgaptomatodbmyImg",
+        "identifier",
+        0.0
+      ],
+      [
+        "Note",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "extension",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "stripped",
+        "identifier",
+        0.0
+      ],
+      [
+        "off",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "filename",
+        "identifier",
+        0.0
+      ],
+      [
+        "This",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "stored",
+        "identifier",
+        0.0
+      ],
+      [
+        "as",
+        "identifier",
+        0.0
+      ],
+      [
+        "part",
+        "identifier",
+        0.16306556606476577
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "MolgenisFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "object",
+        "identifier",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "used",
+        "identifier",
+        0.0
+      ],
+      [
+        "to",
+        "identifier",
+        0.0
+      ],
+      [
+        "serve",
+        "identifier",
+        0.0
+      ],
+      [
+        "out",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "file",
+        "identifier",
+        0.04899983422760355
+      ],
+      [
+        "with",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "correct",
+        "identifier",
+        0.0
+      ],
+      [
+        "MIME",
+        "identifier",
+        0.0
+      ],
+      [
+        "type",
+        "identifier",
+        0.0
+      ],
+      [
+        "obtained",
+        "identifier",
+        0.0
+      ],
+      [
+        "at",
+        "identifier",
+        0.0
+      ],
+      [
+        "runtime",
+        "identifier",
+        0.0
+      ],
+      [
+        "author",
+        "identifier",
+        0.0
+      ],
+      [
+        "joerivandervelde",
+        "identifier",
+        0.0
+      ],
+      [
+        "paramE",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "MolgenisFileDecoratorE",
+        "identifier",
+        0.11051618610923608
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "MolgenisFile",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapperDecoratorE",
+        "identifier",
+        0.0
+      ],
+      [
+        "protected",
+        "syntax",
+        0.0
+      ],
+      [
+        "boolean",
+        "syntax",
+        0.0
+      ],
+      [
+        "strict",
+        "identifier",
+        0.0
+      ],
+      [
+        "false",
+        "identifier",
+        -0.0893005166629623
+      ],
+      [
+        "TODO",
+        "identifier",
+        0.0
+      ],
+      [
+        "Danny",
+        "identifier",
+        0.0
+      ],
+      [
+        "Parameterize",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        -0.0237485743435153
+      ],
+      [
+        "JDBCMapper",
+        "identifier",
+        -0.0893005166629623
+      ],
+      [
+        "objectObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "MolgenisFileDecoratorMapperE",
+        "identifier",
+        0.0
+      ],
+      [
+        "generatedMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "supergeneratedMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "void",
+        "syntax",
+        0.1105161861092361
+      ],
+      [
+        "genericAddUpdateChecksListE",
+        "identifier",
+        0.0
+      ],
+      [
+        "entities",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "Database",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.069170520701677,
+    "syntax_shap_sum": 2.2416850096893812,
+    "identifier_count": 122,
+    "syntax_count": 28,
+    "vote": "syntax",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      17,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      38,
+      39,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      61,
+      62,
+      63,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      125,
+      127,
+      129,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      141,
+      142,
+      143,
+      146,
+      147,
+      149
+    ],
+    "syntax_indices": [
+      16,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      40,
+      60,
+      64,
+      123,
+      124,
+      126,
+      128,
+      130,
+      131,
+      140,
+      144,
+      145,
+      148
+    ],
+    "predicted_pattern": "Decorator",
+    "true_pattern": "Decorator",
+    "correct": true,
+    "confidence": 0.7247151136398315
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": true
+  }
+}

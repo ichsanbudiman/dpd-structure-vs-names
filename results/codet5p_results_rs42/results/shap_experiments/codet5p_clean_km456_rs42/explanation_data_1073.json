@@ -1,0 +1,1378 @@
+{
+  "sample_index": 1073,
+  "sample_metadata": {
+    "original_text": "package org.apache.openejb.core.singleton;\n\nimport org.apache.openejb.BeanContext;\nimport org.apache.openejb.ContainerType;\nimport org.apache.openejb.InterfaceType;\nimport org.apache.openejb.OpenEJBException;\nimport org.apache.openejb.ProxyInfo;\nimport org.apache.openejb.RpcContainer;\nimport org.apache.openejb.core.ExceptionType;\nimport org.apache.openejb.core.Operation;\nimport org.apache.openejb.core.ThreadContext;\nimport org.apache.openejb.core.interceptor.InterceptorData;\nimport org.apache.openejb.core.interceptor.InterceptorStack;\nimport org.apache.openejb.core.timer.EjbTimerService;\nimport org.apache.openejb.core.transaction.TransactionPolicy;\nimport org.apache.openejb.core.webservices.AddressingSupport;\nimport org.apache.openejb.core.webservices.NoAddressingSupport;\nimport org.apache.openejb.monitoring.StatsInterceptor;\nimport org.apache.openejb.spi.SecurityService;\nimport org.apache.openejb.util.Duration;\nimport org.apache.openejb.util.LogCategory;\nimport org.apache.openejb.util.Logger;\nimport org.apache.xbean.finder.ClassFinder;\n\nimport javax.ejb.ConcurrentAccessTimeoutException;\nimport javax.ejb.EJBAccessException;\nimport javax.ejb.EJBHome;\nimport javax.ejb.EJBLocalHome;\nimport javax.ejb.EJBLocalObject;\nimport javax.ejb.EJBObject;\nimport javax.interceptor.AroundInvoke;\nimport java.lang.reflect.Method;\nimport java.util.ArrayList;\nimport java.util.HashMap;\nimport java.util.List;\nimport java.util.Map;\nimport java.util.concurrent.locks.Lock;\n\nimport static org.apache.openejb.core.transaction.EjbTransactionUtil.*;\n\n\npublic class SingletonContainer implements RpcContainer {\n\n    private SingletonInstanceManager instanceManager;\n\n    private HashMap<String, BeanContext> deploymentRegistry = new HashMap<String, BeanContext>();\n\n    private Object containerID = null;\n    private SecurityService securityService;\n    private Duration accessTimeout;\n\n    public SingletonContainer(Object id, SecurityService securityService) throws OpenEJBException {\n        this.containerID = id;\n        this.securityService = securityService;\n\n        instanceManager = new SingletonInstanceManager(securityService);\n\n        for (BeanContext beanContext : deploymentRegistry.values()) {\n            beanContext.setContainer(this);\n        }\n    }\n\n    public void setAccessTimeout(Duration duration) {\n        this.accessTimeout = duration;\n    }\n\n    @Override\n    public synchronized BeanContext[] getBeanContexts() {\n        return deploymentRegistry.values().toArray(new BeanContext[deploymentRegistry.size()]);\n    }\n\n    @Override\n    public synchronized BeanContext getBeanContext(Object deploymentID) {\n        String id = (String) deploymentID;\n        return deploymentRegistry.get(id);\n    }\n\n    @Override\n    public ContainerType getContainerType() {\n        return ContainerType.SINGLETON;\n    }\n\n    @Override\n    public Object getContainerID() {\n        return containerID;\n    }\n\n    @Override\n    public void deploy(BeanContext beanContext) throws OpenEJBException {\n        instanceManager.deploy(beanContext);\n        String id = (String) beanContext.getDeploymentID();\n        synchronized (this) {\n            deploymentRegistry.put(id, beanContext);\n            beanContext.setContainer(this);\n        }\n\n        \n        if (StatsInterceptor.isStatsActivated()) {\n            StatsInterceptor stats = new StatsInterceptor(beanContext.getBeanClass());\n            beanContext.addFirstSystemInterceptor(stats);\n        }\n\n        EjbTimerService timerService = beanContext.getEjbTimerService();\n        if (timerService != null) {\n            timerService.start();\n        }\n    }\n\n    @Override\n    public void start(BeanContext info) throws OpenEJBException {\n        instanceManager.start(info);\n    }\n\n    @Override\n    public void stop(BeanContext info) throws OpenEJBException {\n        info.stop();\n    }\n\n    @Override\n    public void undeploy(BeanContext beanContext) {\n        ThreadContext threadContext = new ThreadContext(beanContext, null);\n        ThreadContext old = ThreadContext.enter(threadContext);\n        try {\n            instanceManager.freeInstance(threadContext);\n        } finally {\n            ThreadContext.exit(old);\n        }\n\n        EjbTimerService timerService = beanContext.getEjbTimerService();\n        if (timerService != null) {\n            timerService.stop();\n        }\n\n        instanceManager.undeploy(beanContext);\n\n        synchronized (this) {\n            String id = (String) beanContext.getDeploymentID();\n            beanContext.setContainer(null);\n            beanContext.setContainerData(null);\n            deploymentRegistry.remove(id);\n        }\n    }\n\n    \n    @Deprecated\n    @Override\n    public Object invoke(Object deployID, Method callMethod, Object[] args, Object primKey, Object securityIdentity) throws OpenEJBException {\n        return invoke(deployID, null, callMethod.getDeclaringClass(), callMethod, args, primKey);\n    }\n\n    @Override\n    public Object invoke(Object deployID, Class callInterface, Method callMethod, Object[] args, Object primKey) throws OpenEJBException {\n        return invoke(deployID, null, callInterface, callMethod, args, primKey);\n    }\n\n    @Override\n    public Object invoke(Object deployID, InterfaceType type, Class callInterface, Method callMethod, Object[] args, Object primKey) throws OpenEJBException {\n        BeanContext beanContext = this.getBeanContext(deployID);\n\n        if (beanContext == null) throw new OpenEJBException(\"Deployment does not exist in this container. Deployment(id='\" + deployID + \"'), Container(id='\" + containerID + \"')\");\n\n        \n        if (type == null) type = beanContext.getInterfaceType(callInterface);\n\n        Method runMethod = beanContext.getMatchingBeanMethod(callMethod);\n\n        ThreadContext callContext = new ThreadContext(beanContext, primKey);\n        ThreadContext oldCallContext = ThreadContext.enter(callContext);\n        try {\n            boolean authorized = type == InterfaceType.TIMEOUT || getSecurityService().isCallerAuthorized(callMethod, type);\n            if (!authorized)\n                throw new org.apache.openejb.ApplicationException(new EJBAccessException(\"Unauthorized Access by Principal Denied\"));\n\n            Class declaringClass = callMethod.getDeclaringClass();\n            if (EJBHome.class.isAssignableFrom(declaringClass) || EJBLocalHome.class.isAssignableFrom(declaringClass)) {\n                if (callMethod.getName().startsWith(\"create\")) {\n                    return createEJBObject(beanContext, callMethod);\n                } else\n                    return null;\n            } else if (EJBObject.class == declaringClass || EJBLocalObject.class == declaringClass) {\n                return null;\n            }\n\n            Instance instance = instanceManager.getInstance(callContext);\n\n            callContext.setCurrentOperation(type == InterfaceType.TIMEOUT ? Operation.TIMEOUT : Operation.BUSINESS);\n            callContext.setCurrentAllowedStates(null);\n            callContext.set(Method.class, runMethod);\n            callContext.setInvokedInterface(callInterface);\n\n            return _invoke(callMethod, runMethod, args, instance, callContext, type);\n\n        } finally {\n            ThreadContext.exit(oldCallContext);\n        }\n    }\n\n    private SecurityService getSecurityService() {\n        return securityService;\n    }\n\n    protected Object _invoke(Method callMethod, Method runMethod, Object[] args, Instance instance, ThreadContext callContext, InterfaceType callType) throws OpenEJBException {\n        BeanContext beanContext = callContext.getBeanContext();\n\n        Duration accessTimeout = getAccessTimeout(beanContext, runMethod);\n        boolean read = javax.ejb.LockType.READ.equals(beanContext.getConcurrencyAttribute(runMethod));\n\n        final Lock lock = aquireLock(read, accessTimeout, instance, runMethod);\n\n        Object returnValue;\n        try {\n\n            TransactionPolicy txPolicy = createTransactionPolicy(beanContext.getTransactionType(callMethod, callType), callContext);\n\n            returnValue = null;\n            try {\n                if (callType == InterfaceType.SERVICE_ENDPOINT) {\n                    callContext.setCurrentOperation(Operation.BUSINESS_WS);\n                    returnValue = invokeWebService(args, beanContext, runMethod, instance);\n                } else {\n                    List<InterceptorData> interceptors = beanContext.getMethodInterceptors(runMethod);\n                    InterceptorStack interceptorStack = new InterceptorStack(instance.bean, runMethod, callType == InterfaceType.TIMEOUT ? Operation.TIMEOUT : Operation.BUSINESS, interceptors,\n                            instance.interceptors);\n                    returnValue = interceptorStack.invoke(args);\n                }\n            } catch (Throwable e) {\n                ExceptionType type = beanContext.getExceptionType(e);\n                if (type == ExceptionType.SYSTEM) {\n                    \n\n                    \n                    \n                    \n                    \n                    handleSystemException(txPolicy, e, callContext);\n                } else {\n                    \n\n                    handleApplicationException(txPolicy, e, type == ExceptionType.APPLICATION_ROLLBACK);\n                }\n            } finally {\n                afterInvoke(txPolicy, callContext);\n            }\n        } finally {\n            lock.unlock();\n        }\n\n        return returnValue;\n    }\n\n    private Duration getAccessTimeout(BeanContext beanContext, Method callMethod) {\n        Duration accessTimeout = beanContext.getAccessTimeout(callMethod);\n        if (accessTimeout == null) {\n            accessTimeout = beanContext.getAccessTimeout();\n            if (accessTimeout == null) {\n                accessTimeout = this.accessTimeout;\n            }\n        }\n        return accessTimeout;\n    }\n\n    private Lock aquireLock(boolean read, final Duration accessTimeout, final Instance instance, final Method runMethod) {\n        final Lock lock;\n        if (read) {\n            lock = instance.lock.readLock();\n        } else {\n            lock = instance.lock.writeLock();\n        }\n\n        boolean lockAcquired;\n        if (accessTimeout == null || accessTimeout.getTime() < 0) {\n            \n            lock.lock();\n            lockAcquired = true;\n        } else if (accessTimeout.getTime() == 0) {\n            \n            lockAcquired = lock.tryLock();\n        } else {\n            \n            try {\n                lockAcquired = lock.tryLock(accessTimeout.getTime(), accessTimeout.getUnit());\n            } catch (InterruptedException e) {\n                throw (ConcurrentAccessTimeoutException) new ConcurrentAccessTimeoutException(\"Unable to get \" + (read ? \"read\" : \"write\") + \" lock within specified time on '\" + runMethod.getName() + \"' method for: \" + instance.bean.getClass().getName()).initCause(e);\n            }\n        }\n\n        \n        if (!lockAcquired) {\n            throw new ConcurrentAccessTimeoutException(\"Unable to get \" + (read ? \"read\" : \"write\") + \" lock on '\" + runMethod.getName() + \"' method for: \" + instance.bean.getClass().getName());\n        }\n\n        return lock;\n    }\n\n    private Object invokeWebService(Object[] args, BeanContext beanContext, Method runMethod, Instance instance) throws Exception {\n        if (args.length < 2) {\n            throw new IllegalArgumentException(\"WebService calls must follow format {messageContext, interceptor, [arg...]}.\");\n        }\n\n        Object messageContext = args[0];\n\n        if (messageContext == null) throw new IllegalArgumentException(\"MessageContext is null.\");\n\n        \n        \n        \n        \n        \n        \n        Object interceptor = args[1];\n\n        if (interceptor == null) throw new IllegalArgumentException(\"Interceptor instance is null.\");\n\n        \n        Map<String, Object> interceptors = new HashMap<String, Object>(instance.interceptors);\n        {\n            interceptors.put(interceptor.getClass().getName(), interceptor);\n        }\n\n        \n        List<InterceptorData> interceptorDatas = new ArrayList<InterceptorData>();\n        {\n            InterceptorData providerData = new InterceptorData(interceptor.getClass());\n            ClassFinder finder = new ClassFinder(interceptor.getClass());\n            providerData.getAroundInvoke().addAll(finder.findAnnotatedMethods(AroundInvoke.class));\n            interceptorDatas.add(providerData);\n            interceptorDatas.addAll(beanContext.getMethodInterceptors(runMethod));\n        }\n\n        InterceptorStack interceptorStack = new InterceptorStack(instance.bean, runMethod, Operation.BUSINESS_WS, interceptorDatas, interceptors);\n        Object[] params = new Object[runMethod.getParameterTypes().length];\n        if (messageContext instanceof javax.xml.rpc.handler.MessageContext) {\n            ThreadContext.getThreadContext().set(javax.xml.rpc.handler.MessageContext.class, (javax.xml.rpc.handler.MessageContext) messageContext);\n            return interceptorStack.invoke((javax.xml.rpc.handler.MessageContext) messageContext, params);\n        } else if (messageContext instanceof javax.xml.ws.handler.MessageContext) {\n            AddressingSupport wsaSupport = NoAddressingSupport.INSTANCE;\n            for (int i = 2; i < args.length; i++) {\n                if (args[i] instanceof AddressingSupport) {\n                    wsaSupport = (AddressingSupport) args[i];\n                }\n            }\n            ThreadContext.getThreadContext().set(AddressingSupport.class, wsaSupport);\n            ThreadContext.getThreadContext().set(javax.xml.ws.handler.MessageContext.class, (javax.xml.ws.handler.MessageContext) messageContext);\n            return interceptorStack.invoke((javax.xml.ws.handler.MessageContext) messageContext, params);\n        }\n        throw new IllegalArgumentException(\"Uknown MessageContext type: \" + messageContext.getClass().getName());\n    }\n\n    protected ProxyInfo createEJBObject(BeanContext beanContext, Method callMethod) {\n        return new ProxyInfo(beanContext, null);\n    }\n}",
+    "training_variant": "clean",
+    "eval_variant": "clean",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-12T07:09:54.772147"
+  },
+  "prediction": {
+    "predicted_pattern": "Singleton",
+    "confidence": 0.9832968711853027,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.002019783016294241,
+      "Adapter": 0.00019237738160882145,
+      "Builder": 0.00038906128611415625,
+      "Decorator": 0.0006438082782551646,
+      "Facade": 0.0019511545542627573,
+      "FactoryMethod": 0.001132362987846136,
+      "Memento": 0.0010429101530462503,
+      "None": 0.0009717358625493944,
+      "Observer": 0.001663528149947524,
+      "Prototype": 0.005073575768619776,
+      "Proxy": 0.0014469933230429888,
+      "Singleton": 0.9832968711853027,
+      "Visitor": 0.0001757887948770076
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "package",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "singleton",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Bean",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Container",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Interface",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Open",
+      "EJB",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Proxy",
+      "Info",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "Rpc",
+      "Container",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "Exception",
+      "Type",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "Operation",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "Thread",
+      "Context",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "inter",
+      "ceptor",
+      "Interceptor",
+      "Data",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "inter",
+      "ceptor",
+      "Interceptor",
+      "Stack",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "timer",
+      "E",
+      "jb",
+      "Timer",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "transaction",
+      "Transaction",
+      "Policy",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "we",
+      "bser",
+      "vices",
+      "Address",
+      "ing",
+      "Support",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "we",
+      "bser",
+      "vices",
+      "No",
+      "Address",
+      "ing",
+      "Support",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "monitoring",
+      "Stats",
+      "Interceptor",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "spi",
+      "Security",
+      "Service",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "util",
+      "Duration",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "util",
+      "Log",
+      "Category",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "util",
+      "Logger",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "x",
+      "bean",
+      "finder",
+      "Class",
+      "Finder",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "e",
+      "jb",
+      "Concurrent",
+      "Access",
+      "TimeoutException",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "e",
+      "jb",
+      "EJB",
+      "AccessException",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "e",
+      "jb",
+      "EJB",
+      "Home",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "e",
+      "jb",
+      "EJB",
+      "Local",
+      "Home",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "e",
+      "jb",
+      "EJB",
+      "Local",
+      "Object",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "e",
+      "jb",
+      "EJB",
+      "Object",
+      "Ċ",
+      "import",
+      "Ġjavax",
+      "inter",
+      "ceptor",
+      "Around",
+      "Invoke",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "lang",
+      "ref",
+      "lect",
+      "Method",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "ArrayList",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "HashMap",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "Map",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "con",
+      "current",
+      "locks",
+      "Lock",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġstatic",
+      "Ġorg",
+      "apache",
+      "open",
+      "e",
+      "jb",
+      "core",
+      "transaction",
+      "E",
+      "jb",
+      "Transaction",
+      "Util",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠSingleton",
+      "Container",
+      "Ġimplements",
+      "ĠRpc",
+      "Container",
+      "Ċ",
+      "Ċ",
+      "Ġprivate",
+      "ĠSingleton",
+      "Instance",
+      "Manager",
+      "Ġinstance",
+      "Manager",
+      "Ċ",
+      "Ċ"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "orgapacheopenejbcoresingleton",
+        "type": "identifier",
+        "shap_value": 1.1945666054752706
+      },
+      {
+        "index": 2,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "orgapacheopenejbBeanContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": -0.46014018421369696
+      },
+      {
+        "index": 5,
+        "token": "orgapacheopenejbContainerType",
+        "type": "identifier",
+        "shap_value": 1.3515673260923375
+      },
+      {
+        "index": 6,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.12717360066887654
+      },
+      {
+        "index": 7,
+        "token": "orgapacheopenejbInterfaceType",
+        "type": "identifier",
+        "shap_value": -0.46014018421369646
+      },
+      {
+        "index": 8,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "orgapacheopenejbOpenEJBException",
+        "type": "identifier",
+        "shap_value": 0.25434720133775324
+      },
+      {
+        "index": 10,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 11,
+        "token": "orgapacheopenejbProxyInfo",
+        "type": "identifier",
+        "shap_value": 0.20618775026271177
+      },
+      {
+        "index": 12,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.1271736006688766
+      },
+      {
+        "index": 13,
+        "token": "orgapacheopenejbRpcContainer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "orgapacheopenejbcoreExceptionType",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "orgapacheopenejbcoreOperation",
+        "type": "identifier",
+        "shap_value": 0.6896941204786791
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "orgapacheopenejbcoreThreadContext",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "orgapacheopenejbcoreinterceptorInterceptorData",
+        "type": "identifier",
+        "shap_value": 0.1271736006688766
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapacheopenejbcoreinterceptorInterceptorStack",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgapacheopenejbcoretimerEjbTimerService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgapacheopenejbcoretransactionTransactionPolicy",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgapacheopenejbcorewebservicesAddressingSupport",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgapacheopenejbcorewebservicesNoAddressingSupport",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgapacheopenejbmonitoringStatsInterceptor",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgapacheopenejbspiSecurityService",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgapacheopenejbutilDuration",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgapacheopenejbutilLogCategory",
+        "type": "identifier",
+        "shap_value": -0.7233753280353924
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgapacheopenejbutilLogger",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgapachexbeanfinderClassFinder",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "javaxejbConcurrentAccessTimeoutException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "javaxejbEJBAccessException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "javaxejbEJBHome",
+        "type": "identifier",
+        "shap_value": -0.5048724849965918
+      },
+      {
+        "index": 50,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "javaxejbEJBLocalHome",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "javaxejbEJBLocalObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "javaxejbEJBObject",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "javaxinterceptorAroundInvoke",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "javalangreflectMethod",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "javautilArrayList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "javautilHashMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "javautilMap",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "javautilconcurrentlocksLock",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "static",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "orgapacheopenejbcoretransactionEjbTransactionUtil",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.3440176767710023
+      },
+      {
+        "index": 74,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "SingletonContainer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "implements",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "RpcContainer",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "private",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "SingletonInstanceManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "instanceManager",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoresingleton",
+        "identifier",
+        1.1945666054752706
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbBeanContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        -0.46014018421369696
+      ],
+      [
+        "orgapacheopenejbContainerType",
+        "identifier",
+        1.3515673260923375
+      ],
+      [
+        "import",
+        "syntax",
+        0.12717360066887654
+      ],
+      [
+        "orgapacheopenejbInterfaceType",
+        "identifier",
+        -0.46014018421369646
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbOpenEJBException",
+        "identifier",
+        0.25434720133775324
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbProxyInfo",
+        "identifier",
+        0.20618775026271177
+      ],
+      [
+        "import",
+        "syntax",
+        0.1271736006688766
+      ],
+      [
+        "orgapacheopenejbRpcContainer",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreExceptionType",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreOperation",
+        "identifier",
+        0.6896941204786791
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreThreadContext",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreinterceptorInterceptorData",
+        "identifier",
+        0.1271736006688766
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoreinterceptorInterceptorStack",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoretimerEjbTimerService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoretransactionTransactionPolicy",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcorewebservicesAddressingSupport",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcorewebservicesNoAddressingSupport",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbmonitoringStatsInterceptor",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbspiSecurityService",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilDuration",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilLogCategory",
+        "identifier",
+        -0.7233753280353924
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbutilLogger",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachexbeanfinderClassFinder",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxejbConcurrentAccessTimeoutException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxejbEJBAccessException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxejbEJBHome",
+        "identifier",
+        -0.5048724849965918
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxejbEJBLocalHome",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxejbEJBLocalObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxejbEJBObject",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javaxinterceptorAroundInvoke",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javalangreflectMethod",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilArrayList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilHashMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilMap",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilconcurrentlocksLock",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "static",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapacheopenejbcoretransactionEjbTransactionUtil",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.3440176767710023
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "SingletonContainer",
+        "identifier",
+        0.0
+      ],
+      [
+        "implements",
+        "syntax",
+        0.0
+      ],
+      [
+        "RpcContainer",
+        "identifier",
+        0.0
+      ],
+      [
+        "private",
+        "syntax",
+        0.0
+      ],
+      [
+        "SingletonInstanceManager",
+        "identifier",
+        0.0
+      ],
+      [
+        "instanceManager",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 2.135148607069948,
+    "syntax_shap_sum": 0.13822469389505845,
+    "identifier_count": 34,
+    "syntax_count": 47,
+    "vote": "identifier",
+    "identifier_indices": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      47,
+      49,
+      51,
+      53,
+      55,
+      57,
+      72,
+      75,
+      77,
+      79,
+      80
+    ],
+    "syntax_indices": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      48,
+      50,
+      52,
+      54,
+      56,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      73,
+      74,
+      76,
+      78
+    ],
+    "predicted_pattern": "Singleton",
+    "true_pattern": "Singleton",
+    "correct": true,
+    "confidence": 0.9832968711853027
+  },
+  "ground_truth": {
+    "true_pattern": "Singleton",
+    "correct": true
+  }
+}

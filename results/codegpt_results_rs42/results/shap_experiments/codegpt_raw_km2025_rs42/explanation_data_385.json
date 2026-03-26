@@ -1,0 +1,1848 @@
+{
+  "sample_index": 385,
+  "sample_metadata": {
+    "original_text": "/* Date:        February 1, 2011\n * Template:\tMapperDecoratorGen.java.ftl\n * generator:   org.molgenis.generators.db.MapperDecoratorGen 3.3.3\n *\n * THIS FILE IS A TEMPLATE. PLEASE EDIT :-)\n */\n\npackage decorators;\n\nimport java.security.NoSuchAlgorithmException;\nimport java.util.List;\n\nimport org.apache.commons.lang.StringUtils;\nimport org.molgenis.auth.MolgenisGroup;\nimport org.molgenis.auth.MolgenisRoleGroupLink;\nimport org.molgenis.auth.MolgenisUser;\nimport org.molgenis.auth.util.PasswordHasher;\nimport org.molgenis.framework.db.DatabaseException;\nimport org.molgenis.framework.db.Mapper;\nimport org.molgenis.framework.db.MapperDecorator;\nimport org.molgenis.framework.db.QueryRule;\nimport org.molgenis.framework.db.QueryRule.Operator;\n\nimport org.molgenis.framework.security.Login;\nimport org.molgenis.framework.security.SimpleLogin;\n\n\npublic class MolgenisUserDecorator<E extends MolgenisUser> extends MapperDecorator<E>\n{\n\t//JDBCMapper is the generate thing\n\tpublic MolgenisUserDecorator(Mapper<E> generatedMapper)\n\t{\n\t\tsuper(generatedMapper);\n\t}\n\n\t@Override\n\tpublic int add(List<E> entities) throws DatabaseException\n\t{\n\t\t// add your pre-processing here, e.g.\n\t\tfor (org.molgenis.auth.MolgenisUser e : entities)\n\t\t{\n\t\t\tthis.hashPassword(e);\n\t\t}\n\n\t\t// here we call the standard 'add'\n\t\tint count = super.add(entities);\n\t\t\n\t\t// add your post-processing here\n\t\t// if you throw and exception the previous add will be rolled back\n\t\t// First check if we have the kind of Login that allows the following actions!\n\t\tif (!(this.getDatabase().getLogin() instanceof SimpleLogin)) {\n\t\t\tfor (MolgenisUser e : entities)\n\t\t\t{\n\t\t\t\t// Try to add the user to the AllUsers group\n\t\t\t\tMolgenisGroup mg;\n\t\t\t\ttry {\n\t\t\t\t\tmg = getDatabase().find(MolgenisGroup.class, new QueryRule(MolgenisGroup.NAME, Operator.EQUALS, \"AllUsers\")).get(0);\n\t\t\t\t} catch (Exception ex) {\n\t\t\t\t\t// When running from Hudson, there will be no group \"AllUsers\" so we return without giving\n\t\t\t\t\t// an error, to keep our friend Hudson from breaking\n\t\t\t\t\treturn count;\n\t\t\t\t}\n\t\t\t\t\n\t\t\t\tMolgenisRoleGroupLink mugl = new MolgenisRoleGroupLink();\n\t\t\t\tmugl.setRole_Id(e.getId());\n\t\t\t\tmugl.setGroup_Id(mg.getId());\n\t\t\t\ttry {\n\t\t\t\t\tgetDatabase().add(mugl);\n\t\t\t\t} catch (DatabaseException e1) {\n\t\t\t\t\te1.printStackTrace();\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\n\t\treturn count;\n\t}\n\n\t@Override\n\tpublic int update(List<E> entities) throws DatabaseException\n\t{\n\n\t\t// add your pre-processing here, e.g.\n\t\tfor (org.molgenis.auth.MolgenisUser e : entities)\n\t\t{\n\t\t\tthis.hashPassword(e);\n\t\t}\n\t\t\n\t\tint count = -1;\n\t\t\n\t\t//make security exception if the currently logged in user wants to update him/herself\n\t\t//FIXME: we do this.getDatabase().getLogin() == null to work with the \"escaped security\" solutions in the SimpleUserLogin.java..\n\t\t//FIXME: not good, or OK ???\n\t\tif(this.getDatabase().getLogin() == null || entities.size() == 1 && this.getDatabase().getLogin().getUserName().equals(entities.get(0).getName()))\n\t\t{\n\t\t\tLogin saveLogin = this.getDatabase().getLogin();\n\t\t\tthis.getDatabase().setLogin(null);\n\t\t\tcount = super.update(entities);\n\t\t\tthis.getDatabase().setLogin(saveLogin);\n\t\t}\n\t\telse\n\t\t{\n\t\t\t// here we call the standard 'update'\n\t\t\tcount = super.update(entities);\n\t\t}\n\n\t\t// add your post-processing here\n\t\t// if you throw and exception the previous add will be rolled back\n\n\t\treturn count;\n\t}\n\n\t@Override\n\tpublic int remove(List<E> entities) throws DatabaseException\n\t{\n\t\t// add your pre-processing here\n\t\t// first remove corresponding MolgenisRoleGroupLink entries, so we will be allowed to remove the User entities\n\t\t// First check if we have the kind of Login that allows the following actions!\n\t\tif (!(this.getDatabase().getLogin() instanceof SimpleLogin)) {\n\t\t\tfor (E e : entities)\n\t\t\t{\n\t\t\t\ttry {\n\t\t\t\t\tList<MolgenisRoleGroupLink> molgenisRoleGroupLink = getDatabase().query(MolgenisRoleGroupLink.class).eq(MolgenisRoleGroupLink.ROLE_, e.getIdValue()).find();\n\t\t\t\t\tgetDatabase().remove(molgenisRoleGroupLink);\n\t\t\t\t} catch (Exception e1) {\n\t\t\t\t\t// Apparently this user was in no groups\n\t\t\t\t\te1.printStackTrace();\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\t\n\t\t// here we call the standard 'remove'\n\t\tint count = super.remove(entities);\n\n\t\t// add your post-processing here\n\n\t\treturn count;\n\t}\n\t\n\tprivate void hashPassword(org.molgenis.auth.MolgenisUser user)\n\t{\n\t\t// if password already encrypted, nothing changed -> return\n\t\tif (StringUtils.startsWith(user.getPassword(), \"md5_\"))\n\t\t\treturn;\n\n\t\ttry\n\t\t{\n\t\t\tPasswordHasher md5 = new PasswordHasher();\n\t\t\tString newPassword = md5.toMD5(user.getPassword());\n\t\t\tuser.setPassword(newPassword);\n\t\t}\n\t\tcatch (NoSuchAlgorithmException e)\n\t\t{\n\t\t\te.printStackTrace();\n\t\t}\n\t}\n}\n\n",
+    "training_variant": "raw",
+    "eval_variant": "raw",
+    "is_cross_variant": false,
+    "timestamp": "2026-01-07T23:39:40.506334"
+  },
+  "prediction": {
+    "predicted_pattern": "Decorator",
+    "confidence": 0.9554368257522583,
+    "all_class_probabilities": {
+      "AbstractFactory": 0.00018755506607703865,
+      "Adapter": 7.230581104522571e-05,
+      "Builder": 0.0007605076534673572,
+      "Decorator": 0.9554368257522583,
+      "Facade": 0.03222518786787987,
+      "FactoryMethod": 0.00535290502011776,
+      "Memento": 4.0134858863893896e-05,
+      "None": 0.0007223651045933366,
+      "Observer": 9.796191079658456e-06,
+      "Prototype": 0.0007635934744030237,
+      "Proxy": 0.0008082351414486766,
+      "Singleton": 0.003582296660169959,
+      "Visitor": 3.8388876419048756e-05
+    }
+  },
+  "tokens": {
+    "model_tokens": [
+      "ĠDate",
+      "ĠFe",
+      "bruary",
+      "Ġ1",
+      "Ġ2011",
+      "Ċ",
+      "ĠTemplate",
+      "ĉ",
+      "Mapper",
+      "Decorator",
+      "Gen",
+      "java",
+      "ft",
+      "l",
+      "Ċ",
+      "Ġgenerator",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "generators",
+      "db",
+      "Mapper",
+      "Decorator",
+      "Gen",
+      "Ġ3",
+      "3",
+      "3",
+      "Ċ",
+      "Ċ",
+      "ĠTHIS",
+      "ĠFILE",
+      "ĠIS",
+      "ĠA",
+      "ĠTEMPLATE",
+      "ĠP",
+      "LEASE",
+      "ĠE",
+      "DIT",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "package",
+      "Ġdecorators",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "security",
+      "NoSuch",
+      "Algorithm",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġjava",
+      "util",
+      "List",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "apache",
+      "commons",
+      "lang",
+      "String",
+      "Utils",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "auth",
+      "Mol",
+      "gen",
+      "is",
+      "Group",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "auth",
+      "Mol",
+      "gen",
+      "is",
+      "Role",
+      "Group",
+      "Link",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "auth",
+      "Mol",
+      "gen",
+      "is",
+      "User",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "auth",
+      "util",
+      "Password",
+      "Hash",
+      "er",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Database",
+      "Exception",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Mapper",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Mapper",
+      "Decorator",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Query",
+      "Rule",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "db",
+      "Query",
+      "Rule",
+      "Operator",
+      "Ċ",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "security",
+      "Login",
+      "Ċ",
+      "import",
+      "Ġorg",
+      "mol",
+      "gen",
+      "is",
+      "framework",
+      "security",
+      "Simple",
+      "Login",
+      "Ċ",
+      "Ċ",
+      "Ċ",
+      "public",
+      "Ġclass",
+      "ĠMol",
+      "gen",
+      "is",
+      "User",
+      "Decorator",
+      "E",
+      "Ġextends",
+      "ĠMol",
+      "gen",
+      "is",
+      "User",
+      "Ġextends",
+      "ĠMapper",
+      "Decorator",
+      "E",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "J",
+      "DBC",
+      "Mapper",
+      "Ġis",
+      "Ġthe",
+      "Ġgenerate",
+      "Ġthing",
+      "Ċ",
+      "ĉ",
+      "public",
+      "ĠMol",
+      "gen",
+      "is",
+      "User",
+      "Decorator",
+      "Mapper",
+      "E",
+      "Ġgenerated",
+      "Mapper",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "super",
+      "generated",
+      "Mapper",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "Override",
+      "Ċ",
+      "ĉ",
+      "public",
+      "Ġint",
+      "Ġadd",
+      "List",
+      "E",
+      "Ġentities",
+      "Ġthrows",
+      "ĠDatabase",
+      "Exception",
+      "Ċ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ġadd",
+      "Ġyour",
+      "Ġpre",
+      "processing",
+      "Ġhere",
+      "Ġe",
+      "g",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "for",
+      "org",
+      "mol",
+      "gen",
+      "is",
+      "auth",
+      "Mol",
+      "gen",
+      "is",
+      "User",
+      "Ġe",
+      "Ġentities",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĉ",
+      "this",
+      "hash",
+      "Password",
+      "e",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ġhere",
+      "Ġwe",
+      "Ġcall",
+      "Ġthe",
+      "Ġstandard",
+      "add",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "int",
+      "Ġcount",
+      "Ġsuper",
+      "add",
+      "entities",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ġadd",
+      "Ġyour",
+      "Ġpost",
+      "processing",
+      "Ġhere",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "Ġif",
+      "Ġyou",
+      "Ġthrow",
+      "Ġand",
+      "Ġexception",
+      "Ġthe",
+      "Ġprevious",
+      "Ġadd",
+      "Ġwill",
+      "Ġbe",
+      "Ġrolled",
+      "Ġback",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "ĠFirst",
+      "Ġcheck",
+      "Ġif",
+      "Ġwe",
+      "Ġhave",
+      "Ġthe",
+      "Ġkind",
+      "Ġof",
+      "ĠLogin",
+      "Ġthat",
+      "Ġallows",
+      "Ġthe",
+      "Ġfollowing",
+      "Ġactions",
+      "Ċ",
+      "ĉ",
+      "ĉ",
+      "if",
+      "this",
+      "get",
+      "Database",
+      "get",
+      "Login",
+      "Ġinstance",
+      "of",
+      "ĠSimple",
+      "Login"
+    ],
+    "merged_words": [
+      {
+        "index": 0,
+        "token": "Date",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 1,
+        "token": "February",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 2,
+        "token": "1",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 3,
+        "token": "2011",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 4,
+        "token": "Template",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 5,
+        "token": "MapperDecoratorGenjavaftl",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 6,
+        "token": "generator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 7,
+        "token": "orgmolgenisgeneratorsdbMapperDecoratorGen",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 8,
+        "token": "333",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 9,
+        "token": "THIS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 10,
+        "token": "FILE",
+        "type": "identifier",
+        "shap_value": 0.506798128144573
+      },
+      {
+        "index": 11,
+        "token": "IS",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 12,
+        "token": "A",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 13,
+        "token": "TEMPLATE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 14,
+        "token": "PLEASE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 15,
+        "token": "EDIT",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 16,
+        "token": "package",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 17,
+        "token": "decorators",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 18,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 19,
+        "token": "javasecurityNoSuchAlgorithmException",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 20,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 21,
+        "token": "javautilList",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 22,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 23,
+        "token": "orgapachecommonslangStringUtils",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 24,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 25,
+        "token": "orgmolgenisauthMolgenisGroup",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 26,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 27,
+        "token": "orgmolgenisauthMolgenisRoleGroupLink",
+        "type": "identifier",
+        "shap_value": 0.16757059602637714
+      },
+      {
+        "index": 28,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 29,
+        "token": "orgmolgenisauthMolgenisUser",
+        "type": "identifier",
+        "shap_value": 0.5067981281445727
+      },
+      {
+        "index": 30,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 31,
+        "token": "orgmolgenisauthutilPasswordHasher",
+        "type": "identifier",
+        "shap_value": -0.020532257093092858
+      },
+      {
+        "index": 32,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 33,
+        "token": "orgmolgenisframeworkdbDatabaseException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 34,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 35,
+        "token": "orgmolgenisframeworkdbMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 36,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 37,
+        "token": "orgmolgenisframeworkdbMapperDecorator",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 38,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 39,
+        "token": "orgmolgenisframeworkdbQueryRule",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 40,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 41,
+        "token": "orgmolgenisframeworkdbQueryRuleOperator",
+        "type": "identifier",
+        "shap_value": 0.520659000087772
+      },
+      {
+        "index": 42,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 43,
+        "token": "orgmolgenisframeworksecurityLogin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 44,
+        "token": "import",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 45,
+        "token": "orgmolgenisframeworksecuritySimpleLogin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 46,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 47,
+        "token": "class",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 48,
+        "token": "MolgenisUserDecoratorE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 49,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.46087805681330263
+      },
+      {
+        "index": 50,
+        "token": "MolgenisUser",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 51,
+        "token": "extends",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 52,
+        "token": "MapperDecoratorE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 53,
+        "token": "JDBCMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 54,
+        "token": "is",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 55,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 56,
+        "token": "generate",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 57,
+        "token": "thing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 58,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 59,
+        "token": "MolgenisUserDecoratorMapperE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 60,
+        "token": "generatedMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 61,
+        "token": "supergeneratedMapper",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 62,
+        "token": "Override",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 63,
+        "token": "public",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 64,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 65,
+        "token": "addListE",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 66,
+        "token": "entities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 67,
+        "token": "throws",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 68,
+        "token": "DatabaseException",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 69,
+        "token": "add",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 70,
+        "token": "your",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 71,
+        "token": "preprocessing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 72,
+        "token": "here",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 73,
+        "token": "eg",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 74,
+        "token": "fororgmolgenisauthMolgenisUser",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 75,
+        "token": "e",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 76,
+        "token": "entities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 77,
+        "token": "thishashPassworde",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 78,
+        "token": "here",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 79,
+        "token": "we",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 80,
+        "token": "call",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 81,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 82,
+        "token": "standardadd",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 83,
+        "token": "int",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 84,
+        "token": "count",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 85,
+        "token": "superaddentities",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 86,
+        "token": "add",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 87,
+        "token": "your",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 88,
+        "token": "postprocessing",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 89,
+        "token": "here",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 90,
+        "token": "if",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 91,
+        "token": "you",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 92,
+        "token": "throw",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 93,
+        "token": "and",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 94,
+        "token": "exception",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 95,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 96,
+        "token": "previous",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 97,
+        "token": "add",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 98,
+        "token": "will",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 99,
+        "token": "be",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 100,
+        "token": "rolled",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 101,
+        "token": "back",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 102,
+        "token": "First",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 103,
+        "token": "check",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 104,
+        "token": "if",
+        "type": "syntax",
+        "shap_value": 0.0
+      },
+      {
+        "index": 105,
+        "token": "we",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 106,
+        "token": "have",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 107,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 108,
+        "token": "kind",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 109,
+        "token": "of",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 110,
+        "token": "Login",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 111,
+        "token": "that",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 112,
+        "token": "allows",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 113,
+        "token": "the",
+        "type": "identifier",
+        "shap_value": -0.38075678974154736
+      },
+      {
+        "index": 114,
+        "token": "following",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 115,
+        "token": "actions",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 116,
+        "token": "ifthisgetDatabasegetLogin",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 117,
+        "token": "instanceof",
+        "type": "identifier",
+        "shap_value": 0.0
+      },
+      {
+        "index": 118,
+        "token": "SimpleLogin",
+        "type": "identifier",
+        "shap_value": 0.0
+      }
+    ],
+    "token_scores": [
+      [
+        "Date",
+        "identifier",
+        0.0
+      ],
+      [
+        "February",
+        "identifier",
+        0.0
+      ],
+      [
+        "1",
+        "identifier",
+        0.0
+      ],
+      [
+        "2011",
+        "identifier",
+        0.0
+      ],
+      [
+        "Template",
+        "identifier",
+        0.0
+      ],
+      [
+        "MapperDecoratorGenjavaftl",
+        "identifier",
+        0.0
+      ],
+      [
+        "generator",
+        "identifier",
+        0.0
+      ],
+      [
+        "orgmolgenisgeneratorsdbMapperDecoratorGen",
+        "identifier",
+        0.0
+      ],
+      [
+        "333",
+        "identifier",
+        0.0
+      ],
+      [
+        "THIS",
+        "identifier",
+        0.0
+      ],
+      [
+        "FILE",
+        "identifier",
+        0.506798128144573
+      ],
+      [
+        "IS",
+        "identifier",
+        0.0
+      ],
+      [
+        "A",
+        "identifier",
+        0.0
+      ],
+      [
+        "TEMPLATE",
+        "identifier",
+        0.0
+      ],
+      [
+        "PLEASE",
+        "identifier",
+        0.0
+      ],
+      [
+        "EDIT",
+        "identifier",
+        0.0
+      ],
+      [
+        "package",
+        "syntax",
+        0.0
+      ],
+      [
+        "decorators",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javasecurityNoSuchAlgorithmException",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "javautilList",
+        "syntax",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgapachecommonslangStringUtils",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisauthMolgenisGroup",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisauthMolgenisRoleGroupLink",
+        "identifier",
+        0.16757059602637714
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisauthMolgenisUser",
+        "identifier",
+        0.5067981281445727
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisauthutilPasswordHasher",
+        "identifier",
+        -0.020532257093092858
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbDatabaseException",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbMapperDecorator",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbQueryRule",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworkdbQueryRuleOperator",
+        "identifier",
+        0.520659000087772
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworksecurityLogin",
+        "identifier",
+        0.0
+      ],
+      [
+        "import",
+        "syntax",
+        0.0
+      ],
+      [
+        "orgmolgenisframeworksecuritySimpleLogin",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "class",
+        "syntax",
+        0.0
+      ],
+      [
+        "MolgenisUserDecoratorE",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.46087805681330263
+      ],
+      [
+        "MolgenisUser",
+        "identifier",
+        0.0
+      ],
+      [
+        "extends",
+        "syntax",
+        0.0
+      ],
+      [
+        "MapperDecoratorE",
+        "identifier",
+        0.0
+      ],
+      [
+        "JDBCMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "is",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "generate",
+        "identifier",
+        0.0
+      ],
+      [
+        "thing",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "MolgenisUserDecoratorMapperE",
+        "identifier",
+        0.0
+      ],
+      [
+        "generatedMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "supergeneratedMapper",
+        "identifier",
+        0.0
+      ],
+      [
+        "Override",
+        "identifier",
+        0.0
+      ],
+      [
+        "public",
+        "syntax",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "addListE",
+        "identifier",
+        0.0
+      ],
+      [
+        "entities",
+        "identifier",
+        0.0
+      ],
+      [
+        "throws",
+        "syntax",
+        0.0
+      ],
+      [
+        "DatabaseException",
+        "identifier",
+        0.0
+      ],
+      [
+        "add",
+        "identifier",
+        0.0
+      ],
+      [
+        "your",
+        "identifier",
+        0.0
+      ],
+      [
+        "preprocessing",
+        "identifier",
+        0.0
+      ],
+      [
+        "here",
+        "identifier",
+        0.0
+      ],
+      [
+        "eg",
+        "identifier",
+        0.0
+      ],
+      [
+        "fororgmolgenisauthMolgenisUser",
+        "identifier",
+        0.0
+      ],
+      [
+        "e",
+        "identifier",
+        0.0
+      ],
+      [
+        "entities",
+        "identifier",
+        0.0
+      ],
+      [
+        "thishashPassworde",
+        "identifier",
+        0.0
+      ],
+      [
+        "here",
+        "identifier",
+        0.0
+      ],
+      [
+        "we",
+        "identifier",
+        0.0
+      ],
+      [
+        "call",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "standardadd",
+        "identifier",
+        0.0
+      ],
+      [
+        "int",
+        "syntax",
+        0.0
+      ],
+      [
+        "count",
+        "identifier",
+        0.0
+      ],
+      [
+        "superaddentities",
+        "identifier",
+        0.0
+      ],
+      [
+        "add",
+        "identifier",
+        0.0
+      ],
+      [
+        "your",
+        "identifier",
+        0.0
+      ],
+      [
+        "postprocessing",
+        "identifier",
+        0.0
+      ],
+      [
+        "here",
+        "identifier",
+        0.0
+      ],
+      [
+        "if",
+        "syntax",
+        0.0
+      ],
+      [
+        "you",
+        "identifier",
+        0.0
+      ],
+      [
+        "throw",
+        "syntax",
+        0.0
+      ],
+      [
+        "and",
+        "identifier",
+        0.0
+      ],
+      [
+        "exception",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "previous",
+        "identifier",
+        0.0
+      ],
+      [
+        "add",
+        "identifier",
+        0.0
+      ],
+      [
+        "will",
+        "identifier",
+        0.0
+      ],
+      [
+        "be",
+        "identifier",
+        0.0
+      ],
+      [
+        "rolled",
+        "identifier",
+        0.0
+      ],
+      [
+        "back",
+        "identifier",
+        0.0
+      ],
+      [
+        "First",
+        "identifier",
+        0.0
+      ],
+      [
+        "check",
+        "identifier",
+        0.0
+      ],
+      [
+        "if",
+        "syntax",
+        0.0
+      ],
+      [
+        "we",
+        "identifier",
+        0.0
+      ],
+      [
+        "have",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        0.0
+      ],
+      [
+        "kind",
+        "identifier",
+        0.0
+      ],
+      [
+        "of",
+        "identifier",
+        0.0
+      ],
+      [
+        "Login",
+        "identifier",
+        0.0
+      ],
+      [
+        "that",
+        "identifier",
+        0.0
+      ],
+      [
+        "allows",
+        "identifier",
+        0.0
+      ],
+      [
+        "the",
+        "identifier",
+        -0.38075678974154736
+      ],
+      [
+        "following",
+        "identifier",
+        0.0
+      ],
+      [
+        "actions",
+        "identifier",
+        0.0
+      ],
+      [
+        "ifthisgetDatabasegetLogin",
+        "identifier",
+        0.0
+      ],
+      [
+        "instanceof",
+        "identifier",
+        0.0
+      ],
+      [
+        "SimpleLogin",
+        "identifier",
+        0.0
+      ]
+    ]
+  },
+  "token_partitioning": {
+    "identifier_shap_sum": 1.3005368055686546,
+    "syntax_shap_sum": 0.46087805681330263,
+    "identifier_count": 90,
+    "syntax_count": 29,
+    "vote": "identifier",
+    "identifier_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      17,
+      23,
+      25,
+      27,
+      29,
+      31,
+      33,
+      35,
+      37,
+      39,
+      41,
+      43,
+      45,
+      48,
+      50,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      59,
+      60,
+      61,
+      62,
+      65,
+      66,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      91,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118
+    ],
+    "syntax_indices": [
+      16,
+      18,
+      19,
+      20,
+      21,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44,
+      46,
+      47,
+      49,
+      51,
+      58,
+      63,
+      64,
+      67,
+      83,
+      90,
+      92,
+      104
+    ],
+    "predicted_pattern": "Decorator",
+    "true_pattern": "Decorator",
+    "correct": true,
+    "confidence": 0.9554368257522583
+  },
+  "ground_truth": {
+    "true_pattern": "Decorator",
+    "correct": true
+  }
+}
