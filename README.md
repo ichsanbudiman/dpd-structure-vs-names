@@ -1,14 +1,14 @@
 # dpd-structure-vs-names
 
-SHAP-based attribution analysis of LLMs for design pattern detection under identifier shift. This project investigates whether code language models rely more on **structural patterns** (syntax, keywords) or **identifier names** when classifying Java design patterns.
+SHAP-based attribution analysis of LLMs for design pattern detection under identifier shift. This project investigates whether code language models rely more on **structural patterns** (syntax, keywords) or **identifier names** when classifying Object-oriented design patterns.
 
 ## Overview
 
-The project uses SHAP (SHapley Additive exPlanations) to explain predictions of fine-tuned transformer models on a design pattern detection (DPD) task. By testing across multiple **dataset variants**—from raw source code to anonymised identifiers—it quantifies the contribution of identifiers vs. structure to model decisions.
+The project uses SHAP (SHapley Additive exPlanations) to explain predictions of fine-tuned transformer models on a design pattern detection (DPD) task. By testing across multiple **dataset variants**, from raw source code to anonymised identifiers, it quantifies the contribution of identifiers vs. structure to model decisions.
 
 ### Key Concepts
 
-- **Identifier shift**: Training and evaluation under different identifier representations (raw names, cleaned, marked, anonymised, anonymised+marked)
+- **Identifier shift**: Training and evaluation under different identifier representations (raw, cleaned, marked, anonymised, anonymised+marked)
 - **Token partitioning**: Tokens are split into *Identifiers* (class/method/variable names) vs *Syntax* (keywords, punctuation, markers) for aggregated SHAP analysis
 - **In-domain vs cross-variant evaluation**: Models can be tested on the same variant they were trained on, or on a different variant (e.g. train on raw, test on anonymised)
 
@@ -40,7 +40,7 @@ dpd-structure-vs-names/
   - `anonymised` — Identifier-anonymised code (bundled CSV: `obfuscated` column)
   - `anonymised_marked` — Anonymised + markers (bundled CSV: `obfuscated_marked` column)
 
-> **Column names**: Variant keys stay `anonymised` / `anonymised_marked` (CLI, models, SLURM); `config_shap_experiments.py` maps them to the bundled CSV columns `obfuscated` / `obfuscated_marked`. If you use a different CSV schema, update the `"column"` fields in `DATASET_VARIANTS` accordingly.
+> **Column names**: Variant keys stay `anonymised` / `anonymised_marked` (CLI, models, SLURM); `config_shap_experiments.py` maps them to the bundled CSV columns `obfuscated` / `obfuscated_marked`.
 
 ## Models
 
@@ -90,7 +90,7 @@ python run_shap_experiments.py --model codebert --variant raw --eval-variant ano
 
 ### 2. SLURM (HPC)
 
-The batch script resolves the Python entry point automatically from the **submit directory** (`SLURM_SUBMIT_DIR`), in this order: `./interpreter/run_shap_experiments.py` (legacy), `./src/run_shap_experiments.py` (this repo), then `./run_shap_experiments.py`. Symlinks are **not** required.
+The batch script resolves the Python entry point automatically from the **submit directory** (`SLURM_SUBMIT_DIR`). Symlinks are **not** required.
 
 ```bash
 # From repository root (recommended)
@@ -128,8 +128,6 @@ The `_km{k}_rs{r}` suffix is omitted when both k-means and random seeds are the 
 - Visualisation figures (if enabled in config)
 - `experiment_summary.json` — Written at the `results/shap_experiments/` level when running the full multi-model `main()` workflow
 
-**Version control:** `results/` may be committed so SHAP outputs are reproducible without re-running GPU jobs. Expect a **large** tree (on the order of many gigabytes and hundreds of thousands of files): first `git clone` and `git push` can take a long time. If your host rejects the push (size or file limits), use a larger institutional remote, [Git LFS](https://git-lfs.com/) for heavy paths, or archive outputs separately (e.g. Zenodo) and keep only summaries in Git.
-
 ## Configuration
 
 Edit `src/config_shap_experiments.py` for:
@@ -149,11 +147,3 @@ Edit `src/config_shap_experiments.py` for:
 - scikit-learn, pandas, numpy, nltk
 
 On HPC, the SLURM script expects you to configure cluster `module load` commands in `src/run_shap_experiments.sh`, then installs additional packages via pip as needed.
-
-## Research Context
-
-This work supports analysis of:
-
-1. **Interpretability**: Which tokens (identifiers vs syntax) drive design pattern predictions
-2. **Identifier shift robustness**: How attribution changes when identifiers are anonymised
-3. **Structure vs names**: Whether models depend more on structural patterns or identifier semantics
